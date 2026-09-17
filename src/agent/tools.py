@@ -114,16 +114,41 @@ def build_example_registry() -> ToolRegistry:
 
 # --- 정찰(recon) 도구: PageExplorer 를 Agent 도구로 노출 ----------------------
 
-def build_recon_registry(session: Any) -> ToolRegistry:
+def build_recon_registry(session: Any, login_config: Any = None) -> ToolRegistry:
     """실제 브라우저 세션 위에서 페이지 구조를 탐색하는 도구 모음.
 
     Agent가 목표(예: "이 사이트의 입력 지점을 파악해줘")에 맞춰
     explore_site 를 호출하면, 요약된 사이트 구조/엔드포인트/폼을 돌려준다.
     반환 형식은 탐지기 입력으로 바로 쓸 수 있도록 요약 위주로 구성한다.
+
+    login_config(LoginConfig)를 주면 `login` 도구도 등록된다. 인증이 필요한
+    페이지를 탐색하기 전에 Agent가 이 도구를 먼저 호출하도록 한다.
+    자격증명은 이 클로저에만 담기고 LLM 에는 노출되지 않는다(도구 인자 없음).
     """
     from ..browser.explorer import PageExplorer  # 지연 임포트(순환/선택 의존)
 
     registry = ToolRegistry()
+
+    if login_config is not None:
+
+        @registry.register(
+            name="login",
+            description=(
+                "대상 사이트에 미리 설정된 테스트 계정으로 로그인한다. "
+                "인증이 필요한(로그인 후에만 보이는) 페이지를 탐색하기 전에 "
+                "반드시 이 도구를 먼저 호출한다. 인자는 필요 없다."
+            ),
+            parameters={"type": "object", "properties": {}},
+        )
+        def login() -> dict[str, Any]:
+            session.login_form(**login_config.as_login_kwargs())
+            ok = True
+            if login_config.success_selector:
+                try:
+                    session.wait_for(login_config.success_selector, timeout=10)
+                except Exception:  # noqa: BLE001
+                    ok = False
+            return {"logged_in": ok, "current_url": session.current_url()}
 
     @registry.register(
         name="explore_site",

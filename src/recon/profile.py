@@ -36,6 +36,32 @@ _HEXID_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
 
 
 @dataclass
+class LoginConfig:
+    """폼 기반 로그인에 필요한 정보. 대상마다 셀렉터만 바꿔 재사용한다.
+
+    인증이 필요한 페이지(IDOR 대상 등)를 탐색하려면 크롤 전에 로그인해야 한다.
+    """
+
+    url: str
+    username: str
+    password: str
+    user_selector: str
+    pass_selector: str
+    submit_selector: str
+    success_selector: str | None = None  # 로그인 성공 시에만 나타나는 요소
+
+    def as_login_kwargs(self) -> dict[str, str]:
+        return {
+            "url": self.url,
+            "username": self.username,
+            "password": self.password,
+            "user_selector": self.user_selector,
+            "pass_selector": self.pass_selector,
+            "submit_selector": self.submit_selector,
+        }
+
+
+@dataclass
 class InputPoint:
     kind: str                 # query | form | api_param | path_id
     method: str               # GET | POST | ...
@@ -202,6 +228,7 @@ class ReconRunner:
         max_pages: int = 30,
         keep_fragment: bool = False,
         include_subdomains: bool = False,
+        login: LoginConfig | None = None,
         verbose: bool = True,
     ) -> None:
         self.headless = headless
@@ -209,11 +236,20 @@ class ReconRunner:
         self.max_pages = max_pages
         self.keep_fragment = keep_fragment
         self.include_subdomains = include_subdomains
+        self.login = login
         self.verbose = verbose
 
     def run(self, target_url: str) -> WebProfile:
         scope = (urlsplit(target_url).hostname or "").lower()
         with BrowserSession(headless=self.headless) as session:
+            # 인증이 필요하면 크롤 전에 로그인해 세션을 인증 상태로 만든다.
+            if self.login is not None:
+                if self.verbose:
+                    print(f"[로그인] {self.login.url} (user={self.login.username})")
+                session.login_form(**self.login.as_login_kwargs())
+                if self.login.success_selector:
+                    session.wait_for(self.login.success_selector, timeout=10)
+
             collector = NetworkCollector(session, scope_host=scope)
             explorer = PageExplorer(
                 session,

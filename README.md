@@ -44,6 +44,9 @@ python examples/networkcollector_demo.py --headless
 
 # 웹 환경 프로파일 결합 — 위 둘을 묶어 입력 지점(공격 표면) 목록 생성
 python examples/webprofile_demo.py --headless --depth 1 --max-pages 25
+
+# 에이전트가 스스로 로그인+탐색 — LLM이 login→explore_site 도구를 순서대로 호출
+python examples/agent_recon_demo.py --headless
 ```
 
 ## 디렉터리 구조
