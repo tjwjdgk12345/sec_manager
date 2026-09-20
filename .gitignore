@@ -19,3 +19,7 @@ Thumbs.db
 
 # 생성되는 사이트 프로파일 (예제 산출물)
 reports/*.json
+
+# 멘토 코드 저장소에 올리지 않는 내부 문서 (로컬/보고서 저장소에만 유지)
+docs/demo-guide.md
+PROJECT_PLAN.md
