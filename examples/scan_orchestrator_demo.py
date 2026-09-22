@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from examples.vuln_test_server import Handler, QuietServer  # noqa: E402
 from src.agent.orchestrator import Budget, ScanOrchestrator  # noqa: E402
 from src.browser.session import BrowserSession  # noqa: E402
+from src.detectors.sqli import SQLiDetector  # noqa: E402
 from src.detectors.xss import XSSDetector  # noqa: E402
 from src.recon.profile import ReconRunner  # noqa: E402
 
@@ -66,7 +67,7 @@ def main() -> None:
         # 2) 오케스트레이션 — vuln_hint 로 탐지기 자동 선택 후 스캔
         print("\n[2] 탐지기 자동 선택 + 스캔")
         orch = ScanOrchestrator(
-            detectors={"xss": XSSDetector()},
+            detectors={"xss": XSSDetector(), "sqli": SQLiDetector()},
             budget=Budget(time_limit_s=args.time_limit, max_scans=100),
         )
         with BrowserSession(headless=args.headless) as session:

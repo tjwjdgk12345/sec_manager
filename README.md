@@ -54,7 +54,10 @@ python examples/agent_recon_demo.py --headless
 # 반사형 XSS 탐지 — 로컬 취약/안전 서버로 자체 검증 (취약=탐지, 안전=오탐없음)
 python examples/xss_detect_demo.py --headless
 
-# 오케스트레이션 — 정찰→탐지기 자동 선택→스캔→리포트 (한 번에)
+# SQLi 탐지 — 오류/블라인드/안전 3종 검증
+python examples/sqli_detect_demo.py
+
+# 오케스트레이션 — 정찰→탐지기 자동 선택(XSS+SQLi)→스캔→리포트 (한 번에)
 python examples/scan_orchestrator_demo.py --headless
 ```
 
@@ -72,6 +75,7 @@ src/
   core/finding.py     Finding/Evidence — 탐지·검증 공유 결과 스키마
   detectors/base.py   Detector 인터페이스 + InjectionTarget
   detectors/xss.py    반사형 XSS 탐지기 (DOM 파싱/스크립트 실행 판정)
+  detectors/sqli.py   SQLi 탐지기 (오류/불리언/시간 기반 신호)
 examples/             1주차 실행 데모
 docs/                 취약점 시나리오·판단 기준
 reports/              주간 보고서 (week-XX-report.md)

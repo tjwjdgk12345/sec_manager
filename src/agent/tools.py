@@ -204,6 +204,7 @@ def build_detector_registry(session: Any) -> ToolRegistry:
     실제 브라우저로 페이로드를 주입해 반사형 XSS 여부를 판정하고 Finding 요약을 돌려준다.
     """
     from ..detectors.base import InjectionTarget  # 지연 임포트
+    from ..detectors.sqli import SQLiDetector
     from ..detectors.xss import XSSDetector
 
     registry = ToolRegistry()
@@ -233,6 +234,35 @@ def build_detector_registry(session: Any) -> ToolRegistry:
         f = findings[0]
         return {
             "vulnerable": f.signal in ("reflected-executed", "reflected-parsed"),
+            "signal": f.signal,
+            "confidence": f.confidence,
+            "evidence": f.evidence.detail,
+        }
+
+    @registry.register(
+        name="scan_sqli",
+        description=(
+            "허용된 테스트 사이트의 특정 쿼리 파라미터에 SQL Injection 취약점이 있는지 "
+            "검사한다. 원본 요청과 변형 요청을 비교해 오류/불리언/시간 기반 신호로 판정한다."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "검사할 대상 URL"},
+                "param": {"type": "string", "description": "검사할 쿼리 파라미터 이름"},
+            },
+            "required": ["url", "param"],
+        },
+    )
+    def scan_sqli(url: str, param: str) -> dict[str, Any]:
+        det = SQLiDetector()
+        target = InjectionTarget(url=url, param=param, method="GET", kind="query")
+        findings = det.run(session, target)
+        if not findings:
+            return {"vulnerable": False, "note": "SQLi 신호 없음"}
+        f = findings[0]
+        return {
+            "vulnerable": True,
             "signal": f.signal,
             "confidence": f.confidence,
             "evidence": f.evidence.detail,

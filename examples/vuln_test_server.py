@@ -4,9 +4,11 @@
 표준 라이브러리만 사용한다. **학습/검증 목적의 로컬 전용 서버**다.
 
 엔드포인트:
-  GET /reflect?q=...  → q 를 이스케이프 없이 그대로 HTML 에 삽입 (반사형 XSS 취약)
-  GET /safe?q=...     → q 를 HTML 이스케이프해서 삽입 (안전 — 오탐 없어야 함)
-  GET /               → 안내
+  GET /reflect?q=...      → q 를 이스케이프 없이 HTML 에 삽입 (반사형 XSS 취약)
+  GET /safe?q=...         → q 를 HTML 이스케이프해서 삽입 (안전)
+  GET /product?id=...     → id 를 SQL 에 문자열 결합 (SQLi 취약: 오류/불리언)
+  GET /product_safe?id=...→ 파라미터 바인딩 (안전)
+  GET /                   → 안내
 
 실행:
     python examples/vuln_test_server.py --port 8000
@@ -16,8 +18,20 @@ from __future__ import annotations
 
 import argparse
 import html
+import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+
+
+def _fresh_db() -> sqlite3.Connection:
+    """요청마다 새 in-memory DB (스레드 안전 + 결정적)."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE products (id INTEGER, name TEXT)")
+    conn.executemany(
+        "INSERT INTO products VALUES (?, ?)",
+        [(1, "Apple"), (2, "Banana"), (3, "Cherry")],
+    )
+    return conn
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -45,12 +59,44 @@ class Handler(BaseHTTPRequestHandler):
                 f"<html><body><h1>Search</h1>"
                 f"<p>You searched for: {html.escape(q)}</p></body></html>"
             )
+        elif parts.path in ("/product", "/product_safe", "/product_blind"):
+            pid = parse_qs(parts.query).get("id", ["1"])[0]
+            conn = _fresh_db()
+            try:
+                if parts.path == "/product_safe":
+                    # 안전: 파라미터 바인딩
+                    cur = conn.execute(
+                        "SELECT id, name FROM products WHERE id = ?", (pid,)
+                    )
+                else:
+                    # 취약(/product, /product_blind): 입력을 SQL 에 그대로 결합
+                    cur = conn.execute(
+                        f"SELECT id, name FROM products WHERE id = {pid}"
+                    )
+                rows = cur.fetchall()
+                body = "".join(f"<li>{r[0]}: {r[1]}</li>" for r in rows) or "(no product)"
+                self._send(f"<html><body><ul>{body}</ul></body></html>")
+            except Exception as exc:  # noqa: BLE001 - 취약 서버: DB 오류 처리
+                if parts.path == "/product_blind":
+                    # 블라인드: 오류를 숨기고 일반 페이지 반환 (오류 기반은 안 됨,
+                    # 불리언/시간 기반으로만 탐지 가능)
+                    self._send("<html><body><ul>(no product)</ul></body></html>")
+                else:
+                    # 오류 기반 SQLi 신호: DB 오류 메시지를 응답에 그대로 노출
+                    self._send(
+                        f"<html><body><p>SQL error: {exc}</p></body></html>",
+                        status=500,
+                    )
+            finally:
+                conn.close()
         else:
             # 정찰(PageExplorer)이 q 파라미터를 발견하도록 실제 앵커 링크로 노출
             self._send(
                 "<html><body><h1>Vuln Test Server</h1><ul>"
                 '<li><a href="/reflect?q=test">reflect (XSS 취약)</a></li>'
                 '<li><a href="/safe?q=test">safe (안전)</a></li>'
+                '<li><a href="/product?id=1">product (SQLi 취약)</a></li>'
+                '<li><a href="/product_safe?id=1">product_safe (안전)</a></li>'
                 "</ul></body></html>"
             )
 
