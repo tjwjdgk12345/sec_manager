@@ -30,16 +30,45 @@ class Agent:
         system_prompt: str | None = None,
         max_steps: int = 5,
         verbose: bool = True,
+        trace: bool = False,
     ) -> None:
         self.llm = llm
         self.registry = registry
         self.system_prompt = system_prompt
         self.max_steps = max_steps
         self.verbose = verbose
+        # trace=True 면 모델의 판단 과정(추론/중간 발화)과 전체 트랜스크립트까지 출력
+        self.trace = trace
 
     def _log(self, *args: Any) -> None:
         if self.verbose:
             print(*args)
+
+    def _show_thinking(self, step: int, result: ChatResult) -> None:
+        """모델이 이번 턴에 내놓은 판단 근거(있으면)를 출력."""
+        if not self.verbose:
+            return
+        thinking = getattr(result, "thinking", "") or ""
+        if thinking.strip():
+            print(f"[step {step}] 🧠 추론:\n    " + thinking.strip().replace("\n", "\n    "))
+        if result.content and result.content.strip():
+            print(f"[step {step}] 💬 발화: {result.content.strip()}")
+
+    def _dump_transcript(self, messages: list[dict[str, Any]]) -> None:
+        print("\n===== 전체 트랜스크립트 =====")
+        for m in messages:
+            role = m.get("role", "?")
+            if role == "assistant" and m.get("tool_calls"):
+                calls = ", ".join(
+                    f"{c['function']['name']}({c['function']['arguments']})"
+                    for c in m["tool_calls"]
+                )
+                print(f"[assistant→tool] {m.get('content','') or ''}  ⇒ {calls}")
+            elif role == "tool":
+                print(f"[tool:{m.get('name','')}] {m.get('content','')}")
+            else:
+                print(f"[{role}] {m.get('content','')}")
+        print("============================")
 
     def run(self, user_goal: str) -> AgentResult:
         messages: list[dict[str, Any]] = []
@@ -51,10 +80,13 @@ class Agent:
 
         for step in range(1, self.max_steps + 1):
             result: ChatResult = self.llm.chat(messages, tools=tools)
+            self._show_thinking(step, result)
 
             if not result.wants_tool:
                 self._log(f"[step {step}] 모델 최종 응답")
                 messages.append({"role": "assistant", "content": result.content})
+                if self.trace:
+                    self._dump_transcript(messages)
                 return AgentResult(
                     final_content=result.content,
                     steps=step,
@@ -99,6 +131,8 @@ class Agent:
 
         # 상한 도달
         self._log(f"[중단] max_steps({self.max_steps}) 도달")
+        if self.trace:
+            self._dump_transcript(messages)
         return AgentResult(
             final_content="(도구 호출 상한 도달로 종료)",
             steps=self.max_steps,

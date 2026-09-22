@@ -32,6 +32,7 @@ class ChatResult:
 
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    thinking: str = ""          # 추론 모델(think=True)의 사고 과정
     raw: dict[str, Any] | None = None
 
     @property
@@ -64,10 +65,12 @@ class OllamaClient:
         model: str = "qwen2.5:7b",
         host: str = "http://localhost:11434",
         timeout: int = 300,  # 콜드 스타트(모델을 메모리에 처음 로드) 대비 넉넉히
+        think: bool = False,  # 추론 모델일 때 사고 과정(thinking)을 별도로 받기
     ) -> None:
         self.model = model
         self.host = host.rstrip("/")
         self.timeout = timeout
+        self.think = think
 
     def chat(
         self,
@@ -81,6 +84,8 @@ class OllamaClient:
         }
         if tools:
             payload["tools"] = tools
+        if self.think:
+            payload["think"] = True  # deepseek-r1, qwen3 등 추론 모델에서 유효
 
         resp = requests.post(
             f"{self.host}/api/chat", json=payload, timeout=self.timeout
@@ -103,6 +108,7 @@ class OllamaClient:
         return ChatResult(
             content=message.get("content", "") or "",
             tool_calls=tool_calls,
+            thinking=message.get("thinking", "") or "",
             raw=data,
         )
 
