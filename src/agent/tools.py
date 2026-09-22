@@ -68,6 +68,11 @@ class ToolRegistry:
             raise KeyError(f"등록되지 않은 도구: {name!r}")
         return tool.fn(**arguments)
 
+    def merge(self, other: "ToolRegistry") -> "ToolRegistry":
+        """다른 레지스트리의 도구들을 이 레지스트리에 합친다 (정찰+탐지 결합 등)."""
+        self._tools.update(other._tools)
+        return self
+
     def __contains__(self, name: str) -> bool:
         return name in self._tools
 
@@ -185,6 +190,52 @@ def build_recon_registry(session: Any, login_config: Any = None) -> ToolRegistry
             "summary": result.summary(),
             "endpoints": result.endpoints(),
             "forms": result.all_forms(),
+        }
+
+    return registry
+
+
+# --- 탐지(detector) 도구: 실제 취약점 탐지기를 Agent 도구로 노출 -----------------
+
+def build_detector_registry(session: Any) -> ToolRegistry:
+    """탐지기를 Agent 도구로 노출한다.
+
+    Agent 가 정찰로 찾은 입력 지점(파라미터)에 대해 scan_xss 를 호출하면,
+    실제 브라우저로 페이로드를 주입해 반사형 XSS 여부를 판정하고 Finding 요약을 돌려준다.
+    """
+    from ..detectors.base import InjectionTarget  # 지연 임포트
+    from ..detectors.xss import XSSDetector
+
+    registry = ToolRegistry()
+
+    @registry.register(
+        name="scan_xss",
+        description=(
+            "허용된 테스트 사이트의 특정 입력 지점에 반사형 XSS 취약점이 있는지 검사한다. "
+            "URL 과 파라미터 이름을 주면 실제 브라우저로 페이로드를 주입해 "
+            "스크립트 실행/DOM 파싱 여부로 판정하고, 취약하면 근거와 함께 결과를 돌려준다."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "검사할 대상 URL"},
+                "param": {"type": "string", "description": "주입할 쿼리 파라미터 이름"},
+            },
+            "required": ["url", "param"],
+        },
+    )
+    def scan_xss(url: str, param: str) -> dict[str, Any]:
+        det = XSSDetector()
+        target = InjectionTarget(url=url, param=param, method="GET", kind="query")
+        findings = det.run(session, target)
+        if not findings:
+            return {"vulnerable": False, "note": "반사형 XSS 신호 없음"}
+        f = findings[0]
+        return {
+            "vulnerable": f.signal in ("reflected-executed", "reflected-parsed"),
+            "signal": f.signal,
+            "confidence": f.confidence,
+            "evidence": f.evidence.detail,
         }
 
     return registry

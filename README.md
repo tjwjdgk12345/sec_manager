@@ -49,6 +49,12 @@ python examples/webprofile_demo.py --headless --depth 1 --max-pages 25
 python examples/agent_recon_demo.py --headless
 ```
 
+## 탐지기 예제 (5주차)
+```bash
+# 반사형 XSS 탐지 — 로컬 취약/안전 서버로 자체 검증 (취약=탐지, 안전=오탐없음)
+python examples/xss_detect_demo.py --headless
+```
+
 ## 디렉터리 구조
 ```
 src/
@@ -59,6 +65,9 @@ src/
   browser/explorer.py PageExplorer: 동일 호스트 링크/폼/입력 탐색(중복방지·깊이제어)
   browser/network.py  NetworkCollector: CDP 로그→API 경로/파라미터/JS 리소스
   recon/profile.py    WebProfile 결합 + InputPoint(공격 표면) + ReconRunner
+  core/finding.py     Finding/Evidence — 탐지·검증 공유 결과 스키마
+  detectors/base.py   Detector 인터페이스 + InjectionTarget
+  detectors/xss.py    반사형 XSS 탐지기 (DOM 파싱/스크립트 실행 판정)
 examples/             1주차 실행 데모
 docs/                 취약점 시나리오·판단 기준
 reports/              주간 보고서 (week-XX-report.md)
