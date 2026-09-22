@@ -1,0 +1,152 @@
+"""스캔 오케스트레이터 (4주차: 판단 규칙 + 상태 관리 + 종료 조건).
+
+정찰 결과(WebProfile 의 InputPoint 목록)를 읽고, 각 입력 지점의 vuln_hint 를 근거로
+"어떤 탐지기를 돌릴지" 규칙적으로 선택해 실행한다. 실행 예산(시간/스캔 횟수)으로
+종료 조건을 관리하고, 결과를 ScanReport(Finding 목록 + 통계)로 통합한다.
+
+이 계층은 결정적(deterministic)이라 재현·검증이 쉽다. LLM 에이전트는 이 오케스트레이터를
+하나의 고수준 도구로 호출하거나, 세부 도구(scan_xss 등)를 직접 호출할 수도 있다.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from ..core.finding import Finding
+from ..detectors.base import Detector, target_from_input_point
+
+if TYPE_CHECKING:
+    from ..browser.session import BrowserSession
+
+
+@dataclass
+class Budget:
+    """종료 조건(무한 실행 방지)."""
+
+    time_limit_s: float = 120.0   # 전체 스캔 벽시계 시간 상한
+    max_scans: int = 100          # 최대 탐지기 실행 횟수
+
+
+@dataclass
+class ScanReport:
+    findings: list[Finding] = field(default_factory=list)
+    scans_run: int = 0
+    skipped: list[dict[str, Any]] = field(default_factory=list)  # 건너뛴 대상+사유
+    stopped_reason: str = "completed"   # completed | time_limit | scan_limit
+    elapsed_s: float = 0.0
+
+    def vulnerable(self) -> list[Finding]:
+        return [f for f in self.findings if f.confidence >= 0.5]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "summary": {
+                "findings": len(self.findings),
+                "vulnerable": len(self.vulnerable()),
+                "scans_run": self.scans_run,
+                "skipped": len(self.skipped),
+                "stopped_reason": self.stopped_reason,
+                "elapsed_s": round(self.elapsed_s, 2),
+            },
+            "findings": [f.to_dict() for f in self.findings],
+            "skipped": self.skipped,
+        }
+
+
+class ScanOrchestrator:
+    def __init__(
+        self,
+        detectors: dict[str, Detector],
+        budget: Budget | None = None,
+        verbose: bool = True,
+    ) -> None:
+        """detectors: vuln_type -> Detector (예: {"xss": XSSDetector()})."""
+        self.detectors = detectors
+        self.budget = budget or Budget()
+        self.verbose = verbose
+
+    def _log(self, *a: Any) -> None:
+        if self.verbose:
+            print(*a)
+
+    # --- 판단 규칙: 입력 지점 → 돌릴 탐지기들 -------------------------------
+
+    def select_detectors(self, input_point: Any) -> list[str]:
+        """입력 지점의 vuln_hint 중, 실제로 등록된 탐지기가 있는 유형만 선택.
+
+        아직 없는 탐지기(sqli/idor)는 선택되지 않고 skipped 로 기록된다(확장 지점).
+        """
+        return [vt for vt in input_point.vuln_hint if vt in self.detectors]
+
+    # --- 실행 --------------------------------------------------------------
+
+    def run(
+        self, session: "BrowserSession", profile: Any, base_url: str
+    ) -> ScanReport:
+        report = ScanReport()
+        start = time.monotonic()
+
+        for ip in profile.input_points:
+            elapsed = time.monotonic() - start
+            if elapsed >= self.budget.time_limit_s:
+                report.stopped_reason = "time_limit"
+                self._log(f"[중단] 시간 상한 {self.budget.time_limit_s}s 도달")
+                break
+            if report.scans_run >= self.budget.max_scans:
+                report.stopped_reason = "scan_limit"
+                self._log(f"[중단] 스캔 횟수 상한 {self.budget.max_scans} 도달")
+                break
+
+            chosen = self.select_detectors(ip)
+            # hint 는 있는데 탐지기가 아직 없는 유형 기록
+            for vt in ip.vuln_hint:
+                if vt not in self.detectors:
+                    report.skipped.append(
+                        {"input": ip.location, "param": ip.param,
+                         "reason": f"{vt} 탐지기 미구현"}
+                    )
+            if not chosen:
+                continue
+
+            target = target_from_input_point(ip, base_url)
+            if target is None:
+                report.skipped.append(
+                    {"input": ip.location, "param": ip.param,
+                     "reason": f"{ip.kind} 종류는 일반 주입 대상 아님"}
+                )
+                continue
+
+            for vt in chosen:
+                detector = self.detectors[vt]
+                self._log(
+                    f"[스캔] {vt} ← [{ip.kind}] {ip.location} param={ip.param}"
+                )
+                found = detector.run(session, target)
+                report.scans_run += 1
+                for f in found:
+                    if f.signal != "error":
+                        report.findings.append(f)
+                        self._log(f"        → {f.summary_line()}")
+
+        report.elapsed_s = time.monotonic() - start
+        report.findings = _dedup(report.findings)
+        return report
+
+
+def _dedup(findings: list[Finding]) -> list[Finding]:
+    seen: set[tuple[str, str, str, str]] = set()
+    out: list[Finding] = []
+    for f in findings:
+        key = (
+            f.vuln_type,
+            f.location.get("url", ""),
+            f.location.get("param", ""),
+            f.signal,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    return out

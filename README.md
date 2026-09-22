@@ -53,6 +53,9 @@ python examples/agent_recon_demo.py --headless
 ```bash
 # 반사형 XSS 탐지 — 로컬 취약/안전 서버로 자체 검증 (취약=탐지, 안전=오탐없음)
 python examples/xss_detect_demo.py --headless
+
+# 오케스트레이션 — 정찰→탐지기 자동 선택→스캔→리포트 (한 번에)
+python examples/scan_orchestrator_demo.py --headless
 ```
 
 ## 디렉터리 구조
@@ -60,7 +63,8 @@ python examples/xss_detect_demo.py --headless
 src/
   llm/client.py       LLM 추상화 (OllamaClient) + 도구 호출
   agent/tools.py      도구 레지스트리 + JSON Schema 스키마
-  agent/loop.py       최소 오케스트레이션 루프 (도구 호출 상한 포함)
+  agent/loop.py       LLM 도구 호출 루프 (호출 횟수·시간 상한, --trace)
+  agent/orchestrator.py 스캔 오케스트레이터 (vuln_hint로 탐지기 자동 선택+budget)
   browser/session.py  Selenium 세션: 접속/로그인/쿠키 저장·복원, CDP 로그 활성화
   browser/explorer.py PageExplorer: 동일 호스트 링크/폼/입력 탐색(중복방지·깊이제어)
   browser/network.py  NetworkCollector: CDP 로그→API 경로/파라미터/JS 리소스

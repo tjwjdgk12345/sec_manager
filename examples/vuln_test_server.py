@@ -46,10 +46,12 @@ class Handler(BaseHTTPRequestHandler):
                 f"<p>You searched for: {html.escape(q)}</p></body></html>"
             )
         else:
+            # 정찰(PageExplorer)이 q 파라미터를 발견하도록 실제 앵커 링크로 노출
             self._send(
                 "<html><body><h1>Vuln Test Server</h1><ul>"
-                "<li>/reflect?q=... (XSS 취약)</li>"
-                "<li>/safe?q=... (안전)</li></ul></body></html>"
+                '<li><a href="/reflect?q=test">reflect (XSS 취약)</a></li>'
+                '<li><a href="/safe?q=test">safe (안전)</a></li>'
+                "</ul></body></html>"
             )
 
     def log_message(self, *args) -> None:  # 조용히

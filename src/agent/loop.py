@@ -8,6 +8,7 @@ LLM이 도구를 호출하면 실행하고, 결과를 다시 모델에 돌려주
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,6 +30,7 @@ class Agent:
         registry: ToolRegistry,
         system_prompt: str | None = None,
         max_steps: int = 5,
+        time_limit_s: float | None = None,
         verbose: bool = True,
         trace: bool = False,
     ) -> None:
@@ -36,6 +38,8 @@ class Agent:
         self.registry = registry
         self.system_prompt = system_prompt
         self.max_steps = max_steps
+        # 무한 루프/과다 실행 방지: 호출 횟수(max_steps) + 벽시계 시간 상한
+        self.time_limit_s = time_limit_s
         self.verbose = verbose
         # trace=True 면 모델의 판단 과정(추론/중간 발화)과 전체 트랜스크립트까지 출력
         self.trace = trace
@@ -77,8 +81,19 @@ class Agent:
         messages.append({"role": "user", "content": user_goal})
 
         tools = self.registry.to_schemas()
+        start = time.monotonic()
 
         for step in range(1, self.max_steps + 1):
+            if self.time_limit_s is not None and (time.monotonic() - start) >= self.time_limit_s:
+                self._log(f"[중단] 시간 상한({self.time_limit_s}s) 도달")
+                if self.trace:
+                    self._dump_transcript(messages)
+                return AgentResult(
+                    final_content="(시간 상한 도달로 종료)",
+                    steps=step - 1,
+                    transcript=messages,
+                )
+
             result: ChatResult = self.llm.chat(messages, tools=tools)
             self._show_thinking(step, result)
 

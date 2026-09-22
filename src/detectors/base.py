@@ -63,36 +63,35 @@ def _base_of(url: str) -> str:
     return urlunsplit((p.scheme, netloc, "", "", ""))
 
 
+def target_from_input_point(ip: Any, base_url: str) -> InjectionTarget | None:
+    """InputPoint 하나 → InjectionTarget.
+
+    query/form 만 일반 주입 대상으로 변환한다.
+    api_param/path_id 는 None 을 돌려준다(SQLi/IDOR 탐지기 단계에서 별도 처리).
+    """
+    base = _base_of(base_url)
+    abs_url = base + (ip.location if ip.location.startswith("/") else "/" + ip.location)
+    if ip.kind == "query":
+        return InjectionTarget(url=abs_url, param=ip.param, method="GET", kind="query")
+    if ip.kind == "form":
+        page = None
+        if ip.source.startswith("page:"):
+            page = ip.source[len("page:"):].split(" ")[0]
+        return InjectionTarget(
+            url=abs_url, param=ip.param, method=ip.method, kind="form", page_url=page
+        )
+    return None
+
+
 def targets_from_profile(
     profile: Any, base_url: str, kinds: tuple[str, ...] = ("query", "form")
 ) -> list[InjectionTarget]:
-    """WebProfile 의 InputPoint 목록 → InjectionTarget 목록.
-
-    InputPoint.location 은 경로만 담으므로 base_url 로 절대 URL을 만든다.
-    query/form 만 대상으로 한다 (api_param/path_id 는 SQLi/IDOR 단계에서 활용).
-    """
-    base = _base_of(base_url)
+    """WebProfile 의 InputPoint 목록 → InjectionTarget 목록."""
     targets: list[InjectionTarget] = []
     for ip in profile.input_points:
         if ip.kind not in kinds:
             continue
-        abs_url = base + (ip.location if ip.location.startswith("/") else "/" + ip.location)
-        if ip.kind == "query":
-            targets.append(
-                InjectionTarget(url=abs_url, param=ip.param, method="GET", kind="query")
-            )
-        elif ip.kind == "form":
-            # source 예: "page:https://... form#id" 에서 페이지 URL 추출
-            page = None
-            if ip.source.startswith("page:"):
-                page = ip.source[len("page:"):].split(" ")[0]
-            targets.append(
-                InjectionTarget(
-                    url=abs_url,
-                    param=ip.param,
-                    method=ip.method,
-                    kind="form",
-                    page_url=page,
-                )
-            )
+        t = target_from_input_point(ip, base_url)
+        if t is not None:
+            targets.append(t)
     return targets
