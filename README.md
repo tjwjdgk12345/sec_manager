@@ -57,6 +57,9 @@ python examples/xss_detect_demo.py --headless
 # SQLi 탐지 — 오류/블라인드/안전 3종 검증
 python examples/sqli_detect_demo.py
 
+# IDOR 탐지 — A 세션으로 B 객체 접근 시도 (취약/안전 비교)
+python examples/idor_detect_demo.py
+
 # 오케스트레이션 — 정찰→탐지기 자동 선택(XSS+SQLi)→스캔→리포트 (한 번에)
 python examples/scan_orchestrator_demo.py --headless
 ```
@@ -76,6 +79,7 @@ src/
   detectors/base.py   Detector 인터페이스 + InjectionTarget
   detectors/xss.py    반사형 XSS 탐지기 (DOM 파싱/스크립트 실행 판정)
   detectors/sqli.py   SQLi 탐지기 (오류/불리언/시간 기반 신호)
+  detectors/idor.py   IDOR 탐지기 (두 계정 교차 접근 비교)
 examples/             1주차 실행 데모
 docs/                 취약점 시나리오·판단 기준
 reports/              주간 보고서 (week-XX-report.md)

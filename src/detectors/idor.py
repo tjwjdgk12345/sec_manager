@@ -1,0 +1,106 @@
+"""IDOR (Insecure Direct Object Reference) 탐지기 (7주차).
+
+객체 식별자를 바꿔 요청했을 때, 권한 검사 없이 다른 사용자의 객체에 접근되는지 확인한다
+(docs/vuln-scenarios.md 기준). 반사형/SQLi 와 달리 **두 개의 인증 컨텍스트**가 필요하다.
+
+판정 로직 (수평 권한 이동):
+  1. 공격자 A 가 자기 객체(owner_id) 요청 → 기준(정상 접근)
+  2. 공격자 A 가 피해자 객체(victim_id) 요청 → 이게 성공하면 의심
+  3. 피해자 B 가 자기 객체(victim_id) 요청 → B 의 실제 데이터(정답)
+  → A 의 교차 요청 응답이 (200 이고) B 의 정답과 일치하고, A 자신의 데이터와 다르면
+     "A 가 B 의 객체에 접근함" = IDOR 확정에 가까운 신호.
+
+오탐 구분:
+  - 교차 요청이 403/404 → 취약 아님
+  - 교차 요청이 A 자신의 데이터로 재해석됨 → 취약 아님
+  - 교차 응답이 B 의 정답과 다르면(공개/무관 데이터) 신중히 판단
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+
+import requests
+
+from ..core.finding import VULN_IDOR, Evidence, Finding
+from .base import Detector
+
+
+@dataclass
+class IDORTarget:
+    """IDOR 검사에 필요한 두 계정 컨텍스트와 식별자."""
+
+    url_template: str            # 예: "http://host/account?id={id}" ({id} 치환)
+    owner_id: str                # 공격자 A 소유 객체 id (기준)
+    victim_id: str               # 피해자 B 소유 객체 id (접근 시도 대상)
+    attacker_cookies: dict = field(default_factory=dict)  # A 세션
+    victim_cookies: dict = field(default_factory=dict)     # B 세션(정답 확인용)
+    param: str = "id"
+
+
+class IDORDetector(Detector):
+    vuln_type = VULN_IDOR
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        self.timeout = timeout
+
+    def _get(self, url: str, cookies: dict):
+        return requests.get(url, cookies=cookies, timeout=self.timeout)
+
+    def run(self, session, target: IDORTarget) -> list[Finding]:  # type: ignore[override]
+        tpl = target.url_template
+        url_own = tpl.format(id=target.owner_id)
+        url_victim = tpl.format(id=target.victim_id)
+
+        try:
+            r_own = self._get(url_own, target.attacker_cookies)          # A→A
+            r_cross = self._get(url_victim, target.attacker_cookies)     # A→B (핵심)
+            r_victim = self._get(url_victim, target.victim_cookies)      # B→B (정답)
+        except Exception:  # noqa: BLE001
+            return []
+
+        # 교차 요청이 거부되면 취약 아님
+        if r_cross.status_code != 200:
+            return []
+
+        sim_cross_victim = SequenceMatcher(
+            None, r_cross.text[:4000], r_victim.text[:4000]
+        ).ratio()
+        sim_cross_own = SequenceMatcher(
+            None, r_cross.text[:4000], r_own.text[:4000]
+        ).ratio()
+
+        # A 의 교차 응답이 B 의 정답과 거의 같고, A 자신의 데이터와는 다름 → IDOR
+        vulnerable = sim_cross_victim >= 0.9 and sim_cross_own < 0.95
+        if not vulnerable:
+            return []
+
+        return [
+            Finding(
+                vuln_type=self.vuln_type,
+                location={"url": url_victim, "method": "GET", "param": target.param},
+                signal="horizontal-idor",
+                confidence=0.9,
+                evidence=Evidence(
+                    request=(
+                        f"공격자(A) 세션으로 피해자(B) 객체 요청: "
+                        f"{target.param}={target.victim_id}"
+                    ),
+                    response_excerpt=r_cross.text[:200].replace("\n", " "),
+                    detail={
+                        "cross_status": r_cross.status_code,
+                        "sim_cross_victim": round(sim_cross_victim, 3),
+                        "sim_cross_own": round(sim_cross_own, 3),
+                        "owner_id": target.owner_id,
+                        "victim_id": target.victim_id,
+                    },
+                ),
+                repro_steps=[
+                    f"A 세션으로 자기 객체({target.owner_id}) 요청 → 기준 확보",
+                    f"A 세션으로 B 객체({target.victim_id}) 요청 → 200 + B 데이터 수신",
+                    "B 세션으로 같은 객체 요청한 결과와 일치 확인 (A가 B 데이터 접근)",
+                ],
+                preconditions={"accounts": ["A", "B"], "auth": "cookie token"},
+            )
+        ]

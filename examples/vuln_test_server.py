@@ -8,7 +8,11 @@
   GET /safe?q=...         → q 를 HTML 이스케이프해서 삽입 (안전)
   GET /product?id=...     → id 를 SQL 에 문자열 결합 (SQLi 취약: 오류/불리언)
   GET /product_safe?id=...→ 파라미터 바인딩 (안전)
+  GET /account?id=...     → 소유권 검사 없음 (IDOR 취약) — 쿠키 token 으로 사용자 식별
+  GET /account_safe?id=...→ 소유권 검사 있음 (안전, 남의 것이면 403)
   GET /                   → 안내
+
+인증: 쿠키 token=tokenA(사용자 A, 계정1 소유) / token=tokenB(사용자 B, 계정2 소유)
 
 실행:
     python examples/vuln_test_server.py --port 8000
@@ -21,6 +25,24 @@ import html
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+
+
+# IDOR용: 토큰→사용자→소유 계정, 계정 데이터
+_TOKENS = {"tokenA": {"user": "A", "owns": [1]}, "tokenB": {"user": "B", "owns": [2]}}
+_ACCOUNTS = {
+    1: {"id": 1, "owner": "A", "email": "alice@example.com", "balance": 100},
+    2: {"id": 2, "owner": "B", "email": "bob@example.com", "balance": 250},
+}
+
+
+def _token_of(cookie_header: str | None) -> str | None:
+    if not cookie_header:
+        return None
+    for part in cookie_header.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == "token":
+            return v
+    return None
 
 
 def _fresh_db() -> sqlite3.Connection:
@@ -89,6 +111,31 @@ class Handler(BaseHTTPRequestHandler):
                     )
             finally:
                 conn.close()
+        elif parts.path in ("/account", "/account_safe"):
+            token = _token_of(self.headers.get("Cookie"))
+            user = _TOKENS.get(token or "")
+            if user is None:
+                self._send("<html><body>401 인증 필요</body></html>", status=401)
+                return
+            try:
+                acct_id = int(parse_qs(parts.query).get("id", ["0"])[0])
+            except ValueError:
+                acct_id = 0
+            acct = _ACCOUNTS.get(acct_id)
+            if acct is None:
+                self._send("<html><body>404 계정 없음</body></html>", status=404)
+                return
+            # 안전 버전: 요청자가 소유한 계정만 허용
+            if parts.path == "/account_safe" and acct_id not in user["owns"]:
+                self._send("<html><body>403 권한 없음</body></html>", status=403)
+                return
+            # 취약 버전(/account): 소유권 검사 없이 아무 계정이나 반환 → IDOR
+            self._send(
+                f"<html><body><ul>"
+                f"<li>id: {acct['id']}</li><li>owner: {acct['owner']}</li>"
+                f"<li>email: {acct['email']}</li><li>balance: {acct['balance']}</li>"
+                f"</ul></body></html>"
+            )
         else:
             # 정찰(PageExplorer)이 q 파라미터를 발견하도록 실제 앵커 링크로 노출
             self._send(
@@ -97,6 +144,8 @@ class Handler(BaseHTTPRequestHandler):
                 '<li><a href="/safe?q=test">safe (안전)</a></li>'
                 '<li><a href="/product?id=1">product (SQLi 취약)</a></li>'
                 '<li><a href="/product_safe?id=1">product_safe (안전)</a></li>'
+                '<li><a href="/account?id=1">account (IDOR 취약)</a></li>'
+                '<li><a href="/account_safe?id=1">account_safe (안전)</a></li>'
                 "</ul></body></html>"
             )
 
