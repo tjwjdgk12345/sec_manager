@@ -62,6 +62,9 @@ python examples/idor_detect_demo.py
 
 # 오케스트레이션 — 정찰→탐지기 자동 선택(XSS+SQLi)→스캔→리포트 (한 번에)
 python examples/scan_orchestrator_demo.py --headless
+
+# 통합/우선순위화 — 세 탐지기 결과를 모아 PoC 대상 랭킹
+python examples/triage_demo.py --headless
 ```
 
 ## 디렉터리 구조
@@ -76,6 +79,7 @@ src/
   browser/network.py  NetworkCollector: CDP 로그→API 경로/파라미터/JS 리소스
   recon/profile.py    WebProfile 결합 + InputPoint(공격 표면) + ReconRunner
   core/finding.py     Finding/Evidence — 탐지·검증 공유 결과 스키마
+  core/triage.py      결과 통합·중복제거 + PoC 우선순위화
   detectors/base.py   Detector 인터페이스 + InjectionTarget
   detectors/xss.py    반사형 XSS 탐지기 (DOM 파싱/스크립트 실행 판정)
   detectors/sqli.py   SQLi 탐지기 (오류/불리언/시간 기반 신호)

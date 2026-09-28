@@ -74,9 +74,10 @@ class ScanOrchestrator:
     # --- 판단 규칙: 입력 지점 → 돌릴 탐지기들 -------------------------------
 
     def select_detectors(self, input_point: Any) -> list[str]:
-        """입력 지점의 vuln_hint 중, 실제로 등록된 탐지기가 있는 유형만 선택.
+        """입력 지점의 vuln_hint 중, 이 오케스트레이터에 등록된 탐지기가 있는 유형만 선택.
 
-        아직 없는 탐지기(sqli/idor)는 선택되지 않고 skipped 로 기록된다(확장 지점).
+        등록되지 않은 유형은 선택되지 않고 skipped 로 기록된다. 예: IDOR 는 계정
+        컨텍스트(IDORTarget)가 필요해 범용 루프에 등록하지 않고 별도 실행한다.
         """
         return [vt for vt in input_point.vuln_hint if vt in self.detectors]
 
@@ -100,12 +101,13 @@ class ScanOrchestrator:
                 break
 
             chosen = self.select_detectors(ip)
-            # hint 는 있는데 탐지기가 아직 없는 유형 기록
+            # hint 는 있는데 이 오케스트레이터에 등록되지 않은 유형 기록
+            # (IDOR 등은 계정 컨텍스트가 필요해 범용 루프에 등록하지 않고 별도 실행)
             for vt in ip.vuln_hint:
                 if vt not in self.detectors:
                     report.skipped.append(
                         {"input": ip.location, "param": ip.param,
-                         "reason": f"{vt} 탐지기 미구현"}
+                         "reason": f"{vt} 탐지기 오케스트레이터 미등록(별도 실행 대상)"}
                     )
             if not chosen:
                 continue
