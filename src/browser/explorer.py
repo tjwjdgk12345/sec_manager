@@ -97,6 +97,7 @@ class PageProfile:
     title: str
     depth: int
     param_names: list[str] = field(default_factory=list)   # 이 URL의 쿼리 파라미터 이름
+    param_values: dict[str, str] = field(default_factory=dict)  # 관찰된 파라미터 값(이름→값)
     links: list[LinkInfo] = field(default_factory=list)
     forms: list[FormInfo] = field(default_factory=list)
     buttons: list[str] = field(default_factory=list)
@@ -304,6 +305,7 @@ class PageExplorer:
             title=data.get("title", ""),
             depth=depth,
             param_names=[k for k, _ in _parse_qs_keys(urlsplit(url).query)],
+            param_values={k: v for k, v in _parse_qs_keys(urlsplit(url).query)},
             links=links,
             forms=forms,
             buttons=data.get("buttons", []),

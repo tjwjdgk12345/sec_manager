@@ -70,6 +70,7 @@ class InputPoint:
     input_type: str | None = None  # 폼 필드 타입(text/password/hidden 등)
     source: str = ""          # 어디서 발견했는지 (디버그/증거용)
     vuln_hint: list[str] = field(default_factory=list)  # 우선 시도할 취약점 유형
+    example_value: str | None = None  # 정찰이 관찰한 원래 값 (탐지 기준값으로 사용)
 
     def key(self) -> tuple[str, str, str, str]:
         return (self.kind, self.method, self.location, self.param)
@@ -169,6 +170,7 @@ def build_web_profile(
                     param=pname,
                     source=f"page:{prof.url}",
                     vuln_hint=["xss", "sqli", "idor"],
+                    example_value=prof.param_values.get(pname),
                 )
             )
 

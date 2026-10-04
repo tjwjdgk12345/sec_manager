@@ -13,7 +13,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from ..core.finding import Finding
 
@@ -72,6 +72,11 @@ def target_from_input_point(ip: Any, base_url: str) -> InjectionTarget | None:
     base = _base_of(base_url)
     abs_url = base + (ip.location if ip.location.startswith("/") else "/" + ip.location)
     if ip.kind == "query":
+        # 정찰이 관찰한 원래 값(example_value)을 URL 에 실어 기준값으로 전달.
+        # 문자열/LIKE 컨텍스트는 기준값이 실제 데이터와 매칭돼야 참/거짓 구분이 됨.
+        example = getattr(ip, "example_value", None)
+        if example:
+            abs_url = abs_url + "?" + urlencode({ip.param: example})
         return InjectionTarget(url=abs_url, param=ip.param, method="GET", kind="query")
     if ip.kind == "form":
         page = None
