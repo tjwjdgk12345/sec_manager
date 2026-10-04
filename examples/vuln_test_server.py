@@ -6,8 +6,11 @@
 엔드포인트:
   GET /reflect?q=...      → q 를 이스케이프 없이 HTML 에 삽입 (반사형 XSS 취약)
   GET /safe?q=...         → q 를 HTML 이스케이프해서 삽입 (안전)
-  GET /product?id=...     → id 를 SQL 에 문자열 결합 (SQLi 취약: 오류/불리언)
+  GET /product?id=...     → id 를 SQL 에 문자열 결합 (SQLi 취약: 숫자 컨텍스트)
   GET /product_safe?id=...→ 파라미터 바인딩 (안전)
+  GET /search?q=...       → name LIKE '%q%' 문자열 결합 (SQLi 취약: 문자열/LIKE 컨텍스트)
+  GET /filter?q=...       → /search 와 같지만 공백 포함 입력을 차단(순진한 필터)
+                            → 원형 페이로드는 막히고 /**/ 로 표현을 바꾸면 우회됨
   GET /account?id=...     → 소유권 검사 없음 (IDOR 취약) — 쿠키 token 으로 사용자 식별
   GET /account_safe?id=...→ 소유권 검사 있음 (안전, 남의 것이면 403)
   GET /                   → 안내
@@ -24,7 +27,7 @@ import argparse
 import html
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 # IDOR용: 토큰→사용자→소유 계정, 계정 데이터
@@ -111,6 +114,54 @@ class Handler(BaseHTTPRequestHandler):
                     )
             finally:
                 conn.close()
+        elif parts.path in ("/search", "/filter"):
+            q = parse_qs(parts.query).get("q", [""])[0]
+            # 순진한 필터: 공백이 들어오면 차단 (표현을 바꾸면 우회됨을 보여주기 위함)
+            if parts.path == "/filter" and " " in q:
+                self._send("<html><body><ul>(blocked by filter)</ul></body></html>")
+                return
+            conn = _fresh_db()
+            try:
+                # 취약: LIKE 절에 입력을 그대로 결합 (문자열/LIKE 컨텍스트)
+                cur = conn.execute(
+                    f"SELECT id, name FROM products WHERE name LIKE '%{q}%'"
+                )
+                rows = cur.fetchall()
+                body = "".join(f"<li>{r[0]}: {r[1]}</li>" for r in rows) or "(no result)"
+                self._send(f"<html><body><ul>{body}</ul></body></html>")
+            except Exception as exc:  # noqa: BLE001
+                # /filter 는 블라인드(오류 숨김) → 오류 기반은 막히고, 표현변형 불리언만 통함
+                if parts.path == "/filter":
+                    self._send("<html><body><ul>(no result)</ul></body></html>")
+                else:
+                    self._send(
+                        f"<html><body><p>SQL error: {exc}</p></body></html>",
+                        status=500,
+                    )
+            finally:
+                conn.close()
+        elif parts.path == "/wafenc":
+            # 이중 디코드 구조: WAF(1차 디코드 후 따옴표 검사) → 앱(2차 디코드 후 사용)
+            # parse_qs 가 1차 디코드한 값 = WAF 가 보는 값
+            q_once = parse_qs(parts.query).get("q", [""])[0]
+            if "'" in q_once or '"' in q_once:
+                self._send("<html><body><ul>(blocked by WAF: quote)</ul></body></html>")
+                return
+            # 앱이 한 번 더 디코드 → 이중 인코딩(%2527)이면 여기서 따옴표가 복원됨
+            q = unquote(q_once)
+            conn = _fresh_db()
+            try:
+                # 문자열 동등 비교 컨텍스트 (취약, 블라인드: 오류 숨김)
+                cur = conn.execute(
+                    f"SELECT id, name FROM products WHERE name = '{q}'"
+                )
+                rows = cur.fetchall()
+                body = "".join(f"<li>{r[0]}: {r[1]}</li>" for r in rows) or "(no result)"
+                self._send(f"<html><body><ul>{body}</ul></body></html>")
+            except Exception:  # noqa: BLE001 - 블라인드
+                self._send("<html><body><ul>(no result)</ul></body></html>")
+            finally:
+                conn.close()
         elif parts.path in ("/account", "/account_safe"):
             token = _token_of(self.headers.get("Cookie"))
             user = _TOKENS.get(token or "")
@@ -142,8 +193,11 @@ class Handler(BaseHTTPRequestHandler):
                 "<html><body><h1>Vuln Test Server</h1><ul>"
                 '<li><a href="/reflect?q=test">reflect (XSS 취약)</a></li>'
                 '<li><a href="/safe?q=test">safe (안전)</a></li>'
-                '<li><a href="/product?id=1">product (SQLi 취약)</a></li>'
+                '<li><a href="/product?id=1">product (SQLi 숫자 컨텍스트)</a></li>'
                 '<li><a href="/product_safe?id=1">product_safe (안전)</a></li>'
+                '<li><a href="/search?q=Apple">search (SQLi LIKE 컨텍스트)</a></li>'
+                '<li><a href="/filter?q=Apple">filter (공백 차단 — 표현변형 우회)</a></li>'
+                '<li><a href="/wafenc?q=Apple">wafenc (따옴표 WAF — 이중 인코딩 우회)</a></li>'
                 '<li><a href="/account?id=1">account (IDOR 취약)</a></li>'
                 '<li><a href="/account_safe?id=1">account_safe (안전)</a></li>'
                 "</ul></body></html>"

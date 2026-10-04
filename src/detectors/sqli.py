@@ -22,6 +22,7 @@ import requests
 
 from ..core.finding import VULN_SQLI, Evidence, Finding
 from .base import Detector, InjectionTarget
+from .sqli_payloads import ERROR_PROBES, OBFUSCATIONS, boolean_pairs, obfuscate
 
 # DB 오류 시그니처 (여러 DBMS)
 _DB_ERRORS = [
@@ -92,8 +93,8 @@ class SQLiDetector(Detector):
         base_errs = self._error_hits(base_text)
         signals: dict[str, object] = {}
 
-        # 1) 오류 기반
-        for probe in ("'", '"'):
+        # 1) 오류 기반 (여러 컨텍스트의 구조 깨는 문자 시도)
+        for probe in ERROR_PROBES:
             try:
                 r, _ = self._get(
                     self._url_with_param(target.url, target.param, base_val + probe),
@@ -103,25 +104,13 @@ class SQLiDetector(Detector):
                 continue
             new_errs = self._error_hits(r.text) - base_errs
             if new_errs:
-                signals["error-based"] = sorted(new_errs)
+                signals["error-based"] = {"errors": sorted(new_errs), "probe": probe}
                 break
 
-        # 2) 불리언 기반 (숫자 컨텍스트 우선)
-        try:
-            true_url = self._url_with_param(target.url, target.param, f"{base_val} AND 1=1")
-            false_url = self._url_with_param(target.url, target.param, f"{base_val} AND 1=2")
-            true_resp, _ = self._get(true_url, cookies)
-            false_resp, _ = self._get(false_url, cookies)
-            sim_bt = self._similar(base_text, true_resp.text)   # 원본 vs 참
-            sim_tf = self._similar(true_resp.text, false_resp.text)  # 참 vs 거짓
-            # 참은 원본과 거의 같고(주입이 성립·참), 참과 거짓 응답은 뚜렷이 다름
-            if sim_bt >= 0.9 and sim_tf <= 0.9:
-                signals["boolean-based"] = {
-                    "sim_base_true": round(sim_bt, 3),
-                    "sim_true_false": round(sim_tf, 3),
-                }
-        except Exception:  # noqa: BLE001
-            pass
+        # 2) 불리언 기반 — 컨텍스트(숫자/문자열/LIKE) × 표현변형(원형//**/·대소문자)
+        signals_bool = self._boolean_scan(target, base_val, base_text, cookies)
+        if signals_bool:
+            signals["boolean-based"] = signals_bool
 
         # 3) 시간 기반 (best-effort)
         if self.try_time_based:
@@ -164,6 +153,41 @@ class SQLiDetector(Detector):
                 ],
             )
         ]
+
+    # --- 불리언 스캔 (컨텍스트 × 표현변형) ---------------------------------
+
+    def _boolean_scan(
+        self, target: InjectionTarget, base_val: str, base_text: str, cookies: dict
+    ) -> dict | None:
+        """컨텍스트(숫자/문자열/LIKE)와 표현변형(원형//**/·대소문자)을 조합해 시도.
+
+        참 응답은 기준과 거의 같고(주입 성립·참), 참과 거짓 응답이 뚜렷이 다르면 취약.
+        어떤 (컨텍스트, 표현) 조합에서 뚫렸는지 기록한다 — 필터 우회 여부를 보여줌.
+        """
+        for pair in boolean_pairs(base_val):
+            for obf_name in OBFUSCATIONS:
+                true_p = obfuscate(pair.true_payload, obf_name)
+                false_p = obfuscate(pair.false_payload, obf_name)
+                try:
+                    true_resp, _ = self._get(
+                        self._url_with_param(target.url, target.param, true_p), cookies
+                    )
+                    false_resp, _ = self._get(
+                        self._url_with_param(target.url, target.param, false_p), cookies
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+                sim_bt = self._similar(base_text, true_resp.text)
+                sim_tf = self._similar(true_resp.text, false_resp.text)
+                if sim_bt >= 0.9 and sim_tf <= 0.9:
+                    return {
+                        "context": pair.context,
+                        "obfuscation": obf_name,
+                        "sim_base_true": round(sim_bt, 3),
+                        "sim_true_false": round(sim_tf, 3),
+                        "true_payload": true_p,
+                    }
+        return None
 
     # --- 판정 유틸 ---------------------------------------------------------
 

@@ -30,11 +30,15 @@ from src.detectors.sqli import SQLiDetector  # noqa: E402
 
 
 def scan(det: SQLiDetector, url: str, param: str) -> None:
+    # url 에 기준값(seed)이 포함돼 있으면 detector 가 그 값을 기준 요청에 사용한다.
     findings = det.run(None, InjectionTarget(url=url, param=param, kind="query"))
     if findings:
         f = findings[0]
         print(f"  ▶ {f.summary_line()}")
         print(f"    신호: {list(f.evidence.detail['signals'].keys())}")
+        b = f.evidence.detail["signals"].get("boolean-based")
+        if b:
+            print(f"    불리언: 컨텍스트={b['context']} 표현={b['obfuscation']}")
         print(f"    근거: {f.evidence.response_excerpt}")
     else:
         print("  ▷ SQLi 신호 없음 (안전 판정 / 오탐 아님)")
@@ -59,18 +63,23 @@ def main() -> None:
     base = f"http://127.0.0.1:{args.port}"
     print(f"로컬 테스트 서버 기동: {base}\n")
     try:
-        for path, label in [
-            ("/product", "오류 노출형"),
-            ("/product_blind", "오류 숨김형(블라인드)"),
-            ("/product_safe", "안전(파라미터 바인딩)"),
-        ]:
-            print(f"[{label}] {base}{path}?{args.param}=...")
-            scan(det, f"{base}{path}", args.param)
+        # (경로, 파라미터, 기준값 seed, 설명)
+        cases = [
+            ("/product", "id", "1", "숫자 컨텍스트(오류 노출)"),
+            ("/product_blind", "id", "1", "숫자 컨텍스트(블라인드)"),
+            ("/search", "q", "Apple", "문자열/LIKE 컨텍스트"),
+            ("/filter", "q", "Apple", "공백 차단 필터 → 표현변형(/**/)으로 우회"),
+            ("/wafenc", "q", "Apple", "따옴표 WAF → 이중 URL 인코딩(문자 인코딩)으로 우회"),
+            ("/product_safe", "id", "1", "안전(파라미터 바인딩)"),
+        ]
+        for path, param, seed, label in cases:
+            print(f"[{label}] {base}{path}?{param}={seed}")
+            scan(det, f"{base}{path}?{param}={seed}", param)
             print()
     finally:
         server.shutdown()
 
-    print("요약: 취약(오류/블라인드)은 탐지, 안전은 미탐지(오탐 없음).")
+    print("요약: 컨텍스트(숫자/문자열/LIKE)별 탐지 + 필터 우회(공백→/**/, 따옴표→이중인코딩), 안전은 미탐지.")
 
 
 if __name__ == "__main__":
