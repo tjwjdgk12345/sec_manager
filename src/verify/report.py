@@ -1,0 +1,105 @@
+"""ReportGenerator — 탐지·검증 결과를 Markdown 보고서로 자동 생성 (9-10주차).
+
+triage 가 우선순위화한 PoC 후보(PoCCandidate)와 검증 결과(Finding.verified)를 받아
+공격 결과 + 탐지 근거 + 재현 절차 + 조치 방안을 담은 보고서를 만든다.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+from ..core.finding import VULN_IDOR, VULN_SQLI, VULN_XSS
+from .poc import PoCGenerator
+
+# 유형별 조치 방안(요약)
+_REMEDIATION = {
+    VULN_XSS: "출력 컨텍스트에 맞는 이스케이프/인코딩, CSP 적용, 위험한 sink(innerHTML 등) 회피.",
+    VULN_SQLI: "파라미터 바인딩(Prepared Statement) 사용, 입력 검증, 오류 메시지 비노출.",
+    VULN_IDOR: "객체 접근마다 소유권/권한 검사, 추측 어려운 식별자, 서버측 인가 강제.",
+}
+_VULN_KO = {VULN_XSS: "XSS", VULN_SQLI: "SQL Injection", VULN_IDOR: "IDOR"}
+
+
+class ReportGenerator:
+    def __init__(self, title: str = "웹 취약점 탐지·검증 보고서") -> None:
+        self.title = title
+
+    def generate(
+        self,
+        candidates: list[Any],          # list[PoCCandidate]
+        target: str = "",
+        extra_headers_by_url: dict[str, dict[str, str]] | None = None,
+    ) -> str:
+        extra_headers_by_url = extra_headers_by_url or {}
+        verified = [c for c in candidates if c.finding.verified]
+        lines: list[str] = []
+
+        lines.append(f"# {self.title}")
+        lines.append("")
+        lines.append(f"- 생성일: {date.today().isoformat()}")
+        if target:
+            lines.append(f"- 대상: {target}")
+        lines.append(f"- 탐지 후보: {len(candidates)}건 (검증 확정 {len(verified)}건)")
+        lines.append("")
+
+        # 요약 표
+        lines.append("## 요약")
+        lines.append("")
+        lines.append("| # | 심각도 | 유형 | 신호 | 위치 | 검증 |")
+        lines.append("|---|--------|------|------|------|------|")
+        for i, c in enumerate(candidates, 1):
+            f = c.finding
+            loc = f.location
+            where = f"{loc.get('method','')} {loc.get('url','')} ({loc.get('param','')})"
+            v = "✅ 확정" if f.verified else "⚠️ 미확정"
+            lines.append(
+                f"| {i} | {c.severity.upper()} (p={c.priority}) | "
+                f"{_VULN_KO.get(f.vuln_type, f.vuln_type)} | {f.signal} | {where} | {v} |"
+            )
+        lines.append("")
+
+        # 상세
+        lines.append("## 상세")
+        lines.append("")
+        for i, c in enumerate(candidates, 1):
+            f = c.finding
+            loc = f.location
+            poc = PoCGenerator.build(f, extra_headers_by_url.get(loc.get("url", "")))
+            lines.append(f"### {i}. {_VULN_KO.get(f.vuln_type, f.vuln_type)} — {f.signal}")
+            lines.append("")
+            lines.append(f"- 심각도: **{c.severity.upper()}** (우선순위 {c.priority})")
+            lines.append(f"- 위치: `{loc.get('method','')} {loc.get('url','')}` 파라미터 `{loc.get('param','')}`")
+            lines.append(f"- 신뢰도: {f.confidence}")
+            lines.append(f"- 검증: {'✅ 확정 — ' if f.verified else '⚠️ 미확정 — '}{f.verify_note}")
+            lines.append(f"- 우선순위 근거: {c.rationale}")
+            lines.append("")
+            lines.append("**재현(PoC)**")
+            lines.append("")
+            lines.append("```bash")
+            lines.append(poc.curl)
+            lines.append("```")
+            if f.repro_steps:
+                lines.append("")
+                lines.append("**재현 절차**")
+                for step in f.repro_steps:
+                    lines.append(f"1. {step}")
+            lines.append("")
+            lines.append("**증거**")
+            if f.evidence.request:
+                lines.append(f"- 요청: `{f.evidence.request}`")
+            if f.evidence.response_excerpt:
+                lines.append(f"- 응답 근거: `{f.evidence.response_excerpt[:160]}`")
+            if f.evidence.detail:
+                lines.append(f"- 상세: `{f.evidence.detail}`")
+            lines.append("")
+            lines.append(f"**조치 방안**: {_REMEDIATION.get(f.vuln_type, '-')}")
+            lines.append("")
+            if f.preconditions:
+                lines.append(f"**사전 조건**: {f.preconditions}")
+                lines.append("")
+
+        lines.append("---")
+        lines.append("> 본 보고서는 자동 생성되었으며, 모든 테스트는 허용된 환경에서만 수행되었습니다.")
+        lines.append("")
+        return "\n".join(lines)

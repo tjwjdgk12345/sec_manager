@@ -65,6 +65,9 @@ python examples/scan_orchestrator_demo.py --headless
 
 # 통합/우선순위화 — 세 탐지기 결과를 모아 PoC 대상 랭킹
 python examples/triage_demo.py --headless
+
+# 전체 파이프라인 — 탐지→통합→검증(재현)→Markdown 보고서 자동생성
+python examples/verify_report_demo.py --headless
 ```
 
 ## 디렉터리 구조
@@ -84,6 +87,9 @@ src/
   detectors/xss.py    반사형 XSS 탐지기 (DOM 파싱/스크립트 실행 판정)
   detectors/sqli.py   SQLi 탐지기 (오류/불리언/시간 기반 신호)
   detectors/idor.py   IDOR 탐지기 (두 계정 교차 접근 비교)
+  verify/poc.py       PoC 구성·실행 (PoCRetriever/Generator/Runner)
+  verify/verifier.py  Verifier — 공격 재현해 성공 확정
+  verify/report.py    ReportGenerator — Markdown 보고서 자동생성
 examples/             1주차 실행 데모
 docs/                 취약점 시나리오·판단 기준
 reports/              주간 보고서 (week-XX-report.md)

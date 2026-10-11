@@ -1,0 +1,126 @@
+"""PoC(최소 재현) 구성 및 실행 (9-10주차).
+
+탐지된 Finding 으로부터 "사람이 바로 돌릴 수 있는 최소 재현"을 만든다.
+탐지 단계에서 이미 성공한 페이로드/요청이 Finding.evidence 에 있으므로,
+PoCRetriever 가 그걸 꺼내 재현 전략을 고르고 PoCGenerator 가 실행 가능한 형태(curl 등)로 만든다.
+PoCRunner 는 HTTP 기반 PoC 를 시간·횟수 제한 하에 실제로 실행한다.
+
+보안 메모: 재현 요청은 탐지 때 쓴 것과 동일한 비파괴 페이로드만 사용한다.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+import requests
+
+from ..core.finding import VULN_IDOR, VULN_SQLI, VULN_XSS, Finding
+
+
+@dataclass
+class PoC:
+    vuln_type: str
+    method: str
+    url: str                     # 페이로드가 적용된, 바로 실행 가능한 URL
+    param: str
+    payload: str
+    curl: str                    # 사람이 복사해 쓸 수 있는 curl 명령
+    headers: dict[str, str] = field(default_factory=dict)
+    note: str = ""
+
+
+def _url_with_param(url: str, param: str, value: str) -> str:
+    p = urlsplit(url)
+    q = dict(parse_qsl(p.query, keep_blank_values=True))
+    q[param] = value
+    return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
+
+
+class PoCRetriever:
+    """Finding 에서 재현에 쓸 페이로드/요청을 꺼낸다 (탐지 때 성공한 것 그대로)."""
+
+    @staticmethod
+    def payload_for(finding: Finding) -> str:
+        d = finding.evidence.detail or {}
+        if finding.vuln_type == VULN_XSS:
+            return d.get("payload", "")
+        if finding.vuln_type == VULN_SQLI:
+            signals = d.get("signals", {})
+            e = signals.get("error-based")
+            b = signals.get("boolean-based")
+            # 대표 신호에 맞는 재현 페이로드 선택
+            if finding.signal == "error-based" and isinstance(e, dict):
+                return "1" + e.get("probe", "'")  # 기준값 + 오류 프로브
+            if isinstance(b, dict) and b.get("true_payload"):
+                return b["true_payload"]
+            if isinstance(e, dict) and e.get("probe"):
+                return "1" + e["probe"]
+            return "'"
+        if finding.vuln_type == VULN_IDOR:
+            return d.get("victim_id", "")
+        return ""
+
+
+class PoCGenerator:
+    """재현 전략 → 실행 가능한 PoC (URL + curl)."""
+
+    @staticmethod
+    def build(finding: Finding, extra_headers: dict[str, str] | None = None) -> PoC:
+        loc = finding.location
+        url = loc.get("url", "")
+        param = loc.get("param", "")
+        payload = PoCRetriever.payload_for(finding)
+        headers = dict(extra_headers or {})
+
+        if finding.vuln_type == VULN_IDOR:
+            # IDOR 은 식별자를 바꿔 피해자 객체를 요청 (공격자 세션 헤더 필요)
+            run_url = url
+            note = "공격자(A) 세션 쿠키로 피해자 객체 URL 을 요청"
+        else:
+            run_url = _url_with_param(url, param, payload) if param else url
+            note = f"{param} 파라미터에 페이로드 주입"
+
+        hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
+        curl = f'curl -s{hdr} "{run_url}"'
+
+        return PoC(
+            vuln_type=finding.vuln_type,
+            method=loc.get("method", "GET"),
+            url=run_url,
+            param=param,
+            payload=payload,
+            curl=curl,
+            headers=headers,
+            note=note,
+        )
+
+
+@dataclass
+class PoCResult:
+    status: int | None
+    elapsed_s: float
+    body_excerpt: str
+    error: str | None = None
+
+
+class PoCRunner:
+    """HTTP 기반 PoC 를 시간·횟수 제한 하에 실행 (비파괴 재현)."""
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        self.timeout = timeout
+
+    def run(self, poc: PoC) -> PoCResult:
+        t0 = time.monotonic()
+        try:
+            r = requests.get(poc.url, headers=poc.headers, timeout=self.timeout)
+            return PoCResult(
+                status=r.status_code,
+                elapsed_s=round(time.monotonic() - t0, 3),
+                body_excerpt=r.text[:200].replace("\n", " "),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return PoCResult(status=None, elapsed_s=round(time.monotonic() - t0, 3),
+                             body_excerpt="", error=str(exc)[:200])
