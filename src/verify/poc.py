@@ -13,11 +13,11 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
 from ..core.finding import VULN_IDOR, VULN_SQLI, VULN_XSS, Finding
+from ..core.urls import set_query_param
 
 
 @dataclass
@@ -33,10 +33,7 @@ class PoC:
 
 
 def _url_with_param(url: str, param: str, value: str) -> str:
-    p = urlsplit(url)
-    q = dict(parse_qsl(p.query, keep_blank_values=True))
-    q[param] = value
-    return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
+    return set_query_param(url, param, value)
 
 
 class PoCRetriever:

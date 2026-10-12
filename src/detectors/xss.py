@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import time
 import uuid
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..core.finding import VULN_XSS, Evidence, Finding
+from ..core.urls import set_query_param
 from .base import Detector, InjectionTarget
 
 
@@ -47,15 +47,6 @@ class XSSDetector(Detector):
         )
         return marker, tag, exec_prop, payload
 
-    # --- URL 조립 (GET) -----------------------------------------------------
-
-    @staticmethod
-    def _url_with_param(url: str, param: str, value: str) -> str:
-        p = urlsplit(url)
-        q = dict(parse_qsl(p.query, keep_blank_values=True))
-        q[param] = value
-        return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
-
     # --- 탐지 ---------------------------------------------------------------
 
     def run(self, session, target: InjectionTarget) -> list[Finding]:
@@ -63,7 +54,7 @@ class XSSDetector(Detector):
 
         try:
             if target.kind == "query":
-                inject_url = self._url_with_param(target.url, target.param, payload)
+                inject_url = set_query_param(target.url, target.param, payload)
                 session.get(inject_url)
                 where = inject_url
             elif target.kind == "form":
