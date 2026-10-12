@@ -36,7 +36,7 @@ from src.verify.verifier import Verifier  # noqa: E402
 PORT = 8771
 
 # 기대값: 취약 경로(탐지돼야) / 안전 경로(탐지되면 안 됨)
-EXPECT_VULN = {"/reflect", "/product", "/search", "/filter", "/wafenc", "/account"}
+EXPECT_VULN = {"/reflect", "/product", "/search", "/filter", "/wafenc", "/wafop", "/account"}
 EXPECT_SAFE = {"/safe", "/product_safe", "/account_safe"}
 
 

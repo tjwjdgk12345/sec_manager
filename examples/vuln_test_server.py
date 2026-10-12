@@ -114,11 +114,15 @@ class Handler(BaseHTTPRequestHandler):
                     )
             finally:
                 conn.close()
-        elif parts.path in ("/search", "/filter"):
+        elif parts.path in ("/search", "/filter", "/wafop"):
             q = parse_qs(parts.query).get("q", [""])[0]
             # 순진한 필터: 공백이 들어오면 차단 (표현을 바꾸면 우회됨을 보여주기 위함)
             if parts.path == "/filter" and " " in q:
                 self._send("<html><body><ul>(blocked by filter)</ul></body></html>")
+                return
+            # '=' 차단 필터: 1=1 류를 막음 → 부등호/LIKE/BETWEEN 등으로 우회해야 함
+            if parts.path == "/wafop" and "=" in q:
+                self._send("<html><body><ul>(blocked: equals)</ul></body></html>")
                 return
             conn = _fresh_db()
             try:
@@ -130,8 +134,8 @@ class Handler(BaseHTTPRequestHandler):
                 body = "".join(f"<li>{r[0]}: {r[1]}</li>" for r in rows) or "(no result)"
                 self._send(f"<html><body><ul>{body}</ul></body></html>")
             except Exception as exc:  # noqa: BLE001
-                # /filter 는 블라인드(오류 숨김) → 오류 기반은 막히고, 표현변형 불리언만 통함
-                if parts.path == "/filter":
+                # /filter, /wafop 은 블라인드(오류 숨김) → 오류 기반 막히고 불리언만 통함
+                if parts.path in ("/filter", "/wafop"):
                     self._send("<html><body><ul>(no result)</ul></body></html>")
                 else:
                     self._send(
@@ -198,6 +202,7 @@ class Handler(BaseHTTPRequestHandler):
                 '<li><a href="/search?q=Apple">search (SQLi LIKE 컨텍스트)</a></li>'
                 '<li><a href="/filter?q=Apple">filter (공백 차단 — 표현변형 우회)</a></li>'
                 '<li><a href="/wafenc?q=Apple">wafenc (따옴표 WAF — 이중 인코딩 우회)</a></li>'
+                '<li><a href="/wafop?q=Apple">wafop (= 차단 — 부등호/LIKE 조건 우회)</a></li>'
                 '<li><a href="/account?id=1">account (IDOR 취약)</a></li>'
                 '<li><a href="/account_safe?id=1">account_safe (안전)</a></li>'
                 "</ul></body></html>"
