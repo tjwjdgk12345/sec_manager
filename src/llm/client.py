@@ -105,8 +105,18 @@ class OllamaClient:
                     args = {"_raw": args}
             tool_calls.append(ToolCall(name=fn.get("name", ""), arguments=args or {}))
 
+        content = message.get("content", "") or ""
+
+        # 폴백: 경량 모델이 도구 호출을 구조화하지 않고 본문 텍스트로 뱉는 경우
+        # (qwen2.5 등이 <tool_call>{...}</tool_call> 또는 맨 JSON 으로 출력) 파싱한다.
+        if not tool_calls and content:
+            inline, cut = _extract_inline_tool_calls(content)
+            if inline:
+                tool_calls = inline
+                content = content[:cut].strip()
+
         return ChatResult(
-            content=message.get("content", "") or "",
+            content=content,
             tool_calls=tool_calls,
             thinking=message.get("thinking", "") or "",
             raw=data,
@@ -122,3 +132,39 @@ class OllamaClient:
             return any(n == self.model or n.startswith(self.model) for n in names)
         except requests.RequestException:
             return False
+
+
+def _extract_inline_tool_calls(content: str) -> tuple[list[ToolCall], int]:
+    """본문에 섞여 나온 도구 호출(JSON)을 추출한다.
+
+    경량 모델이 구조화된 tool_calls 대신 '<tool_call>{"name":..,"arguments":..}</tool_call>'
+    또는 맨 JSON 으로 도구 호출을 출력하는 경우에 대응.
+    반환: (추출된 ToolCall 목록, 본문에서 잘라낼 시작 위치)
+    """
+    decoder = json.JSONDecoder()
+    calls: list[ToolCall] = []
+    cut = len(content)
+    i = 0
+    n = len(content)
+    while i < n:
+        if content[i] == "{":
+            try:
+                obj, end = decoder.raw_decode(content, i)
+            except json.JSONDecodeError:
+                i += 1
+                continue
+            if isinstance(obj, dict) and "name" in obj and "arguments" in obj:
+                args = obj.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except json.JSONDecodeError:
+                        args = {}
+                calls.append(ToolCall(name=str(obj["name"]), arguments=args or {}))
+                # 본문은 첫 도구 호출 직전까지만 남긴다 (<tool_call> 태그 포함 제거)
+                marker = content.rfind("<tool_call>", 0, i)
+                cut = min(cut, marker if marker != -1 else i)
+                i = end
+                continue
+        i += 1
+    return calls, cut
