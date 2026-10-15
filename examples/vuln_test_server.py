@@ -13,6 +13,10 @@
                             → 원형 페이로드는 막히고 /**/ 로 표현을 바꾸면 우회됨
   GET /account?id=...     → 소유권 검사 없음 (IDOR 취약) — 쿠키 token 으로 사용자 식별
   GET /account_safe?id=...→ 소유권 검사 있음 (안전, 남의 것이면 403)
+  POST /api/login         → JSON 본문 email/password 를 SQL 에 결합 (SQLi 취약: 본문 주입)
+  POST /api/login_safe    → 파라미터 바인딩 (안전)
+  GET /form-login         → 로그인 폼. 제출해야만 POST /api/login 발생
+                            → 능동 크롤(FormExerciser)만 발견하는 json_body 공격면
   GET /                   → 안내
 
 인증: 쿠키 token=tokenA(사용자 A, 계정1 소유) / token=tokenB(사용자 B, 계정2 소유)
@@ -25,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -56,6 +61,11 @@ def _fresh_db() -> sqlite3.Connection:
         "INSERT INTO products VALUES (?, ?)",
         [(1, "Apple"), (2, "Banana"), (3, "Cherry")],
     )
+    conn.execute("CREATE TABLE users (id INTEGER, email TEXT, password TEXT)")
+    conn.executemany(
+        "INSERT INTO users VALUES (?, ?, ?)",
+        [(1, "alice@example.com", "pw-alice"), (2, "bob@example.com", "pw-bob")],
+    )
     return conn
 
 
@@ -67,6 +77,56 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _send_json(self, obj: dict, status: int = 200) -> None:
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json_body(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            obj = json.loads(raw.decode("utf-8") or "{}")
+            return obj if isinstance(obj, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        parts = urlsplit(self.path)
+        if parts.path not in ("/api/login", "/api/login_safe"):
+            self._send_json({"error": "not found"}, status=404)
+            return
+        body = self._read_json_body()
+        email = str(body.get("email", ""))
+        password = str(body.get("password", ""))
+        conn = _fresh_db()
+        try:
+            if parts.path == "/api/login_safe":
+                # 안전: 파라미터 바인딩
+                cur = conn.execute(
+                    "SELECT id, email FROM users WHERE email = ? AND password = ?",
+                    (email, password),
+                )
+            else:
+                # 취약(/api/login): JSON 본문 값을 SQL 에 그대로 결합 (문자열 컨텍스트)
+                cur = conn.execute(
+                    "SELECT id, email FROM users "
+                    f"WHERE email = '{email}' AND password = '{password}'"
+                )
+            row = cur.fetchone()
+            if row:
+                self._send_json({"authenticated": True, "id": row[0], "email": row[1]})
+            else:
+                self._send_json({"authenticated": False}, status=401)
+        except Exception as exc:  # noqa: BLE001 - 취약 서버: DB 오류를 응답에 노출
+            # 오류 기반 SQLi 신호: DB 오류 메시지를 JSON 응답에 그대로 노출
+            self._send_json({"error": f"SQL error: {exc}"}, status=500)
+        finally:
+            conn.close()
 
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         parts = urlsplit(self.path)
@@ -166,6 +226,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._send("<html><body><ul>(no result)</ul></body></html>")
             finally:
                 conn.close()
+        elif parts.path == "/form-login":
+            # 제출해야만 POST /api/login 이 발생하는 로그인 폼 (능동 크롤 검증용).
+            # 로드만으로는 아무 쓰기 요청도 안 나간다 → FormExerciser 가 제출해야 발견됨.
+            self._send(
+                "<html><body><h1>Login</h1>"
+                '<form id="loginForm">'
+                '<input type="email" name="email" placeholder="email">'
+                '<input type="password" name="password" placeholder="password">'
+                '<button type="submit" id="loginButton">Log in</button>'
+                "</form>"
+                "<script>"
+                "document.getElementById('loginForm').addEventListener('submit',"
+                "function(e){e.preventDefault();"
+                "fetch('/api/login',{method:'POST',"
+                "headers:{'Content-Type':'application/json'},"
+                "body:JSON.stringify({email:document.getElementsByName('email')[0].value,"
+                "password:document.getElementsByName('password')[0].value})});});"
+                "</script>"
+                "</body></html>"
+            )
         elif parts.path in ("/account", "/account_safe"):
             token = _token_of(self.headers.get("Cookie"))
             user = _TOKENS.get(token or "")
@@ -205,7 +285,10 @@ class Handler(BaseHTTPRequestHandler):
                 '<li><a href="/wafop?q=Apple">wafop (= 차단 — 부등호/LIKE 조건 우회)</a></li>'
                 '<li><a href="/account?id=1">account (IDOR 취약)</a></li>'
                 '<li><a href="/account_safe?id=1">account_safe (안전)</a></li>'
-                "</ul></body></html>"
+                '<li><a href="/form-login">form-login (로그인 폼 → 제출 시 POST /api/login)'
+                '</a> — 능동 크롤(--exercise-forms)로만 발견되는 JSON 본문 SQLi</li>'
+                "</ul>"
+                "</body></html>"
             )
 
     def log_message(self, *args) -> None:  # 조용히

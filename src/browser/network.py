@@ -85,6 +85,38 @@ class NetworkProfile:
                 }
         return list(seen.values())
 
+    def json_post_endpoints(self, scope_only: bool = True) -> list[dict[str, Any]]:
+        """관찰된 JSON 본문 쓰기 요청(POST/PUT/PATCH) 엔드포인트.
+
+        본문이 JSON 객체인 요청만 모아 (메서드, 경로, 최상위 필드들, 예시 본문)로
+        정리한다. 예시 본문은 주입 시 다른 필드를 정상값으로 유지하는 데 쓰인다.
+        쿼리/폼과 달리 이 엔드포인트들은 json_body 입력 지점의 근거가 된다.
+        """
+        pool = self._scoped(self.requests) if scope_only else self.requests
+        seen: dict[tuple[str, str, tuple[str, ...]], dict[str, Any]] = {}
+        for r in pool:
+            if (r.method or "").upper() not in ("POST", "PUT", "PATCH"):
+                continue
+            if not r.post_data:
+                continue
+            try:
+                body = json.loads(r.post_data)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(body, dict) or not body:
+                continue
+            fields = tuple(sorted(body.keys()))
+            key = (r.method, r.path, fields)
+            if key not in seen:
+                seen[key] = {
+                    "method": r.method,
+                    "path": r.path,
+                    "fields": list(fields),
+                    "example_body": body,
+                    "status": r.status,
+                }
+        return list(seen.values())
+
     def js_resources(self, scope_only: bool = False) -> list[str]:
         pool = self._scoped(self.requests) if scope_only else self.requests
         urls = {r.url for r in pool if r.resource_type == "Script"}

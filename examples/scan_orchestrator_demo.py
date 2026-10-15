@@ -40,6 +40,12 @@ def main() -> None:
     parser.add_argument("--url", help="대상 URL (미지정 시 로컬 테스트 서버)")
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--depth", type=int, default=1)
+    parser.add_argument("--max-pages", type=int, default=15)
+    parser.add_argument("--spa", action="store_true",
+                        help="SPA 해시 라우팅(#/route) 크롤 (Angular 앱: Juice Shop 등)")
+    parser.add_argument("--exercise-forms", action="store_true",
+                        help="능동 크롤: 로그인/검색 폼을 테스트값으로 제출해 "
+                             "숨은 POST/JSON API 를 발견 (인가된 대상에만)")
     parser.add_argument("--time-limit", type=float, default=120.0)
     parser.add_argument("--port", type=int, default=8797)
     args = parser.parse_args()
@@ -57,7 +63,8 @@ def main() -> None:
         # 1) 정찰 — 입력 지점(공격 표면) 수집
         print("\n[1] 정찰: 입력 지점 수집")
         profile = ReconRunner(
-            headless=args.headless, max_depth=args.depth, max_pages=15, verbose=False
+            headless=args.headless, max_depth=args.depth, max_pages=args.max_pages,
+            keep_fragment=args.spa, exercise_forms=args.exercise_forms, verbose=False
         ).run(base)
         print(f"    입력 지점 {len(profile.input_points)}개: "
               f"{profile.input_points_by_kind()}")

@@ -58,7 +58,8 @@ class Verifier:
         loc = finding.location
         return InjectionTarget(
             url=loc.get("url", ""), param=loc.get("param", ""),
-            method=loc.get("method", "GET"), kind="query",
+            method=loc.get("method", "GET"), kind=loc.get("kind", "query"),
+            body_template=loc.get("body_template"),
         )
 
     def _verify_xss(self, finding, session):
