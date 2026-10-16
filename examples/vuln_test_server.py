@@ -42,6 +42,15 @@ _ACCOUNTS = {
     2: {"id": 2, "owner": "B", "email": "bob@example.com", "balance": 250},
 }
 
+# 베어러 토큰(로그인 시 "tok-<email>" 발급) → 소유 계정 id (profile 엔드포인트용)
+_TOKEN_OWNER = {"tok-alice@example.com": 1, "tok-bob@example.com": 2}
+
+# 저장형 XSS 검증용: 댓글을 서버에 보관(쓰기)했다가 조회 페이지에서 출력(읽기).
+import threading as _threading  # noqa: E402
+
+_COMMENTS: list[str] = []
+_COMMENTS_LOCK = _threading.Lock()
+
 
 def _token_of(cookie_header: str | None) -> str | None:
     if not cookie_header:
@@ -97,6 +106,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         parts = urlsplit(self.path)
+        if parts.path == "/api/comment":
+            # 저장형 XSS 쓰기 단계: 댓글을 escape 없이 서버에 보관
+            text = str(self._read_json_body().get("text", ""))
+            with _COMMENTS_LOCK:
+                _COMMENTS.append(text)
+            self._send_json({"stored": True, "count": len(_COMMENTS)})
+            return
         if parts.path not in ("/api/login", "/api/login_safe"):
             self._send_json({"error": "not found"}, status=404)
             return
@@ -119,7 +135,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
             row = cur.fetchone()
             if row:
-                self._send_json({"authenticated": True, "id": row[0], "email": row[1]})
+                # 로그인 성공 시 베어러 토큰 발급(JWT 유사). AuthHarness 가 이걸 추출해
+                # IDOR 등 인증 필요한 검사의 두 계정 컨텍스트를 자동 구성한다.
+                self._send_json({"authenticated": True, "id": row[0],
+                                 "email": row[1], "token": f"tok-{row[1]}"})
             else:
                 self._send_json({"authenticated": False}, status=401)
         except Exception as exc:  # noqa: BLE001 - 취약 서버: DB 오류를 응답에 노출
@@ -131,6 +150,44 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         parts = urlsplit(self.path)
         q = parse_qs(parts.query).get("q", [""])[0]
+
+        # 베어러 인증 path_id 엔드포인트 (IDOR 자동화 검증용)
+        #   /api/profile/{id}       → 소유권 검사 없음 (IDOR 취약)
+        #   /api/profile_safe/{id}  → 토큰 소유자만 (안전, 남의 것이면 403)
+        if parts.path.startswith(("/api/profile/", "/api/profile_safe/")):
+            safe = parts.path.startswith("/api/profile_safe/")
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:] if auth.startswith("Bearer ") else ""
+            owner_id = _TOKEN_OWNER.get(token)
+            if owner_id is None:
+                self._send_json({"error": "401 unauthenticated"}, status=401)
+                return
+            try:
+                pid = int(parts.path.rstrip("/").rsplit("/", 1)[-1])
+            except ValueError:
+                self._send_json({"error": "bad id"}, status=400)
+                return
+            acct = _ACCOUNTS.get(pid)
+            if acct is None:
+                self._send_json({"error": "404"}, status=404)
+                return
+            if safe and pid != owner_id:
+                self._send_json({"error": "403 forbidden"}, status=403)
+                return
+            # 취약(/api/profile): 소유권 검사 없이 어떤 프로필이든 반환 → IDOR
+            self._send_json(acct)
+            return
+
+        if parts.path in ("/comments", "/comments_safe"):
+            # 저장형 XSS 읽기 단계: 보관된 댓글을 페이지에 출력
+            with _COMMENTS_LOCK:
+                items = list(_COMMENTS)
+            if parts.path == "/comments_safe":
+                body = "".join(f"<li>{html.escape(c)}</li>" for c in items)  # 안전
+            else:
+                body = "".join(f"<li>{c}</li>" for c in items)  # 취약: escape 없음
+            self._send(f"<html><body><h1>Comments</h1><ul>{body}</ul></body></html>")
+            return
 
         if parts.path == "/reflect":
             # 취약: 사용자 입력을 그대로 출력

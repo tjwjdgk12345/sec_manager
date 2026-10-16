@@ -1,0 +1,124 @@
+"""저장형(Stored) XSS 탐지기 (OT 5주 요구: 반사형·저장형·DOM 구분).
+
+반사형과 달리 저장형은 **쓰기 지점**(댓글/후기 등)에 주입한 페이로드가 서버에
+보관됐다가 **다른 조회 페이지**에서 출력·실행된다. 따라서 2단계가 필요하다:
+
+  1. 쓰기: 고유 마커 페이로드를 쓰기 엔드포인트(POST JSON / 쿼리)로 전송해 저장
+  2. 읽기: 조회 페이지를 브라우저로 로드해, 그 마커가 DOM 으로 파싱/실행됐는지 확인
+
+실행 판정은 반사형과 동일하게 window 마커 + 고유 태그(getElementsByTagName)로 한다.
+(alert 대신 window 마커 — 다이얼로그가 자동화를 멈추므로)
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import requests
+
+from ..core.finding import VULN_XSS, Evidence, Finding
+from .base import Detector
+from .xss import XSSDetector
+
+
+@dataclass
+class StoredXSSTarget:
+    """저장형 XSS 검사 대상: 쓰기 지점 + 조회 페이지."""
+
+    write_url: str                 # 페이로드를 저장할 엔드포인트
+    write_param: str               # 저장할 필드/파라미터 이름
+    view_url: str                  # 저장된 내용이 출력되는 조회 페이지
+    write_kind: str = "json_body"  # json_body | query
+    method: str = "POST"
+    body_template: dict = field(default_factory=dict)  # json_body: 유지할 본문 틀
+
+
+class StoredXSSDetector(Detector):
+    vuln_type = VULN_XSS
+
+    def __init__(self, timeout: float = 10.0, settle: float = 0.6) -> None:
+        self.timeout = timeout
+        self.settle = settle
+
+    def _cookies(self, session) -> dict:
+        try:
+            return {c["name"]: c["value"] for c in session.driver.get_cookies()}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _write(self, target: StoredXSSTarget, payload: str, cookies: dict) -> None:
+        if target.write_kind == "json_body":
+            body = dict(target.body_template)
+            body[target.write_param] = payload
+            requests.request((target.method or "POST").upper(), target.write_url,
+                            json=body, cookies=cookies, timeout=self.timeout)
+        else:  # query
+            from ..core.urls import set_query_param
+            requests.get(set_query_param(target.write_url, target.write_param, payload),
+                        cookies=cookies, timeout=self.timeout)
+
+    def run(self, session, target: StoredXSSTarget) -> list[Finding]:  # type: ignore[override]
+        marker, tag, exec_prop, payload = XSSDetector()._make_probe()
+
+        # 1) 쓰기: 페이로드 저장
+        try:
+            self._write(target, payload, self._cookies(session) if session else {})
+        except Exception as exc:  # noqa: BLE001
+            return [Finding(
+                vuln_type=self.vuln_type,
+                location={"url": target.view_url, "method": "GET", "param": target.write_param},
+                signal="error", confidence=0.0,
+                evidence=Evidence(request=f"WRITE {target.write_url}",
+                                  detail={"error": str(exc)[:200]}),
+            )]
+
+        # 2) 읽기: 조회 페이지를 로드해 실행/파싱 확인
+        driver = session.driver
+        driver.get(target.view_url)
+        if self.settle:
+            time.sleep(self.settle)
+        try:
+            parsed = driver.execute_script(
+                f"return document.getElementsByTagName('{tag}').length;")
+            executed = driver.execute_script(f"return window.{exec_prop} || null;")
+        except Exception:  # noqa: BLE001
+            parsed, executed = 0, None
+
+        if executed == "HIT":
+            signal, confidence = "stored-executed", 0.95
+        elif parsed and parsed > 0:
+            signal, confidence = "stored-parsed", 0.8
+        else:
+            return []  # 저장은 됐으나 조회 페이지에서 실행/파싱 안 됨 → 취약 아님
+
+        src = driver.page_source or ""
+        return [Finding(
+            vuln_type=self.vuln_type,
+            location={"url": target.view_url, "method": "GET", "param": target.write_param},
+            signal=signal,
+            confidence=confidence,
+            evidence=Evidence(
+                request=f"WRITE {target.method} {target.write_url} [{target.write_param}] "
+                        f"→ VIEW GET {target.view_url}",
+                response_excerpt=self._excerpt(src, marker),
+                detail={"payload": payload, "dom_parsed_count": parsed,
+                        "script_executed": executed == "HIT",
+                        "write_url": target.write_url, "view_url": target.view_url},
+            ),
+            repro_steps=[
+                f"쓰기: {target.write_param} 에 페이로드 저장 → {target.write_url}",
+                f"읽기: 조회 페이지 로드 → {target.view_url}",
+                "조회 페이지에서 저장된 스크립트의 DOM 파싱/실행 확인",
+            ],
+            preconditions={"type": "stored", "write": target.write_url, "view": target.view_url},
+        )]
+
+    @staticmethod
+    def _excerpt(src: str, marker: str, span: int = 80) -> str:
+        idx = src.find(marker)
+        if idx < 0:
+            return ""
+        start = max(0, idx - span)
+        return src[start:idx + len(marker) + span].replace("\n", " ")
