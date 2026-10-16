@@ -46,6 +46,9 @@ def main() -> None:
     parser.add_argument("--exercise-forms", action="store_true",
                         help="능동 크롤: 로그인/검색 폼을 테스트값으로 제출해 "
                              "숨은 POST/JSON API 를 발견 (인가된 대상에만)")
+    parser.add_argument("--llm-crawl", action="store_true",
+                        help="능동 크롤에 LLM 조언층 사용(제출 판단을 LLM이 제안, "
+                             "파괴적 액션은 결정론 게이트가 거부). --exercise-forms 포함")
     parser.add_argument("--time-limit", type=float, default=120.0)
     parser.add_argument("--port", type=int, default=8797)
     args = parser.parse_args()
@@ -59,12 +62,20 @@ def main() -> None:
         base = f"http://127.0.0.1:{args.port}"
         print(f"로컬 테스트 서버 기동: {base}")
 
+    advisor = None
+    if args.llm_crawl:
+        from src.recon.form_advisor import LLMFormAdvisor  # noqa: E402
+        advisor = LLMFormAdvisor()
+        print("능동 크롤 LLM 조언층 활성화 (파괴적 액션은 결정론 게이트가 거부)")
+
     try:
         # 1) 정찰 — 입력 지점(공격 표면) 수집
         print("\n[1] 정찰: 입력 지점 수집")
         profile = ReconRunner(
             headless=args.headless, max_depth=args.depth, max_pages=args.max_pages,
-            keep_fragment=args.spa, exercise_forms=args.exercise_forms, verbose=False
+            keep_fragment=args.spa,
+            exercise_forms=args.exercise_forms or args.llm_crawl,
+            form_advisor=advisor, verbose=False,
         ).run(base)
         print(f"    입력 지점 {len(profile.input_points)}개: "
               f"{profile.input_points_by_kind()}")

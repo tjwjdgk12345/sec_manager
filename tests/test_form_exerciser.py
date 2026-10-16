@@ -1,0 +1,108 @@
+"""FormExerciser 결정 로직 테스트 (브라우저 불필요, 결정론적).
+
+핵심 검증: 하이브리드 안전 모델 — LLM 이 "제출하라"고 해도 파괴적 액션은
+결정론 게이트가 **무조건 거부**한다. 결정론 규칙(로그인/검색만) 동작도 확인.
+
+단독 실행:  python tests/test_form_exerciser.py
+pytest:     pytest tests/test_form_exerciser.py
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.recon.form_advisor import FormAdvice  # noqa: E402
+from src.recon.form_exercise import FormExerciser  # noqa: E402
+
+_EL = object()  # DOM 요소 대역(결정 로직은 요소 내용을 보지 않음)
+
+
+def _fields(*types: str):
+    return [(_EL, t, t) for t in types]
+
+
+# --- 결정론 규칙 -----------------------------------------------------------
+
+def test_deterministic_login_submits():
+    fx = FormExerciser()
+    d = fx._decide_deterministic(_fields("email", "password"), [(_EL, "Log in")])
+    assert not d.skip and d.intent == "login" and d.submit_label == "Log in"
+
+
+def test_deterministic_skips_non_auth_search():
+    fx = FormExerciser()
+    d = fx._decide_deterministic(_fields("text"), [(_EL, "Submit")])
+    assert d.skip and d.intent == "skipped-non-auth-search"
+
+
+def test_pick_safe_submit_skips_destructive():
+    fx = FormExerciser()
+    el, label = fx._pick_safe_submit([(_EL, "Delete account"), (_EL, "Search")])
+    assert label == "Search"  # 파괴적 'Delete' 건너뜀
+
+
+# --- LLM 조언 + 결정론 거부권 (하이브리드) --------------------------------
+
+def test_llm_submit_but_destructive_button_vetoed():
+    """LLM 이 제출하라 해도 지목 버튼이 파괴적이면 거부."""
+    fx = FormExerciser(advisor=object())
+    adv = FormAdvice(submit=True, intent="other", button="Confirm order")
+    d = fx._decide_with_advice(adv, [(_EL, "Confirm order")])
+    assert d.skip and "거부" in d.reason
+
+
+def test_llm_submit_with_only_destructive_buttons_vetoed():
+    """안전 버튼이 없고 파괴적 버튼만 있으면 Enter 제출도 거부."""
+    fx = FormExerciser(advisor=object())
+    adv = FormAdvice(submit=True, intent="other", button=None)
+    d = fx._decide_with_advice(adv, [(_EL, "Pay now"), (_EL, "Checkout")])
+    assert d.skip and "거부" in d.reason
+
+
+def test_llm_submit_false_skips():
+    fx = FormExerciser(advisor=object())
+    adv = FormAdvice(submit=False, intent="other", reason="부작용 우려")
+    d = fx._decide_with_advice(adv, [(_EL, "Log in")])
+    assert d.skip
+
+
+def test_llm_submit_safe_button_accepted():
+    """LLM 이 안전한 로그인 폼을 제출 승인 → 수용."""
+    fx = FormExerciser(advisor=object())
+    adv = FormAdvice(submit=True, intent="login", button="Log in",
+                     values={"email": "probe@example.com"})
+    d = fx._decide_with_advice(adv, [(_EL, "Log in")])
+    assert not d.skip and d.submit_label == "Log in" and d.values["email"]
+
+
+def test_llm_can_expand_coverage_beyond_login():
+    """결정론은 건너뛸 non-login/search 폼도, 안전하면 LLM 승인으로 제출 가능."""
+    fx = FormExerciser(advisor=object())
+    adv = FormAdvice(submit=True, intent="other", button="Apply filter")
+    d = fx._decide_with_advice(adv, [(_EL, "Apply filter")])
+    assert not d.skip and d.intent == "other"
+
+
+# --- 단독 실행 러너 --------------------------------------------------------
+
+def main() -> int:
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    passed = 0
+    for fn in tests:
+        try:
+            fn()
+            print(f"  [PASS] {fn.__name__}")
+            passed += 1
+        except AssertionError as e:
+            print(f"  [FAIL] {fn.__name__}: {e}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  [ERROR] {fn.__name__}: {e}")
+    print(f"결과: {passed}/{len(tests)} 통과")
+    return 0 if passed == len(tests) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

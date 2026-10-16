@@ -258,6 +258,7 @@ class ReconRunner:
         include_subdomains: bool = False,
         login: LoginConfig | None = None,
         exercise_forms: bool = False,
+        form_advisor: Any = None,
         verbose: bool = True,
     ) -> None:
         self.headless = headless
@@ -269,6 +270,9 @@ class ReconRunner:
         # 능동 크롤: 로그인/검색 폼을 테스트값으로 제출해 숨은 쓰기 API(POST/JSON) 유발.
         # 인가된 대상에만 사용 (기본 off). FormExerciser 의 안전 게이트가 적용된다.
         self.exercise_forms = exercise_forms
+        # LLM 조언 층(LLMFormAdvisor). 있으면 FormExerciser 가 제출 판단에 활용하되,
+        # 파괴적 액션 차단은 결정론 게이트가 최종 거부권을 가진다. (하이브리드)
+        self.form_advisor = form_advisor
         self.verbose = verbose
 
     def run(self, target_url: str) -> WebProfile:
@@ -283,7 +287,8 @@ class ReconRunner:
                     session.wait_for(self.login.success_selector, timeout=10)
 
             collector = NetworkCollector(session, scope_host=scope)
-            exerciser = FormExerciser(verbose=self.verbose) if self.exercise_forms else None
+            exerciser = (FormExerciser(advisor=self.form_advisor, verbose=self.verbose)
+                         if self.exercise_forms else None)
 
             def _after_visit(profile: Any) -> None:
                 # 각 페이지 방문 직후 네트워크 로그를 수집해 크롤과 동기화
