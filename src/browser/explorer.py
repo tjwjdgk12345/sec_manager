@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
+from ..core.urls import query_pairs
 from .session import BrowserSession
 
 # 페이지에서 링크/폼/버튼/입력을 한 번에 뽑아오는 브라우저측 스크립트.
@@ -214,7 +215,7 @@ class PageExplorer:
 
     def _endpoint_key(self, url: str) -> tuple[str, tuple[str, ...], str]:
         p = urlsplit(url)
-        params = tuple(sorted(k for k, _ in _parse_qs_keys(p.query)))
+        params = tuple(sorted(k for k, _ in query_pairs(url)))
         route = p.fragment if self.keep_fragment else ""
         return (p.path or "/", params, route)
 
@@ -304,8 +305,8 @@ class PageExplorer:
             final_url=self.session.current_url(),
             title=data.get("title", ""),
             depth=depth,
-            param_names=[k for k, _ in _parse_qs_keys(urlsplit(url).query)],
-            param_values={k: v for k, v in _parse_qs_keys(urlsplit(url).query)},
+            param_names=[k for k, _ in query_pairs(url)],
+            param_values={k: v for k, v in query_pairs(url)},
             links=links,
             forms=forms,
             buttons=data.get("buttons", []),
@@ -324,14 +325,3 @@ def _field(raw: dict[str, Any]) -> dict[str, Any]:
         "placeholder": raw.get("placeholder"),
         "required": bool(raw.get("required")),
     }
-
-
-def _parse_qs_keys(query: str) -> list[tuple[str, str]]:
-    """빈 값도 보존하며 (key, value) 쌍 목록 반환."""
-    pairs: list[tuple[str, str]] = []
-    for part in query.split("&"):
-        if not part:
-            continue
-        k, _, v = part.partition("=")
-        pairs.append((k, v))
-    return pairs

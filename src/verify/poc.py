@@ -10,14 +10,15 @@ PoCRunner 는 HTTP 기반 PoC 를 시간·횟수 제한 하에 실제로 실행�
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
 from ..core.finding import VULN_IDOR, VULN_SQLI, VULN_XSS, Finding
+from ..core.urls import set_query_param
 
 
 @dataclass
@@ -30,13 +31,11 @@ class PoC:
     curl: str                    # 사람이 복사해 쓸 수 있는 curl 명령
     headers: dict[str, str] = field(default_factory=dict)
     note: str = ""
+    json_body: dict[str, Any] | None = None  # json_body: 전송할 JSON 본문(페이로드 포함)
 
 
 def _url_with_param(url: str, param: str, value: str) -> str:
-    p = urlsplit(url)
-    q = dict(parse_qsl(p.query, keep_blank_values=True))
-    q[param] = value
-    return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
+    return set_query_param(url, param, value)
 
 
 class PoCRetriever:
@@ -72,29 +71,46 @@ class PoCGenerator:
         loc = finding.location
         url = loc.get("url", "")
         param = loc.get("param", "")
+        method = loc.get("method", "GET")
+        kind = loc.get("kind", "query")
         payload = PoCRetriever.payload_for(finding)
         headers = dict(extra_headers or {})
+        json_body: dict[str, Any] | None = None
 
         if finding.vuln_type == VULN_IDOR:
             # IDOR 은 식별자를 바꿔 피해자 객체를 요청 (공격자 세션 헤더 필요)
             run_url = url
             note = "공격자(A) 세션 쿠키로 피해자 객체 URL 을 요청"
+            hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
+            curl = f'curl -s{hdr} "{run_url}"'
+        elif kind == "json_body":
+            # JSON 본문의 해당 필드에 페이로드를 실어 POST/PUT/PATCH
+            template = loc.get("body_template") or {}
+            base = template.get(param, "1")
+            json_body = dict(template)
+            json_body[param] = f"{base}{payload}"
+            run_url = url
+            note = f"{param} 필드(JSON 본문)에 페이로드 주입"
+            headers.setdefault("Content-Type", "application/json")
+            hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
+            data = json.dumps(json_body, ensure_ascii=False)
+            curl = f"curl -s -X {method}{hdr} -d '{data}' \"{run_url}\""
         else:
             run_url = _url_with_param(url, param, payload) if param else url
             note = f"{param} 파라미터에 페이로드 주입"
-
-        hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
-        curl = f'curl -s{hdr} "{run_url}"'
+            hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
+            curl = f'curl -s{hdr} "{run_url}"'
 
         return PoC(
             vuln_type=finding.vuln_type,
-            method=loc.get("method", "GET"),
+            method=method,
             url=run_url,
             param=param,
             payload=payload,
             curl=curl,
             headers=headers,
             note=note,
+            json_body=json_body,
         )
 
 
@@ -115,7 +131,13 @@ class PoCRunner:
     def run(self, poc: PoC) -> PoCResult:
         t0 = time.monotonic()
         try:
-            r = requests.get(poc.url, headers=poc.headers, timeout=self.timeout)
+            if poc.json_body is not None:
+                r = requests.request(
+                    poc.method or "POST", poc.url, json=poc.json_body,
+                    headers=poc.headers, timeout=self.timeout,
+                )
+            else:
+                r = requests.get(poc.url, headers=poc.headers, timeout=self.timeout)
             return PoCResult(
                 status=r.status_code,
                 elapsed_s=round(time.monotonic() - t0, 3),

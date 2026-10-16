@@ -13,7 +13,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from ..core.finding import Finding
 
@@ -25,16 +25,19 @@ if TYPE_CHECKING:
 class InjectionTarget:
     """값을 주입할 구체적 위치.
 
-    - kind="query": url 의 쿼리 파라미터 `param` 에 값을 넣는다 (GET).
-    - kind="form" : page_url 페이지에서 name=`param` 필드를 채우고 제출한다.
+    - kind="query"    : url 의 쿼리 파라미터 `param` 에 값을 넣는다 (GET).
+    - kind="form"     : page_url 페이지에서 name=`param` 필드를 채우고 제출한다.
+    - kind="json_body": url 로 JSON 본문을 POST/PUT/PATCH 하되, body_template 의
+                        `param` 필드에 값을 주입한다(나머지 필드는 정상값 유지).
     """
 
     url: str                         # 대상 URL (query면 여기에 파라미터를 얹음)
     param: str                       # 주입할 파라미터/필드 이름
     method: str = "GET"
-    kind: str = "query"              # query | form
+    kind: str = "query"              # query | form | json_body
     page_url: str | None = None      # form: 폼이 있는 페이지 URL
     submit_selector: str | None = None  # form: 제출 버튼 CSS (없으면 form.submit())
+    body_template: dict[str, Any] | None = None  # json_body: 주입 시 유지할 본문 틀
 
 
 class Detector(ABC):
@@ -66,18 +69,28 @@ def _base_of(url: str) -> str:
 def target_from_input_point(ip: Any, base_url: str) -> InjectionTarget | None:
     """InputPoint 하나 → InjectionTarget.
 
-    query/form 만 일반 주입 대상으로 변환한다.
-    api_param/path_id 는 None 을 돌려준다(SQLi/IDOR 탐지기 단계에서 별도 처리).
+    query / api_param(GET) 은 쿼리 주입 대상으로, json_body 는 JSON 본문 주입 대상으로,
+    form 은 폼 주입 대상으로 변환한다. path_id 는 None (IDOR 단계에서 별도 처리).
     """
+    from ..core.urls import set_query_param
+
     base = _base_of(base_url)
     abs_url = base + (ip.location if ip.location.startswith("/") else "/" + ip.location)
-    if ip.kind == "query":
-        # 정찰이 관찰한 원래 값(example_value)을 URL 에 실어 기준값으로 전달.
-        # 문자열/LIKE 컨텍스트는 기준값이 실제 데이터와 매칭돼야 참/거짓 구분이 됨.
+
+    # query 와 GET api_param 은 동일하게 쿼리 파라미터 주입으로 다룬다.
+    # (api_param: SPA 뒤 XHR 로 발견된 엔드포인트 — Juice Shop /rest/products/search?q 등)
+    if ip.kind in ("query", "api_param") and (ip.method or "GET").upper() == "GET":
         example = getattr(ip, "example_value", None)
         if example:
-            abs_url = abs_url + "?" + urlencode({ip.param: example})
+            abs_url = set_query_param(abs_url, ip.param, example)
         return InjectionTarget(url=abs_url, param=ip.param, method="GET", kind="query")
+    # json_body: POST/PUT/PATCH JSON 본문의 한 필드에 주입 (나머지 필드는 틀에서 유지)
+    if ip.kind == "json_body":
+        body = getattr(ip, "body_example", None) or {ip.param: ""}
+        return InjectionTarget(
+            url=abs_url, param=ip.param, method=(ip.method or "POST").upper(),
+            kind="json_body", body_template=dict(body),
+        )
     if ip.kind == "form":
         page = None
         if ip.source.startswith("page:"):

@@ -16,13 +16,18 @@ from __future__ import annotations
 
 import time
 from difflib import SequenceMatcher
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
 from ..core.finding import VULN_SQLI, Evidence, Finding
+from ..core.urls import get_query_param, set_query_param
 from .base import Detector, InjectionTarget
-from .sqli_payloads import ERROR_PROBES, OBFUSCATIONS, boolean_pairs, obfuscate
+from .sqli_payloads import (
+    ERROR_PROBES,
+    boolean_pairs,
+    classic_boolean_pairs,
+    obfuscate,
+)
 
 # DB 오류 시그니처 (여러 DBMS)
 _DB_ERRORS = [
@@ -52,16 +57,15 @@ class SQLiDetector(Detector):
 
     @staticmethod
     def _url_with_param(url: str, param: str, value: str) -> str:
-        p = urlsplit(url)
-        q = dict(parse_qsl(p.query, keep_blank_values=True))
-        q[param] = value
-        return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
+        return set_query_param(url, param, value)
 
     @staticmethod
-    def _base_value(url: str, param: str) -> str:
+    def _base_value(target: InjectionTarget) -> str:
         """원본 요청에 쓸 기준값 (기존 값이 있으면 사용, 없으면 1)."""
-        q = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
-        return q.get(param) or "1"
+        if target.kind == "json_body":
+            v = (target.body_template or {}).get(target.param)
+            return "1" if v is None else str(v)
+        return get_query_param(target.url, target.param) or "1"
 
     def _cookies(self, session) -> dict:
         try:
@@ -69,24 +73,40 @@ class SQLiDetector(Detector):
         except Exception:  # noqa: BLE001
             return {}
 
-    def _get(self, url: str, cookies: dict):
+    def _probe(self, target: InjectionTarget, value: str, cookies: dict):
+        """주입 값을 대상 방식(쿼리/JSON 본문)에 맞게 실어 보낸다. (resp, 경과초) 반환.
+
+        - query     : GET, 쿼리 파라미터에 value 를 얹음
+        - json_body : POST/PUT/PATCH, 본문 틀의 `param` 필드만 value 로 치환
+        """
         t0 = time.monotonic()
-        r = requests.get(url, cookies=cookies, timeout=self.timeout)
+        if target.kind == "json_body":
+            body = dict(target.body_template or {})
+            body[target.param] = value
+            r = requests.request(
+                (target.method or "POST").upper(), target.url,
+                json=body, cookies=cookies, timeout=self.timeout,
+            )
+        else:
+            r = requests.get(
+                self._url_with_param(target.url, target.param, value),
+                cookies=cookies, timeout=self.timeout,
+            )
         return r, time.monotonic() - t0
 
     # --- 탐지 --------------------------------------------------------------
 
     def run(self, session, target: InjectionTarget) -> list[Finding]:
-        if target.kind != "query":
+        if target.kind not in ("query", "json_body"):
             return []  # 폼/기타는 이번 버전 범위 밖
 
         cookies = self._cookies(session) if session is not None else {}
-        base_val = self._base_value(target.url, target.param)
+        base_val = self._base_value(target)
+        method = (target.method or "GET").upper()
 
         try:
-            base_url = self._url_with_param(target.url, target.param, base_val)
-            base_resp, _ = self._get(base_url, cookies)
-        except Exception as exc:  # noqa: BLE001
+            base_resp, base_dt = self._probe(target, base_val, cookies)
+        except Exception:  # noqa: BLE001
             return []
 
         base_text = base_resp.text
@@ -96,10 +116,7 @@ class SQLiDetector(Detector):
         # 1) 오류 기반 (여러 컨텍스트의 구조 깨는 문자 시도)
         for probe in ERROR_PROBES:
             try:
-                r, _ = self._get(
-                    self._url_with_param(target.url, target.param, base_val + probe),
-                    cookies,
-                )
+                r, _ = self._probe(target, base_val + probe, cookies)
             except Exception:  # noqa: BLE001
                 continue
             new_errs = self._error_hits(r.text) - base_errs
@@ -115,12 +132,9 @@ class SQLiDetector(Detector):
         # 3) 시간 기반 (best-effort)
         if self.try_time_based:
             try:
-                _, base_dt = self._get(base_url, cookies)
                 for tmpl in _TIME_PAYLOADS:
                     payload = tmpl.format(v=base_val)
-                    _, dt = self._get(
-                        self._url_with_param(target.url, target.param, payload), cookies
-                    )
+                    _, dt = self._probe(target, payload, cookies)
                     if dt >= _TIME_THRESHOLD and dt - base_dt >= _TIME_THRESHOLD - 0.5:
                         signals["time-based"] = {"delay_s": round(dt, 2),
                                                  "payload": payload}
@@ -138,16 +152,19 @@ class SQLiDetector(Detector):
         return [
             Finding(
                 vuln_type=self.vuln_type,
-                location={"url": target.url, "method": "GET", "param": target.param},
+                location={"url": target.url, "method": method, "param": target.param,
+                          "kind": target.kind, "body_template": target.body_template},
                 signal=signal,
                 confidence=confidence,
                 evidence=Evidence(
-                    request=f"GET {target.url} [{target.param}] base={base_val!r}",
+                    request=f"{method} {target.url} [{target.param}] base={base_val!r}",
                     response_excerpt=self._error_excerpt(base_text, signals),
-                    detail={"signals": signals, "base_status": base_resp.status_code},
+                    detail={"signals": signals, "base_status": base_resp.status_code,
+                            "kind": target.kind},
                 ),
                 repro_steps=[
-                    f"기준 요청: {target.param}={base_val}",
+                    f"기준 요청: {target.param}={base_val}"
+                    + (" (JSON 본문)" if target.kind == "json_body" else ""),
                     "변형 요청과 비교: 오류 문자열 / 참·거짓 응답 차이 / 지연",
                     f"탐지 신호: {', '.join(signals.keys())}",
                 ],
@@ -159,34 +176,45 @@ class SQLiDetector(Detector):
     def _boolean_scan(
         self, target: InjectionTarget, base_val: str, base_text: str, cookies: dict
     ) -> dict | None:
-        """컨텍스트(숫자/문자열/LIKE)와 표현변형(원형//**/·대소문자)을 조합해 시도.
+        """불리언 기반 탐지 — 2단계로 요청 수를 억제한다.
 
-        참 응답은 기준과 거의 같고(주입 성립·참), 참과 거짓 응답이 뚜렷이 다르면 취약.
-        어떤 (컨텍스트, 표현) 조합에서 뚫렸는지 기록한다 — 필터 우회 여부를 보여줌.
+        1단계: 컨텍스트 × **여러 조건 표현**(=, 부등호, LIKE, BETWEEN, IN)을 원형으로 시도.
+               '1=1' 같은 특정 패턴을 막는 필터는 다른 조건으로 우회된다.
+        2단계: 1단계가 다 실패하면, 고전형 쌍에 **표현 변형**(/**/·대소문자·이중인코딩)을
+               적용해 공백/따옴표 필터 우회를 시도.
         """
+        # 1단계: 조건 다양화 (표현 변형 없음)
         for pair in boolean_pairs(base_val):
-            for obf_name in OBFUSCATIONS:
-                true_p = obfuscate(pair.true_payload, obf_name)
-                false_p = obfuscate(pair.false_payload, obf_name)
-                try:
-                    true_resp, _ = self._get(
-                        self._url_with_param(target.url, target.param, true_p), cookies
-                    )
-                    false_resp, _ = self._get(
-                        self._url_with_param(target.url, target.param, false_p), cookies
-                    )
-                except Exception:  # noqa: BLE001
-                    continue
-                sim_bt = self._similar(base_text, true_resp.text)
-                sim_tf = self._similar(true_resp.text, false_resp.text)
-                if sim_bt >= 0.9 and sim_tf <= 0.9:
-                    return {
-                        "context": pair.context,
-                        "obfuscation": obf_name,
-                        "sim_base_true": round(sim_bt, 3),
-                        "sim_true_false": round(sim_tf, 3),
-                        "true_payload": true_p,
-                    }
+            hit = self._try_pair(target, base_text, cookies, pair, "none")
+            if hit:
+                return hit
+        # 2단계: 표현 변형 (필터 우회) — 고전형 쌍에만
+        for pair in classic_boolean_pairs(base_val):
+            for obf_name in ("comment_space", "case", "double_url_encode"):
+                hit = self._try_pair(target, base_text, cookies, pair, obf_name)
+                if hit:
+                    return hit
+        return None
+
+    def _try_pair(self, target, base_text, cookies, pair, obf_name) -> dict | None:
+        true_p = obfuscate(pair.true_payload, obf_name)
+        false_p = obfuscate(pair.false_payload, obf_name)
+        try:
+            true_resp, _ = self._probe(target, true_p, cookies)
+            false_resp, _ = self._probe(target, false_p, cookies)
+        except Exception:  # noqa: BLE001
+            return None
+        sim_bt = self._similar(base_text, true_resp.text)
+        sim_tf = self._similar(true_resp.text, false_resp.text)
+        if sim_bt >= 0.9 and sim_tf <= 0.9:
+            return {
+                "context": pair.context,
+                "obfuscation": obf_name,
+                "condition": pair.true_payload,
+                "sim_base_true": round(sim_bt, 3),
+                "sim_true_false": round(sim_tf, 3),
+                "true_payload": true_p,
+            }
         return None
 
     # --- 판정 유틸 ---------------------------------------------------------

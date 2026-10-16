@@ -29,13 +29,19 @@ from .base import Detector
 
 @dataclass
 class IDORTarget:
-    """IDOR 검사에 필요한 두 계정 컨텍스트와 식별자."""
+    """IDOR 검사에 필요한 두 계정 컨텍스트와 식별자.
+
+    인증은 쿠키(cookies)와 헤더(headers) 둘 다 지원한다 — 쿠키 기반 세션뿐 아니라
+    JWT Bearer(Authorization 헤더)를 쓰는 앱(Juice Shop 등)도 다룰 수 있다.
+    """
 
     url_template: str            # 예: "http://host/account?id={id}" ({id} 치환)
     owner_id: str                # 공격자 A 소유 객체 id (기준)
     victim_id: str               # 피해자 B 소유 객체 id (접근 시도 대상)
-    attacker_cookies: dict = field(default_factory=dict)  # A 세션
-    victim_cookies: dict = field(default_factory=dict)     # B 세션(정답 확인용)
+    attacker_cookies: dict = field(default_factory=dict)  # A 세션 쿠키
+    victim_cookies: dict = field(default_factory=dict)     # B 세션 쿠키
+    attacker_headers: dict = field(default_factory=dict)   # A 세션 헤더(예: Authorization)
+    victim_headers: dict = field(default_factory=dict)     # B 세션 헤더
     param: str = "id"
 
 
@@ -45,18 +51,21 @@ class IDORDetector(Detector):
     def __init__(self, timeout: float = 10.0) -> None:
         self.timeout = timeout
 
-    def _get(self, url: str, cookies: dict):
-        return requests.get(url, cookies=cookies, timeout=self.timeout)
+    def _get(self, url: str, cookies: dict, headers: dict | None = None):
+        return requests.get(url, cookies=cookies, headers=headers or {},
+                            timeout=self.timeout)
 
     def run(self, session, target: IDORTarget) -> list[Finding]:  # type: ignore[override]
         tpl = target.url_template
         url_own = tpl.format(id=target.owner_id)
         url_victim = tpl.format(id=target.victim_id)
+        a_ck, a_hd = target.attacker_cookies, target.attacker_headers
+        v_ck, v_hd = target.victim_cookies, target.victim_headers
 
         try:
-            r_own = self._get(url_own, target.attacker_cookies)          # A→A
-            r_cross = self._get(url_victim, target.attacker_cookies)     # A→B (핵심)
-            r_victim = self._get(url_victim, target.victim_cookies)      # B→B (정답)
+            r_own = self._get(url_own, a_ck, a_hd)           # A→A
+            r_cross = self._get(url_victim, a_ck, a_hd)      # A→B (핵심)
+            r_victim = self._get(url_victim, v_ck, v_hd)     # B→B (정답)
         except Exception:  # noqa: BLE001
             return []
 

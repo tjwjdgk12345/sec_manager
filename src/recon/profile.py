@@ -9,7 +9,8 @@ PageExplorer(페이지 구조)와 NetworkCollector(네트워크 경로)의 결�
 
   - query      : URL 쿼리 파라미터 (GET)
   - form       : HTML 폼 필드 (method/action 기준)
-  - api_param  : XHR/Fetch API 의 쿼리/본문 파라미터
+  - api_param  : XHR/Fetch API 의 쿼리 파라미터 (GET)
+  - json_body  : XHR/Fetch API 의 JSON 본문 필드 (POST/PUT/PATCH) — 현대 API 공격면
   - path_id    : 경로에 박힌 식별자(숫자/UUID) — 주로 IDOR 후보
 
 ReconRunner 는 세션 하나에서 크롤 + 네트워크 수집 + 프로파일 결합을 한 번에 수행한다.
@@ -25,6 +26,7 @@ from urllib.parse import urlsplit
 from ..browser.explorer import CrawlResult, PageExplorer
 from ..browser.network import NetworkCollector, NetworkProfile
 from ..browser.session import BrowserSession
+from .form_exercise import FormExerciser
 
 # 경로 세그먼트가 식별자(IDOR 후보)로 보이는지 판단하는 패턴
 _NUMERIC_RE = re.compile(r"^\d+$")
@@ -63,7 +65,7 @@ class LoginConfig:
 
 @dataclass
 class InputPoint:
-    kind: str                 # query | form | api_param | path_id
+    kind: str                 # query | form | api_param | json_body | path_id
     method: str               # GET | POST | ...
     location: str             # 대상 경로/URL (path 우선)
     param: str                # 파라미터/필드 이름 또는 식별자 위치 표기
@@ -71,6 +73,7 @@ class InputPoint:
     source: str = ""          # 어디서 발견했는지 (디버그/증거용)
     vuln_hint: list[str] = field(default_factory=list)  # 우선 시도할 취약점 유형
     example_value: str | None = None  # 정찰이 관찰한 원래 값 (탐지 기준값으로 사용)
+    body_example: dict[str, Any] | None = None  # json_body: 관찰된 본문 전체(타 필드 유지용)
 
     def key(self) -> tuple[str, str, str, str]:
         return (self.kind, self.method, self.location, self.param)
@@ -174,13 +177,16 @@ def build_web_profile(
                 )
             )
 
-    # 3) API 엔드포인트 파라미터 → api_param 입력 지점
+    # 3) API 엔드포인트 쿼리 파라미터 → api_param 입력 지점 (GET 만)
+    #    POST/PUT/PATCH 의 본문 필드는 아래 json_body 가 담당하므로 중복 수집하지 않는다.
     for ep in network.api_endpoints():
+        if (ep.get("method") or "GET").upper() != "GET":
+            continue
         for pname in ep.get("params", []):
             add(
                 InputPoint(
                     kind="api_param",
-                    method=ep.get("method", "GET"),
+                    method="GET",
                     location=ep.get("path", ""),
                     param=pname,
                     source=f"api:{ep.get('method')} {ep.get('path')}",
@@ -188,7 +194,27 @@ def build_web_profile(
                 )
             )
 
-    # 4) 경로 식별자 → path_id 입력 지점 (IDOR 후보)
+    # 4) API JSON 본문 필드 → json_body 입력 지점 (POST/PUT/PATCH)
+    #    관찰된 JSON 쓰기 요청의 각 최상위 필드가 주입 대상. 예시 본문을 함께 실어
+    #    주입 시 나머지 필드를 정상값으로 유지한다. (현대 SPA API 공격면)
+    for ep in network.json_post_endpoints():
+        for fname in ep.get("fields", []):
+            example_body = ep.get("example_body") or {}
+            fval = example_body.get(fname)
+            add(
+                InputPoint(
+                    kind="json_body",
+                    method=ep.get("method", "POST"),
+                    location=ep.get("path", ""),
+                    param=fname,
+                    source=f"api-json:{ep.get('method')} {ep.get('path')}",
+                    vuln_hint=["sqli"],
+                    example_value=str(fval) if fval is not None else None,
+                    body_example=example_body,
+                )
+            )
+
+    # 5) 경로 식별자 → path_id 입력 지점 (IDOR 후보)
     #    페이지 URL + API 경로 모두에서 숫자/UUID 세그먼트를 찾는다.
     api_paths = [ep.get("path", "") for ep in network.api_endpoints()]
     page_paths = [urlsplit(p.url).path for p in crawl.pages.values()]
@@ -231,6 +257,7 @@ class ReconRunner:
         keep_fragment: bool = False,
         include_subdomains: bool = False,
         login: LoginConfig | None = None,
+        exercise_forms: bool = False,
         verbose: bool = True,
     ) -> None:
         self.headless = headless
@@ -239,6 +266,9 @@ class ReconRunner:
         self.keep_fragment = keep_fragment
         self.include_subdomains = include_subdomains
         self.login = login
+        # 능동 크롤: 로그인/검색 폼을 테스트값으로 제출해 숨은 쓰기 API(POST/JSON) 유발.
+        # 인가된 대상에만 사용 (기본 off). FormExerciser 의 안전 게이트가 적용된다.
+        self.exercise_forms = exercise_forms
         self.verbose = verbose
 
     def run(self, target_url: str) -> WebProfile:
@@ -253,6 +283,19 @@ class ReconRunner:
                     session.wait_for(self.login.success_selector, timeout=10)
 
             collector = NetworkCollector(session, scope_host=scope)
+            exerciser = FormExerciser(verbose=self.verbose) if self.exercise_forms else None
+
+            def _after_visit(profile: Any) -> None:
+                # 각 페이지 방문 직후 네트워크 로그를 수집해 크롤과 동기화
+                collector.collect()
+                # 능동 크롤: 폼을 안전하게 제출해 숨은 쓰기 API 를 유발한 뒤 재수집
+                if exerciser is not None and not profile.error:
+                    try:
+                        exerciser.exercise_current_page(session.driver, profile.url)
+                    except Exception:  # noqa: BLE001 - 폼 조작 실패가 크롤을 막지 않도록
+                        pass
+                    collector.collect()
+
             explorer = PageExplorer(
                 session,
                 max_depth=self.max_depth,
@@ -260,8 +303,7 @@ class ReconRunner:
                 keep_fragment=self.keep_fragment,
                 include_subdomains=self.include_subdomains,
                 verbose=self.verbose,
-                # 각 페이지 방문 직후 네트워크 로그를 수집해 크롤과 동기화
-                after_visit=lambda _p: collector.collect(),
+                after_visit=_after_visit,
             )
             crawl = explorer.crawl(target_url)
             network = collector.snapshot()

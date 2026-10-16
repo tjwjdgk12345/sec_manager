@@ -26,6 +26,7 @@ from examples.vuln_test_server import Handler, QuietServer  # noqa: E402
 from src.agent.orchestrator import Budget, ScanOrchestrator  # noqa: E402
 from src.browser.session import BrowserSession  # noqa: E402
 from src.core.triage import triage  # noqa: E402
+from src.detectors.base import InjectionTarget  # noqa: E402
 from src.detectors.idor import IDORDetector, IDORTarget  # noqa: E402
 from src.detectors.sqli import SQLiDetector  # noqa: E402
 from src.detectors.xss import XSSDetector  # noqa: E402
@@ -36,8 +37,9 @@ from src.verify.verifier import Verifier  # noqa: E402
 PORT = 8771
 
 # 기대값: 취약 경로(탐지돼야) / 안전 경로(탐지되면 안 됨)
-EXPECT_VULN = {"/reflect", "/product", "/search", "/filter", "/wafenc", "/account"}
-EXPECT_SAFE = {"/safe", "/product_safe", "/account_safe"}
+EXPECT_VULN = {"/reflect", "/product", "/search", "/filter", "/wafenc", "/wafop",
+               "/account", "/api/login"}
+EXPECT_SAFE = {"/safe", "/product_safe", "/account_safe", "/api/login_safe"}
 
 
 def run_pipeline() -> dict:
@@ -48,6 +50,16 @@ def run_pipeline() -> dict:
     idor_target = IDORTarget(
         url_template=f"{base}/account?id={{id}}", owner_id="1", victim_id="2",
         attacker_cookies={"token": "tokenA"}, victim_cookies={"token": "tokenB"},
+    )
+    # json_body(POST JSON 본문) SQLi — 취약/안전 각각 수동 타깃으로 결정적 검증
+    login_body = {"email": "alice@example.com", "password": "x"}
+    login_vuln = InjectionTarget(
+        url=f"{base}/api/login", param="email", method="POST",
+        kind="json_body", body_template=dict(login_body),
+    )
+    login_safe = InjectionTarget(
+        url=f"{base}/api/login_safe", param="email", method="POST",
+        kind="json_body", body_template=dict(login_body),
     )
     findings = []
     try:
@@ -60,6 +72,8 @@ def run_pipeline() -> dict:
             report = orch.run(session, profile, base)
             findings.extend(report.findings)
             findings.extend(IDORDetector().run(None, idor_target))
+            findings.extend(SQLiDetector().run(session, login_vuln))
+            findings.extend(SQLiDetector().run(session, login_safe))
             rep = triage(findings)
             verifier = Verifier(repeats=2)
             for c in rep.candidates:
