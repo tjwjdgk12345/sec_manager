@@ -24,3 +24,6 @@ reports/*.json
 docs/demo-guide.md
 PROJECT_PLAN.md
 reports/report.md
+
+# Gemini API 키 (절대 커밋 금지)
+.gemini_key

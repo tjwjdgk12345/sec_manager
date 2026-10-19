@@ -171,6 +171,26 @@ class SQLiDetector(Detector):
             )
         ]
 
+    # --- 특정 페이로드 재시도 (검색 기반 재시도 루프용) --------------------
+
+    def try_payload(self, session, target: InjectionTarget, payload: str) -> dict | None:
+        """advisor 가 제안한 페이로드 하나를 주입해 오류 기반 신호를 확인.
+
+        기본 스캔이 실패했을 때, 검색/휴리스틱이 제안한 대체 페이로드로 재시도하는
+        용도(OT 9-10주: 실패 시 수정해 재실행). 새 DB 오류가 나타나면 신호로 본다.
+        """
+        cookies = self._cookies(session) if session is not None else {}
+        base_val = self._base_value(target)
+        try:
+            base_resp, _ = self._probe(target, base_val, cookies)
+            inj_resp, _ = self._probe(target, payload, cookies)
+        except Exception:  # noqa: BLE001
+            return None
+        new_errs = self._error_hits(inj_resp.text) - self._error_hits(base_resp.text)
+        if new_errs:
+            return {"signal": "error-based", "errors": sorted(new_errs), "payload": payload}
+        return None
+
     # --- 불리언 스캔 (컨텍스트 × 표현변형) ---------------------------------
 
     def _boolean_scan(
