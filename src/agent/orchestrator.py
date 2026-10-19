@@ -60,11 +60,17 @@ class ScanOrchestrator:
         self,
         detectors: dict[str, Detector],
         budget: Budget | None = None,
+        router: Any = None,
         verbose: bool = True,
     ) -> None:
-        """detectors: vuln_type -> Detector (예: {"xss": XSSDetector()})."""
+        """detectors: vuln_type -> Detector (예: {"xss": XSSDetector()}).
+
+        router: LLMScanRouter(선택). 있으면 스캔 우선순위·탐지기 선택을 LLM 이 제안하고
+        결정론 게이트가 유효성을 보장한다. 없으면 vuln_hint 기반 결정론 순서.
+        """
         self.detectors = detectors
         self.budget = budget or Budget()
+        self.router = router
         self.verbose = verbose
 
     def _log(self, *a: Any) -> None:
@@ -81,6 +87,18 @@ class ScanOrchestrator:
         """
         return [vt for vt in input_point.vuln_hint if vt in self.detectors]
 
+    def _plan(self, profile: Any) -> list[tuple[Any, list[str]]]:
+        """스캔 계획(입력지점, 탐지기들)을 우선순위 순서로 만든다.
+
+        router 가 있으면 LLM 제안(+결정론 검증)을, 없으면 vuln_hint 기반 순서를 쓴다.
+        """
+        if self.router is not None:
+            try:
+                return self.router.plan(profile.input_points, list(self.detectors.keys()))
+            except Exception:  # noqa: BLE001 - 라우터 실패는 결정론으로 폴백
+                pass
+        return [(ip, self.select_detectors(ip)) for ip in profile.input_points]
+
     # --- 실행 --------------------------------------------------------------
 
     def run(
@@ -89,7 +107,7 @@ class ScanOrchestrator:
         report = ScanReport()
         start = time.monotonic()
 
-        for ip in profile.input_points:
+        for ip, chosen in self._plan(profile):
             elapsed = time.monotonic() - start
             if elapsed >= self.budget.time_limit_s:
                 report.stopped_reason = "time_limit"
@@ -100,7 +118,8 @@ class ScanOrchestrator:
                 self._log(f"[중단] 스캔 횟수 상한 {self.budget.max_scans} 도달")
                 break
 
-            chosen = self.select_detectors(ip)
+            # 등록되지 않은 탐지기는 제외(유효성) — 라우터/힌트 공통 가드
+            chosen = [vt for vt in chosen if vt in self.detectors]
             # hint 는 있는데 이 오케스트레이터에 등록되지 않은 유형 기록
             # (IDOR 등은 계정 컨텍스트가 필요해 범용 루프에 등록하지 않고 별도 실행)
             for vt in ip.vuln_hint:

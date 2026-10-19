@@ -1,0 +1,122 @@
+"""LLM 스캔 라우터 테스트 — Ollama/브라우저 불필요(가짜 LLM 클라이언트).
+
+검증:
+  - LLM 불가 시 결정론(hint 기반) 순서로 폴백
+  - LLM 제안을 등록 탐지기로 검증(미등록 탐지기 제외)
+  - LLM 이 누락한 지점은 뒤에 덧붙여 커버리지 유지
+  - 오케스트레이터가 계획 순서를 따르고 budget 이 실제 컷 (우선순위 실행)
+
+단독 실행:  python tests/test_scan_router.py
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from src.agent.orchestrator import Budget, ScanOrchestrator  # noqa: E402
+from src.agent.scan_router import LLMScanRouter  # noqa: E402
+from src.core.finding import VULN_SQLI  # noqa: E402
+from src.recon.profile import InputPoint  # noqa: E402
+
+
+class _FakeClient:
+    """OllamaClient 흉내: chat() 이 고정 content 를 돌려준다."""
+    def __init__(self, content: str, available: bool = True) -> None:
+        self._content = content
+        self._available = available
+
+    def is_available(self) -> bool:
+        return self._available
+
+    def chat(self, messages):
+        return type("R", (), {"content": self._content})()
+
+
+def _points():
+    return [
+        InputPoint(kind="query", method="GET", location="/a", param="q",
+                   vuln_hint=["sqli"]),
+        InputPoint(kind="query", method="GET", location="/b", param="q",
+                   vuln_hint=["xss", "sqli"]),
+    ]
+
+
+def test_fallback_when_unavailable():
+    r = LLMScanRouter(client=_FakeClient("", available=False))
+    plan = r.plan(_points(), ["xss", "sqli"])
+    assert [ip.location for ip, _ in plan] == ["/a", "/b"]        # 원래 순서
+    assert plan[1][1] == ["xss", "sqli"]                          # hint 기반
+
+
+def test_llm_reorders_and_drops_unregistered():
+    content = '{"plan":[{"index":1,"detectors":["xss","idor"]},{"index":0,"detectors":["sqli"]}]}'
+    r = LLMScanRouter(client=_FakeClient(content))
+    plan = r.plan(_points(), ["xss", "sqli"])
+    assert [ip.location for ip, _ in plan] == ["/b", "/a"]        # LLM 우선순위
+    assert plan[0][1] == ["xss"]                                  # idor(미등록) 제외
+
+
+def test_missing_index_appended_for_coverage():
+    content = '{"plan":[{"index":1,"detectors":["xss"]}]}'       # index 0 누락
+    r = LLMScanRouter(client=_FakeClient(content))
+    plan = r.plan(_points(), ["xss", "sqli"])
+    locs = [ip.location for ip, _ in plan]
+    assert locs == ["/b", "/a"]                                  # 누락분 뒤에 덧붙음
+    assert plan[1][1] == ["sqli"]                                # /a 는 hint 기반
+
+
+# --- 오케스트레이터가 계획 순서를 따르는지 (예산 내 우선순위 실행) ----------
+
+class _RecordingDetector:
+    vuln_type = VULN_SQLI
+
+    def __init__(self) -> None:
+        self.scanned: list[str] = []
+
+    def run(self, session, target):
+        self.scanned.append(target.url)
+        return []
+
+
+class _FixedRouter:
+    def plan(self, input_points, detector_names):
+        # /b 를 먼저 스캔하도록 우선순위 지정
+        order = sorted(input_points, key=lambda ip: ip.location, reverse=True)
+        return [(ip, ["sqli"]) for ip in order]
+
+
+def test_orchestrator_follows_plan_under_budget():
+    det = _RecordingDetector()
+    orch = ScanOrchestrator(detectors={"sqli": det},
+                            budget=Budget(max_scans=1), router=_FixedRouter(),
+                            verbose=False)
+    profile = type("P", (), {"input_points": _points()})()
+    orch.run(session=None, profile=profile, base_url="http://x")
+    assert det.scanned == ["http://x/b"]                         # 우선순위 1건만 (예산 컷)
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+    except Exception:
+        pass
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    passed = 0
+    for fn in tests:
+        try:
+            fn()
+            print(f"  [PASS] {fn.__name__}")
+            passed += 1
+        except AssertionError as e:
+            print(f"  [FAIL] {fn.__name__}: {e}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  [ERROR] {fn.__name__}: {e}")
+    print(f"결과: {passed}/{len(tests)} 통과")
+    return 0 if passed == len(tests) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -49,6 +49,9 @@ def main() -> None:
     parser.add_argument("--llm-crawl", action="store_true",
                         help="능동 크롤에 LLM 조언층 사용(제출 판단을 LLM이 제안, "
                              "파괴적 액션은 결정론 게이트가 거부). --exercise-forms 포함")
+    parser.add_argument("--llm-route", action="store_true",
+                        help="스캔 우선순위·탐지기 선택을 LLM 라우터가 제안(결정론 검증). "
+                             "큰 공격면+예산 제한 시 유리")
     parser.add_argument("--time-limit", type=float, default=120.0)
     parser.add_argument("--port", type=int, default=8797)
     args = parser.parse_args()
@@ -82,11 +85,17 @@ def main() -> None:
         for ip in profile.input_points:
             print(f"      - [{ip.kind}] {ip.location} param={ip.param} hint={ip.vuln_hint}")
 
-        # 2) 오케스트레이션 — vuln_hint 로 탐지기 자동 선택 후 스캔
-        print("\n[2] 탐지기 자동 선택 + 스캔")
+        # 2) 오케스트레이션 — (LLM 라우터 또는 vuln_hint) 로 탐지기 선택 후 스캔
+        print("\n[2] 탐지기 선택 + 스캔")
+        router = None
+        if args.llm_route:
+            from src.agent.scan_router import LLMScanRouter  # noqa: E402
+            router = LLMScanRouter(verbose=True)  # LLM 판단 과정 출력
+            print("LLM 스캔 라우터 활성화 (우선순위·탐지기 제안, 결정론 검증)")
         orch = ScanOrchestrator(
             detectors={"xss": XSSDetector(), "sqli": SQLiDetector()},
             budget=Budget(time_limit_s=args.time_limit, max_scans=100),
+            router=router,
         )
         with BrowserSession(headless=args.headless) as session:
             report = orch.run(session, profile, base)
