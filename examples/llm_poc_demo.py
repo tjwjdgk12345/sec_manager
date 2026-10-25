@@ -29,23 +29,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.detectors.base import InjectionTarget  # noqa: E402
 from src.detectors.sqli import SQLiDetector  # noqa: E402
-from src.llm.gemini import GeminiClient  # noqa: E402
 from src.verify.llm_poc import LLMPoCGenerator  # noqa: E402
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Gemini PoC 생성 데모")
+    parser = argparse.ArgumentParser(description="LLM PoC 생성 데모 (Gemini 또는 로컬 qwen)")
     parser.add_argument("--url", help="대상 URL (미지정 시 로컬 서버)")
     parser.add_argument("--param", default="q")
-    parser.add_argument("--model", default="gemini-2.0-flash")
     parser.add_argument("--out", default="reports/llm_poc.md")
     args = parser.parse_args()
 
-    client = GeminiClient(model=args.model)
-    if not client.is_available():
-        print("[오류] Gemini API 키가 없습니다.")
-        print("  환경변수 GEMINI_API_KEY 를 설정하거나, 프로젝트 루트에 .gemini_key 파일을 두세요.")
+    gen = LLMPoCGenerator()  # Gemini 키 있으면 Gemini, 없으면 로컬 qwen 자동 선택
+    if not gen.available():
+        print("[오류] 사용 가능한 LLM 백엔드가 없습니다.")
+        print("  로컬 qwen: Ollama 실행 + `ollama pull qwen2.5:7b`")
+        print("  또는 Gemini: 환경변수 GEMINI_API_KEY / 루트 .gemini_key 파일")
         sys.exit(1)
+    print(f"PoC 생성 백엔드: {gen.backend()}")
 
     server = None
     if args.url:
@@ -67,8 +67,8 @@ def main() -> None:
         f = findings[0]
         print(f"    확인: {f.summary_line()}")
 
-        print("[2] Gemini 로 PoC 생성")
-        md = LLMPoCGenerator(client).generate(f)
+        print(f"[2] {gen.backend()} 로 PoC 생성")
+        md = gen.generate(f)
     finally:
         if server is not None:
             server.shutdown()

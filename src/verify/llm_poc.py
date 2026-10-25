@@ -23,6 +23,18 @@ from ..core.finding import Finding
 from ..llm.gemini import GeminiClient
 from .poc import PoCGenerator
 
+
+def _default_client() -> Any:
+    """PoC 생성 백엔드 자동 선택: Gemini 키 있으면 Gemini, 없으면 로컬 qwen(Ollama).
+
+    둘 다 `generate(prompt, system=...)` 인터페이스를 제공하므로 생성 코드는 동일하다.
+    """
+    gem = GeminiClient()
+    if gem.is_available():
+        return gem
+    from ..llm.client import OllamaClient
+    return OllamaClient()
+
 _SYSTEM = (
     "너는 웹 보안 전문가다. 주어진 '이미 확인된 취약점'과 그 재현 증거를 바탕으로, "
     "권한 있는 테스트 환경(사용자 소유의 취약 실습 앱)에서 쓸 PoC 문서를 작성한다. "
@@ -58,13 +70,23 @@ _NEXT_STEP = {
 
 
 class LLMPoCGenerator:
-    """Gemini 로 Finding → 풍부한 PoC Markdown 생성."""
+    """LLM 으로 Finding → 풍부한 PoC Markdown 생성.
 
-    def __init__(self, client: GeminiClient | None = None) -> None:
-        self.client = client or GeminiClient()
+    백엔드는 Gemini(키 있을 때) 또는 로컬 qwen(Ollama) 둘 다 지원한다
+    (둘 다 generate(prompt, system) 제공). client 미지정 시 자동 선택.
+    """
+
+    def __init__(self, client: Any = None) -> None:
+        self.client = client or _default_client()
 
     def available(self) -> bool:
-        return self.client.is_available()
+        try:
+            return self.client.is_available()
+        except Exception:  # noqa: BLE001
+            return False
+
+    def backend(self) -> str:
+        return type(self.client).__name__
 
     def generate(self, finding: Finding) -> str:
         poc = PoCGenerator.build(finding)

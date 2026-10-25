@@ -122,6 +122,18 @@ class OllamaClient:
             raw=data,
         )
 
+    def generate(self, prompt: str, system: str | None = None) -> str:
+        """단발 생성 편의 메서드 (chat 래핑) — PoC 생성 등 도구 없이 텍스트만 필요할 때.
+
+        GeminiClient.generate 와 시그니처를 맞춰, 생성 레이어가 로컬(qwen)/원격(Gemini)을
+        같은 방식으로 호출할 수 있게 한다.
+        """
+        messages: list[dict[str, Any]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+        return self.chat(messages).content
+
     def is_available(self) -> bool:
         """서버가 떠 있고 지정 모델이 있는지 가볍게 확인."""
         try:
