@@ -15,7 +15,8 @@
    ├─ PageExplorer(링크/폼/입력)
    ├─ NetworkCollector(CDP: API 경로·JSON 본문 파라미터)
    ├─ 능동 크롤(FormExerciser): 로그인/검색 폼을 테스트값으로 제출해 숨은 POST API 발견
-   └─ 입력 지점 5종: query · form · api_param · json_body · path_id
+   └─ 입력 지점 9종: query · form · api_param · json_body · path_id ·
+                      header · cookie · file_upload · websocket
 ```
 
 ## 요구 사항
@@ -57,6 +58,8 @@ pytest 가 있으면: `.venv\Scripts\python -m pytest tests/`
 .venv\Scripts\python examples\idor_auto_demo.py          # 자동 로그인→토큰 추출→IDOR 자동 검사
 .venv\Scripts\python examples\stored_xss_demo.py --headless  # 저장형 XSS (쓰기→조회 실행)
 .venv\Scripts\python examples\remediation_demo.py        # 재현 실패→검색/휴리스틱 재시도 복구
+.venv\Scripts\python examples\exploit_demo.py            # 근거 있는 UNION 익스플로잇(테이블 실측 추출)
+#   exploit_demo --url <대상> --delay 0.3 : 외부 대상(Juice Shop 등) 젠틀하게 겨냥
 .venv\Scripts\python examples\verify_report_demo.py --headless  # 탐지→검증→Markdown 보고서
 
 # 개별 탐지기
@@ -106,6 +109,8 @@ src/
   detectors/idor.py    IDOR(두 계정 교차 접근 비교, 쿠키/베어러 헤더)
   verify/verifier.py   Verifier — 공격 재현해 성공 확정
   verify/remediation.py 검색/휴리스틱 재시도(재현 실패 시 대체 페이로드로 재실행)
+  verify/exploit.py    근거 있는 익스플로잇 빌더(UNION 컬럼수/테이블 실측 추출,
+                       컨텍스트 자동탐색, json_body, 블라인드 불리언 추출, delay)
   verify/poc.py        결정적 PoC 구성·실행(PoCRetriever/Generator/Runner)
   verify/llm_poc.py    Gemini 기반 풍부한 PoC 초안(증거 기반, 사람 검토용)
   verify/report.py     ReportGenerator — Markdown 보고서 자동생성
