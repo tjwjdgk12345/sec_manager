@@ -231,6 +231,22 @@ class Handler(BaseHTTPRequestHandler):
                     )
             finally:
                 conn.close()
+        elif parts.path == "/search_paren":
+            # 괄호로 감싼 LIKE 컨텍스트 (Juice Shop 검색 유사): 탈출에 ')) 필요
+            q = parse_qs(parts.query).get("q", [""])[0]
+            conn = _fresh_db()
+            try:
+                cur = conn.execute(
+                    f"SELECT id, name FROM products WHERE ((name LIKE '%{q}%'))"
+                )
+                rows = cur.fetchall()
+                body = "".join(f"<li>{r[0]}: {r[1]}</li>" for r in rows) or "(no result)"
+                self._send(f"<html><body><ul>{body}</ul></body></html>")
+            except Exception as exc:  # noqa: BLE001 - 오류 노출(ORDER BY 탐지 가능)
+                self._send(f"<html><body><p>SQL error: {exc}</p></body></html>",
+                           status=500)
+            finally:
+                conn.close()
         elif parts.path in ("/search", "/filter", "/wafop"):
             q = parse_qs(parts.query).get("q", [""])[0]
             # 순진한 필터: 공백이 들어오면 차단 (표현을 바꾸면 우회됨을 보여주기 위함)
