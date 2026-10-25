@@ -52,6 +52,17 @@ _COMMENTS: list[str] = []
 _COMMENTS_LOCK = _threading.Lock()
 
 
+def _cookie_value(cookie_header: str | None, name: str) -> str:
+    """Cookie 헤더에서 특정 이름의 값 추출 (없으면 빈 문자열)."""
+    if not cookie_header:
+        return ""
+    for part in cookie_header.split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == name:
+            return v
+    return ""
+
+
 def _token_of(cookie_header: str | None) -> str | None:
     if not cookie_header:
         return None
@@ -201,6 +212,25 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 body = "".join(f"<li>{c}</li>" for c in items)  # 취약: escape 없음
             self._send(f"<html><body><h1>Comments</h1><ul>{body}</ul></body></html>")
+            return
+
+        if parts.path in ("/ua_sqli", "/cookie_sqli"):
+            # 헤더/쿠키 값을 SQL 에 그대로 결합 (헤더/쿠키 주입 취약)
+            if parts.path == "/ua_sqli":
+                val = self.headers.get("User-Agent", "")
+            else:
+                val = _cookie_value(self.headers.get("Cookie"), "track")
+            conn = _fresh_db()
+            try:
+                cur = conn.execute(f"SELECT id, name FROM products WHERE name = '{val}'")
+                rows = cur.fetchall()
+                body = "".join(f"<li>{r[0]}: {r[1]}</li>" for r in rows) or "(no result)"
+                self._send(f"<html><body><ul>{body}</ul></body></html>")
+            except Exception as exc:  # noqa: BLE001 - 오류 노출
+                self._send(f"<html><body><p>SQL error: {exc}</p></body></html>",
+                           status=500)
+            finally:
+                conn.close()
             return
 
         if parts.path == "/reflect":

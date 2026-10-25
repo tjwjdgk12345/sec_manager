@@ -12,6 +12,8 @@ PageExplorer(페이지 구조)와 NetworkCollector(네트워크 경로)의 결�
   - api_param  : XHR/Fetch API 의 쿼리 파라미터 (GET)
   - json_body  : XHR/Fetch API 의 JSON 본문 필드 (POST/PUT/PATCH) — 현대 API 공격면
   - path_id    : 경로에 박힌 식별자(숫자/UUID) — 주로 IDOR 후보
+  - header     : 요청 헤더 값(User-Agent/Referer/X-Forwarded-For 등 주입 후보)
+  - cookie     : 관찰된 쿠키 값
 
 ReconRunner 는 세션 하나에서 크롤 + 네트워크 수집 + 프로파일 결합을 한 번에 수행한다.
 """
@@ -65,7 +67,7 @@ class LoginConfig:
 
 @dataclass
 class InputPoint:
-    kind: str                 # query | form | api_param | json_body | path_id
+    kind: str                 # query | form | api_param | json_body | path_id | header | cookie
     method: str               # GET | POST | ...
     location: str             # 대상 경로/URL (path 우선)
     param: str                # 파라미터/필드 이름 또는 식별자 위치 표기
@@ -236,6 +238,24 @@ def build_web_profile(
                         vuln_hint=["idor"],
                     )
                 )
+
+    # 6) 헤더/쿠키 입력 지점
+    #    헤더: 흔한 주입 후보(User-Agent/Referer/X-Forwarded-For)를 seed 경로에 부여.
+    #    쿠키: 크롤 중 '관찰된' 쿠키 이름(근거 있음)을 입력 지점으로 승격.
+    seed_path = urlsplit(target).path or "/"
+    for h in ("User-Agent", "Referer", "X-Forwarded-For"):
+        add(InputPoint(kind="header", method="GET", location=seed_path, param=h,
+                       source="candidate-header", vuln_hint=["sqli", "xss"]))
+    cookie_names: set[str] = set()
+    for r in network.requests:
+        ck = r.request_headers.get("Cookie") or r.request_headers.get("cookie")
+        for part in (ck or "").split(";"):
+            name = part.strip().split("=", 1)[0]
+            if name:
+                cookie_names.add(name)
+    for cn in sorted(cookie_names):
+        add(InputPoint(kind="cookie", method="GET", location=seed_path, param=cn,
+                       source="observed-cookie", vuln_hint=["sqli"]))
 
     return WebProfile(
         target=target,

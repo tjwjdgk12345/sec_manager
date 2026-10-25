@@ -69,6 +69,8 @@ class SQLiDetector(Detector):
         if target.kind == "json_body":
             v = (target.body_template or {}).get(target.param)
             return "1" if v is None else str(v)
+        if target.kind in ("header", "cookie"):
+            return "1"
         return get_query_param(target.url, target.param) or "1"
 
     def _cookies(self, session) -> dict:
@@ -91,6 +93,12 @@ class SQLiDetector(Detector):
                 (target.method or "POST").upper(), target.url,
                 json=body, cookies=cookies, timeout=self.timeout,
             )
+        elif target.kind == "header":
+            r = requests.get(target.url, headers={target.param: value},
+                            cookies=cookies, timeout=self.timeout)
+        elif target.kind == "cookie":
+            r = requests.get(target.url, cookies={**cookies, target.param: value},
+                            timeout=self.timeout)
         else:
             r = requests.get(
                 self._url_with_param(target.url, target.param, value),
@@ -104,7 +112,7 @@ class SQLiDetector(Detector):
     # --- 탐지 --------------------------------------------------------------
 
     def run(self, session, target: InjectionTarget) -> list[Finding]:
-        if target.kind not in ("query", "json_body"):
+        if target.kind not in ("query", "json_body", "header", "cookie"):
             return []  # 폼/기타는 이번 버전 범위 밖
 
         cookies = self._cookies(session) if session is not None else {}

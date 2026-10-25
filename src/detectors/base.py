@@ -34,7 +34,7 @@ class InjectionTarget:
     url: str                         # 대상 URL (query면 여기에 파라미터를 얹음)
     param: str                       # 주입할 파라미터/필드 이름
     method: str = "GET"
-    kind: str = "query"              # query | form | json_body
+    kind: str = "query"              # query | form | json_body | header | cookie
     page_url: str | None = None      # form: 폼이 있는 페이지 URL
     submit_selector: str | None = None  # form: 제출 버튼 CSS (없으면 form.submit())
     body_template: dict[str, Any] | None = None  # json_body: 주입 시 유지할 본문 틀
@@ -91,6 +91,10 @@ def target_from_input_point(ip: Any, base_url: str) -> InjectionTarget | None:
             url=abs_url, param=ip.param, method=(ip.method or "POST").upper(),
             kind="json_body", body_template=dict(body),
         )
+    # header/cookie: 요청 헤더·쿠키 값에 주입 (param 은 헤더/쿠키 이름)
+    if ip.kind in ("header", "cookie"):
+        return InjectionTarget(url=abs_url, param=ip.param,
+                               method=(ip.method or "GET").upper(), kind=ip.kind)
     if ip.kind == "form":
         page = None
         if ip.source.startswith("page:"):
