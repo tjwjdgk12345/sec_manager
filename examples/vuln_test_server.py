@@ -214,6 +214,20 @@ class Handler(BaseHTTPRequestHandler):
             self._send(f"<html><body><h1>Comments</h1><ul>{body}</ul></body></html>")
             return
 
+        if parts.path == "/blind":
+            # 블라인드 SQLi: 데이터 반영 없이 YES/NO 만, 오류 숨김 (불리언 추출 검증용)
+            pid = parse_qs(parts.query).get("id", ["1"])[0]
+            conn = _fresh_db()
+            try:
+                found = conn.execute(
+                    f"SELECT 1 FROM products WHERE id={pid} LIMIT 1").fetchone()
+                self._send("<html><body>" + ("YES" if found else "NO") + "</body></html>")
+            except Exception:  # noqa: BLE001 - 블라인드: 오류 숨김 → NO
+                self._send("<html><body>NO</body></html>")
+            finally:
+                conn.close()
+            return
+
         if parts.path in ("/ua_sqli", "/cookie_sqli"):
             # 헤더/쿠키 값을 SQL 에 그대로 결합 (헤더/쿠키 주입 취약)
             if parts.path == "/ua_sqli":
