@@ -53,6 +53,9 @@ def main() -> None:
                         help="스캔 우선순위·탐지기 선택을 LLM 라우터가 제안(결정론 검증). "
                              "큰 공격면+예산 제한 시 유리")
     parser.add_argument("--time-limit", type=float, default=120.0)
+    parser.add_argument("--delay", type=float, default=0.0,
+                        help="젠틀 모드: SQLi 요청 간 간격(초). 연약한/공유 대상"
+                             "(Juice Shop 등)을 과부하로 죽이지 않도록 (예: 0.3)")
     parser.add_argument("--port", type=int, default=8797)
     args = parser.parse_args()
 
@@ -92,8 +95,10 @@ def main() -> None:
             from src.agent.scan_router import LLMScanRouter  # noqa: E402
             router = LLMScanRouter(verbose=True)  # LLM 판단 과정 출력
             print("LLM 스캔 라우터 활성화 (우선순위·탐지기 제안, 결정론 검증)")
+        if args.delay:
+            print(f"젠틀 모드: SQLi 요청 간 {args.delay}s 간격 (공유/연약 대상 보호)")
         orch = ScanOrchestrator(
-            detectors={"xss": XSSDetector(), "sqli": SQLiDetector()},
+            detectors={"xss": XSSDetector(), "sqli": SQLiDetector(delay=args.delay)},
             budget=Budget(time_limit_s=args.time_limit, max_scans=100),
             router=router,
         )

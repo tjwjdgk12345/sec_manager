@@ -49,9 +49,13 @@ _TIME_THRESHOLD = 2.5  # 초
 class SQLiDetector(Detector):
     vuln_type = VULN_SQLI
 
-    def __init__(self, timeout: float = 10.0, try_time_based: bool = True) -> None:
+    def __init__(self, timeout: float = 10.0, try_time_based: bool = True,
+                 delay: float = 0.0) -> None:
         self.timeout = timeout
         self.try_time_based = try_time_based
+        # 요청 간 간격(초) — 연약한/공유 대상(Juice Shop 등)을 과부하로 죽이지 않도록.
+        # 지연은 경과시간 측정 밖에서 적용해 시간 기반 탐지에 영향 없음.
+        self.delay = delay
 
     # --- HTTP 헬퍼 ---------------------------------------------------------
 
@@ -92,7 +96,10 @@ class SQLiDetector(Detector):
                 self._url_with_param(target.url, target.param, value),
                 cookies=cookies, timeout=self.timeout,
             )
-        return r, time.monotonic() - t0
+        dt = time.monotonic() - t0
+        if self.delay:                 # 경과시간 측정 후 지연 (시간 기반 탐지 보존)
+            time.sleep(self.delay)
+        return r, dt
 
     # --- 탐지 --------------------------------------------------------------
 
