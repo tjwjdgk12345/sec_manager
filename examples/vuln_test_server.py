@@ -106,6 +106,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         parts = urlsplit(self.path)
+        if parts.path == "/api/search":
+            # JSON 본문 검색 API (결과 반영형) — json_body UNION 추출 검증용
+            q = str(self._read_json_body().get("q", ""))
+            conn = _fresh_db()
+            try:
+                cur = conn.execute(
+                    f"SELECT id, name FROM products WHERE name LIKE '%{q}%'"
+                )
+                self._send_json({"results": [[r[0], r[1]] for r in cur.fetchall()]})
+            except Exception as exc:  # noqa: BLE001 - 오류 노출(ORDER BY 탐지 가능)
+                self._send_json({"error": f"SQL error: {exc}"}, status=500)
+            finally:
+                conn.close()
+            return
         if parts.path == "/api/comment":
             # 저장형 XSS 쓰기 단계: 댓글을 escape 없이 서버에 보관
             text = str(self._read_json_body().get("text", ""))
