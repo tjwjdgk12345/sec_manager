@@ -14,6 +14,8 @@ PageExplorer(페이지 구조)와 NetworkCollector(네트워크 경로)의 결�
   - path_id    : 경로에 박힌 식별자(숫자/UUID) — 주로 IDOR 후보
   - header     : 요청 헤더 값(User-Agent/Referer/X-Forwarded-For 등 주입 후보)
   - cookie     : 관찰된 쿠키 값
+  - file_upload: 파일 업로드 폼 필드(표면 인식 — 파일명/Content-Type 공격면)
+  - websocket  : WebSocket/socket.io 채널(표면 인식)
 
 ReconRunner 는 세션 하나에서 크롤 + 네트워크 수집 + 프로파일 결합을 한 번에 수행한다.
 """
@@ -67,7 +69,7 @@ class LoginConfig:
 
 @dataclass
 class InputPoint:
-    kind: str                 # query | form | api_param | json_body | path_id | header | cookie
+    kind: str                 # query|form|api_param|json_body|path_id|header|cookie|file_upload|websocket
     method: str               # GET | POST | ...
     location: str             # 대상 경로/URL (path 우선)
     param: str                # 파라미터/필드 이름 또는 식별자 위치 표기
@@ -149,6 +151,13 @@ def build_web_profile(
             itype = (i.get("type") or "").lower()
             # 값을 담는 필드만 (버튼/서브밋 제외)
             if itype in ("submit", "button", "reset", "image"):
+                continue
+            if itype == "file":
+                # 파일 업로드 지점(표면 인식) — 파일명/Content-Type 조작 공격면
+                add(InputPoint(kind="file_upload", method=method, location=loc,
+                               param=name, input_type="file",
+                               source=f"page:{fm.get('page','')} form#{fm.get('id') or '-'}",
+                               vuln_hint=[]))
                 continue
             hint = ["xss", "sqli"] if method == "POST" else ["xss", "sqli"]
             add(
@@ -256,6 +265,14 @@ def build_web_profile(
     for cn in sorted(cookie_names):
         add(InputPoint(kind="cookie", method="GET", location=seed_path, param=cn,
                        source="observed-cookie", vuln_hint=["sqli"]))
+
+    # 7) WebSocket/socket.io 엔드포인트 (표면 인식 — 실시간 채널 공격면)
+    for r in network.requests:
+        scheme = urlsplit(r.url).scheme.lower()
+        if scheme in ("ws", "wss") or "socket.io" in r.path:
+            add(InputPoint(kind="websocket", method=r.method or "GET",
+                           location=r.path, param="(channel)",
+                           source=f"net:{r.url[:80]}", vuln_hint=[]))
 
     return WebProfile(
         target=target,
