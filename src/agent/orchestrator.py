@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..core.finding import Finding
+from ..core.finding import VULN_SQLI, Finding
 from ..detectors.base import Detector, target_from_input_point
 
 if TYPE_CHECKING:
@@ -61,17 +61,34 @@ class ScanOrchestrator:
         detectors: dict[str, Detector],
         budget: Budget | None = None,
         router: Any = None,
+        idor_detector: Any = None,
+        auth_contexts: list[Any] | None = None,
+        run_exploit: bool = False,
+        delay: float = 0.0,
         verbose: bool = True,
     ) -> None:
         """detectors: vuln_type -> Detector (예: {"xss": XSSDetector()}).
 
         router: LLMScanRouter(선택). 있으면 스캔 우선순위·탐지기 선택을 LLM 이 제안하고
         결정론 게이트가 유효성을 보장한다. 없으면 vuln_hint 기반 결정론 순서.
+
+        idor_detector + auth_contexts: 주어지면 오케스트레이터가 path_id 입력 지점에
+        대해 IDOR 도 직접 관리한다(두 인증 컨텍스트로 IDORTarget 자동 구성). 전엔 별도
+        실행이던 IDOR 를 통합한 것.
+        run_exploit: 확인된 SQLi finding 에 완성형 UNION 익스플로잇을 실측해 붙인다.
+        delay: 요청 간 간격(젠틀 모드, 익스플로잇에 전달).
         """
         self.detectors = detectors
         self.budget = budget or Budget()
         self.router = router
+        self.idor_detector = idor_detector
+        self.auth_contexts = auth_contexts or []
+        self.run_exploit = run_exploit
+        self.delay = delay
         self.verbose = verbose
+
+    def _idor_ready(self) -> bool:
+        return self.idor_detector is not None and len(self.auth_contexts) >= 2
 
     def _log(self, *a: Any) -> None:
         if self.verbose:
@@ -118,6 +135,11 @@ class ScanOrchestrator:
                 self._log(f"[중단] 스캔 횟수 상한 {self.budget.max_scans} 도달")
                 break
 
+            # IDOR: path_id 입력 지점 + 인증 컨텍스트 2개 → 오케스트레이터가 직접 관리
+            if ip.kind == "path_id" and self._idor_ready():
+                self._run_idor(ip, base_url, report)
+                continue
+
             # 등록되지 않은 탐지기는 제외(유효성) — 라우터/힌트 공통 가드
             chosen = [vt for vt in chosen if vt in self.detectors]
             # hint 는 있는데 이 오케스트레이터에 등록되지 않은 유형 기록
@@ -149,11 +171,44 @@ class ScanOrchestrator:
                 for f in found:
                     if f.signal != "error":
                         report.findings.append(f)
+                        self._maybe_exploit(f, session)
                         self._log(f"        → {f.summary_line()}")
 
         report.elapsed_s = time.monotonic() - start
         report.findings = _dedup(report.findings)
         return report
+
+    def _maybe_exploit(self, finding: Finding, session: Any) -> None:
+        """확인된 SQLi finding 에 완성형 UNION 익스플로잇을 실측해 붙인다(run_exploit 시)."""
+        if not self.run_exploit or finding.vuln_type != VULN_SQLI:
+            return
+        try:
+            from ..verify.exploit import attach_exploit
+            ex = attach_exploit(finding, session=session, delay=self.delay)
+            if ex and ex.confirmed:
+                self._log(f"          ⤷ 완성형 익스플로잇: {ex.summary()}")
+        except Exception:  # noqa: BLE001 - 익스플로잇 실패가 스캔을 막지 않도록
+            pass
+
+    def _run_idor(self, ip: Any, base_url: str, report: ScanReport) -> None:
+        """path_id 입력 지점 + 두 인증 컨텍스트로 IDORTarget 을 구성해 IDOR 검사."""
+        from ..detectors.idor import IDORTarget
+        a, b = self.auth_contexts[0], self.auth_contexts[1]
+        url_template = base_url.rstrip("/") + ip.location  # 예: .../rest/basket/{id}
+        if "{id}" not in url_template:
+            return
+        target = IDORTarget(
+            url_template=url_template, owner_id=a.owned_id, victim_id=b.owned_id,
+            attacker_headers=getattr(a, "headers", {}),
+            victim_headers=getattr(b, "headers", {}), param="id",
+        )
+        self._log(f"[스캔] idor ← [path_id] {ip.location} (A={a.owned_id}, B={b.owned_id})")
+        found = self.idor_detector.run(None, target)
+        report.scans_run += 1
+        for f in found:
+            if f.signal != "error":
+                report.findings.append(f)
+                self._log(f"        → {f.summary_line()}")
 
 
 def _dedup(findings: list[Finding]) -> list[Finding]:
