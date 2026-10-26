@@ -74,9 +74,11 @@ class ReportGenerator:
             lines.append(f"- 검증: {'✅ 확정 — ' if f.verified else '⚠️ 미확정 — '}{f.verify_note}")
             lines.append(f"- 우선순위 근거: {c.rationale}")
             lines.append("")
-            ge = (f.evidence.detail or {}).get("grounded_exploit")
+            detail = f.evidence.detail or {}
+            ge = detail.get("grounded_exploit")
+            cp = detail.get("complete_poc")
             if ge and ge.get("confirmed"):
-                # 완성형 PoC — 실제 타깃 탐침으로 검증된 익스플로잇(추측 아님)
+                # SQLi 완성형 — 실제 타깃 탐침으로 검증된 UNION 익스플로잇
                 lines.append("**완성형 PoC (실측 검증된 익스플로잇)**")
                 lines.append("")
                 lines.append(f"- 주입 컨텍스트: UNION `{ge.get('context')}`, "
@@ -89,6 +91,27 @@ class ReportGenerator:
                 lines.append("```")
                 lines.append("")
                 lines.append(f"> 탐지 프로브(최소 재현): `{poc.curl}`")
+            elif cp and cp.get("type") == "idor":
+                # IDOR 완성형 — 공격자 자격으로 피해자 객체 접근(실제 재현 명령)
+                lines.append("**완성형 PoC (인증 교차 접근)**")
+                lines.append("")
+                lines.append(f"- {cp.get('note','')}")
+                lines.append("")
+                lines.append("```bash")
+                lines.append(cp.get("curl", poc.curl))
+                lines.append("```")
+                if cp.get("returned"):
+                    lines.append(f"- 반환된 피해자 데이터: `{cp['returned'][:180]}`")
+            elif cp and cp.get("type") == "xss":
+                # XSS 완성형 — 브라우저 실행(curl 아님) + 무기화 페이로드
+                lines.append("**완성형 PoC (브라우저 실행)**")
+                lines.append("")
+                lines.append(f"- {cp.get('note','')}")
+                lines.append(f"- 브라우저에서 열기: `{cp.get('browser_url','')}`")
+                lines.append("")
+                lines.append("```html")
+                lines.append(cp.get("weaponized", ""))
+                lines.append("```")
             else:
                 lines.append("**재현(PoC)**")
                 lines.append("")
@@ -107,9 +130,9 @@ class ReportGenerator:
             if f.evidence.response_excerpt:
                 lines.append(f"- 응답 근거: `{f.evidence.response_excerpt[:160]}`")
             if f.evidence.detail:
-                # grounded_exploit 은 위 완성형 PoC 로 이미 표시하므로 상세에선 제외
+                # 완성형 PoC 키는 위에서 이미 표시하므로 상세 덤프에선 제외
                 shown = {k: v for k, v in f.evidence.detail.items()
-                         if k != "grounded_exploit"}
+                         if k not in ("grounded_exploit", "complete_poc")}
                 lines.append(f"- 상세: `{shown}`")
             lines.append("")
             lines.append(f"**조치 방안**: {_REMEDIATION.get(f.vuln_type, '-')}")

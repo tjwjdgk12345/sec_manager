@@ -46,6 +46,7 @@ def generate_html(candidates: list[Any], target: str,
         f = c.finding
         loc = f.location
         ge = (f.evidence.detail or {}).get("grounded_exploit")
+        cp = (f.evidence.detail or {}).get("complete_poc")
         sev = c.severity.upper()
         vcls = "ok" if f.verified else "warn"
         vtxt = "✅ 검증 확정" if f.verified else "⚠️ 미확정"
@@ -59,6 +60,23 @@ def generate_html(candidates: list[Any], target: str,
                 + (f'<div class="extracted">추출 데이터: <code>{_esc(ge.get("extracted",""))[:400]}</code></div>'
                    if ge.get("extracted") else "")
                 + f'<pre><code>{_esc(ge.get("curl",""))}</code></pre></div>'
+            )
+        elif cp and cp.get("type") == "idor":
+            poc_block = (
+                '<div class="poc complete"><div class="poc-h">완성형 PoC '
+                '<span class="badge-c">인증 교차 접근</span></div>'
+                f'<div class="meta">{_esc(cp.get("note",""))}</div>'
+                f'<pre><code>{_esc(cp.get("curl",""))}</code></pre>'
+                + (f'<div class="extracted">반환된 피해자 데이터: <code>{_esc(cp.get("returned",""))[:300]}</code></div>'
+                   if cp.get("returned") else "") + '</div>'
+            )
+        elif cp and cp.get("type") == "xss":
+            poc_block = (
+                '<div class="poc complete"><div class="poc-h">완성형 PoC '
+                '<span class="badge-c">브라우저 실행</span></div>'
+                f'<div class="meta">{_esc(cp.get("note",""))}</div>'
+                f'<div class="extracted">브라우저에서 열기: <code>{_esc(cp.get("browser_url",""))[:200]}</code></div>'
+                f'<pre><code>{_esc(cp.get("weaponized",""))}</code></pre></div>'
             )
         else:
             poc_block = (f'<div class="poc"><div class="poc-h">재현 PoC</div>'

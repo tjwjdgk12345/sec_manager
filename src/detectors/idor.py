@@ -88,6 +88,23 @@ class IDORDetector(Detector):
         if not vulnerable:
             return []
 
+        # 완성형 PoC: 공격자 자격으로 피해자 객체를 요청하는 '실제 재현 명령'.
+        # 토큰/쿠키 값은 리포트에 그대로 싣지 않고 플레이스홀더로(자격증명 유출 방지).
+        auth_flags = ""
+        if a_hd:
+            auth_flags = " " + " ".join(
+                f'-H "{k}: Bearer <ATTACKER_TOKEN>"' if k.lower() == "authorization"
+                else f'-H "{k}: <{k}>"' for k in a_hd)
+        elif a_ck:
+            auth_flags = " " + " ".join(f'-b "{k}=<ATTACKER_{k.upper()}>"' for k in a_ck)
+        complete_poc = {
+            "type": "idor",
+            "curl": f"curl -s{auth_flags} \"{url_victim}\"",
+            "note": (f"공격자(A) 자격으로 피해자(B) 객체(id={target.victim_id}) 요청 → "
+                     f"HTTP {r_cross.status_code} + 피해자 데이터 반환"),
+            "returned": r_cross.text[:200].replace("\n", " "),
+        }
+
         return [
             Finding(
                 vuln_type=self.vuln_type,
@@ -106,6 +123,7 @@ class IDORDetector(Detector):
                         "own_differs": own_differs,
                         "owner_id": target.owner_id,
                         "victim_id": target.victim_id,
+                        "complete_poc": complete_poc,
                     },
                 ),
                 repro_steps=[
