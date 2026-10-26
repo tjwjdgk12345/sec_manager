@@ -22,7 +22,7 @@ from typing import Any
 from ..core.finding import VULN_SQLI, Finding
 from ..detectors.base import InjectionTarget
 from ..llm.gemini import GeminiClient
-from .exploit import UnionExploitBuilder
+from .exploit import UnionExploitBuilder, detect_db_engine  # detect_db_engine: 재export
 from .poc import PoCGenerator
 
 
@@ -69,31 +69,6 @@ dual 같은 MySQL 전용 구문을 쓰지 말고 sqlite_master 등 SQLite 문법
 3. **영향** — 공격자가 얻을 수 있는 것
 4. **조치 방안** — 구체적 수정 방법
 """
-
-# 오류 시그니처 → DB 엔진 (탐지 증거만으로 방언을 판별 — 검색 불필요)
-_DB_SIGNATURES = [
-    ("SQLite", ["sqlite", "unrecognized token", "near \"", "no such column",
-                "no such table"]),
-    ("MySQL", ["you have an error in your sql", "mysql", "mariadb"]),
-    ("PostgreSQL", ["pg::", "psql", "postgres", "pg_"]),
-    ("Microsoft SQL Server", ["odbc", "sql server", "mssql",
-                              "unclosed quotation mark"]),
-    ("Oracle", ["ora-", "oracle", "quoted string not properly terminated"]),
-]
-
-
-def detect_db_engine(finding: Finding) -> str:
-    """탐지 증거(오류 문자열·응답)에서 DB 엔진을 추정. 못 찾으면 '불명'."""
-    import json as _json
-    ev = finding.evidence
-    blob = (" ".join([
-        ev.response_excerpt or "",
-        _json.dumps(ev.detail, ensure_ascii=False) if ev.detail else "",
-    ])).lower()
-    for engine, sigs in _DB_SIGNATURES:
-        if any(s in blob for s in sigs):
-            return engine
-    return "불명"
 
 _NEXT_STEP = {
     "sqli": "UNION 기반으로 컬럼 수를 맞춰 데이터 열람(DB/테이블 열거)",

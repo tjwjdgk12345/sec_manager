@@ -74,11 +74,27 @@ class ReportGenerator:
             lines.append(f"- 검증: {'✅ 확정 — ' if f.verified else '⚠️ 미확정 — '}{f.verify_note}")
             lines.append(f"- 우선순위 근거: {c.rationale}")
             lines.append("")
-            lines.append("**재현(PoC)**")
-            lines.append("")
-            lines.append("```bash")
-            lines.append(poc.curl)
-            lines.append("```")
+            ge = (f.evidence.detail or {}).get("grounded_exploit")
+            if ge and ge.get("confirmed"):
+                # 완성형 PoC — 실제 타깃 탐침으로 검증된 익스플로잇(추측 아님)
+                lines.append("**완성형 PoC (실측 검증된 익스플로잇)**")
+                lines.append("")
+                lines.append(f"- 주입 컨텍스트: UNION `{ge.get('context')}`, "
+                             f"컬럼 {ge.get('columns')}개, 반영 컬럼 #{ge.get('reflected_column')}")
+                if ge.get("extracted"):
+                    lines.append(f"- 실제 추출된 데이터(테이블 등): `{ge['extracted'][:200]}`")
+                lines.append("")
+                lines.append("```bash")
+                lines.append(ge.get("curl", poc.curl))
+                lines.append("```")
+                lines.append("")
+                lines.append(f"> 탐지 프로브(최소 재현): `{poc.curl}`")
+            else:
+                lines.append("**재현(PoC)**")
+                lines.append("")
+                lines.append("```bash")
+                lines.append(poc.curl)
+                lines.append("```")
             if f.repro_steps:
                 lines.append("")
                 lines.append("**재현 절차**")
@@ -91,7 +107,10 @@ class ReportGenerator:
             if f.evidence.response_excerpt:
                 lines.append(f"- 응답 근거: `{f.evidence.response_excerpt[:160]}`")
             if f.evidence.detail:
-                lines.append(f"- 상세: `{f.evidence.detail}`")
+                # grounded_exploit 은 위 완성형 PoC 로 이미 표시하므로 상세에선 제외
+                shown = {k: v for k, v in f.evidence.detail.items()
+                         if k != "grounded_exploit"}
+                lines.append(f"- 상세: `{shown}`")
             lines.append("")
             lines.append(f"**조치 방안**: {_REMEDIATION.get(f.vuln_type, '-')}")
             lines.append("")
