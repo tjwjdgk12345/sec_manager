@@ -53,9 +53,23 @@ def test_selector_exploits_search_union():
     _ensure()
     f = _sqli_finding(f"{_BASE}/product?id=1", "id")
     res = TechniqueSelector().exploit(f)   # client=None → 결정론 순서
-    assert res.success and res.technique == "union_extract"
-    cp = f.evidence.detail.get("complete_poc")
-    assert cp and "products" in (cp.get("extracted") or "")
+    # union_dump(체이닝) 또는 union_extract 로 데이터 추출 성공
+    assert res.success and res.technique in ("union_dump", "union_extract"), res
+    cp = f.evidence.detail.get("complete_poc") or {}
+    blob = f"{cp.get('tables','')}{cp.get('extracted','')}"
+    assert "users" in blob or "products" in blob, cp
+
+
+def test_chaining_dumps_credentials():
+    """체이닝: /product 주입으로 users 테이블 컬럼·행까지 단계적으로 덤프."""
+    _ensure()
+    from src.techniques.registry import TechniqueRegistry
+    f = _sqli_finding(f"{_BASE}/product?id=1", "id")
+    t = TechniqueRegistry().by_name("union_dump")
+    res = t.attempt(f)
+    assert res.success and res.poc.get("table") == "users", res
+    assert "email" in (res.poc.get("columns") or ""), res.poc
+    assert "@example.com" in (res.poc.get("sample") or ""), res.poc
 
 
 def test_selector_exploits_login_authbypass():
