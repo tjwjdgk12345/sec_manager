@@ -102,6 +102,15 @@ class ReportGenerator:
                 lines.append("```")
                 if cp.get("returned"):
                     lines.append(f"- 반환된 피해자 데이터: `{cp['returned'][:180]}`")
+            elif cp and cp.get("type") == "auth_bypass":
+                # 로그인 SQLi 완성형 — 인증 우회(비밀번호 없이 로그인)
+                lines.append("**완성형 PoC (인증 우회)**")
+                lines.append("")
+                lines.append(f"- {cp.get('note','')}")
+                lines.append("")
+                lines.append("```bash")
+                lines.append(cp.get("curl", poc.curl))
+                lines.append("```")
             elif cp and cp.get("type") == "xss":
                 # XSS 완성형 — 브라우저 실행(curl 아님) + 무기화 페이로드
                 lines.append("**완성형 PoC (브라우저 실행)**")

@@ -70,6 +70,13 @@ def generate_html(candidates: list[Any], target: str,
                 + (f'<div class="extracted">반환된 피해자 데이터: <code>{_esc(cp.get("returned",""))[:300]}</code></div>'
                    if cp.get("returned") else "") + '</div>'
             )
+        elif cp and cp.get("type") == "auth_bypass":
+            poc_block = (
+                '<div class="poc complete"><div class="poc-h">완성형 PoC '
+                '<span class="badge-c">인증 우회</span></div>'
+                f'<div class="meta">{_esc(cp.get("note",""))}</div>'
+                f'<pre><code>{_esc(cp.get("curl",""))}</code></pre></div>'
+            )
         elif cp and cp.get("type") == "xss":
             poc_block = (
                 '<div class="poc complete"><div class="poc-h">완성형 PoC '
