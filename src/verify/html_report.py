@@ -1,0 +1,166 @@
+"""HTMLReport — 탐지·검증 결과를 '눈으로 보이는' 단일 HTML 페이지로 생성.
+
+파이프라인 흐름(정찰→라우팅→탐지→IDOR→익스플로잇→검증→리포트)과 발견 카드
+(심각도·완성형 PoC·증거·조치)를 자체 포함 HTML 로 렌더한다. 외부 의존 없음,
+라이트/다크 모두 대응. 발표/시연용.
+"""
+
+from __future__ import annotations
+
+import html
+from datetime import date
+from typing import Any
+
+from ..core.finding import VULN_IDOR, VULN_SQLI, VULN_XSS
+
+_VULN_KO = {VULN_XSS: "XSS", VULN_SQLI: "SQL Injection", VULN_IDOR: "IDOR"}
+_REMEDIATION = {
+    VULN_XSS: "출력 컨텍스트에 맞는 이스케이프/인코딩, CSP, 위험한 sink 회피.",
+    VULN_SQLI: "파라미터 바인딩(Prepared Statement), 입력 검증, 오류 메시지 비노출.",
+    VULN_IDOR: "객체 접근마다 소유권/권한 검사, 추측 어려운 식별자, 서버측 인가.",
+}
+
+
+def _esc(s: Any) -> str:
+    return html.escape(str(s))
+
+
+def generate_html(candidates: list[Any], target: str,
+                  stages: list[dict] | None = None,
+                  title: str = "웹취약점 AI Agent — 실측 리포트") -> str:
+    stages = stages or []
+    verified = sum(1 for c in candidates if c.finding.verified)
+
+    # 파이프라인 단계 칩
+    stage_html = "".join(
+        f'<div class="stage"><span class="snum">{i}</span>'
+        f'<span class="sname">{_esc(s.get("name",""))}</span>'
+        f'<span class="sdetail">{_esc(s.get("detail",""))}</span></div>'
+        + ('<div class="arrow">→</div>' if i < len(stages) else "")
+        for i, s in enumerate(stages, 1)
+    )
+
+    # 발견 카드
+    cards = []
+    for i, c in enumerate(candidates, 1):
+        f = c.finding
+        loc = f.location
+        ge = (f.evidence.detail or {}).get("grounded_exploit")
+        sev = c.severity.upper()
+        vcls = "ok" if f.verified else "warn"
+        vtxt = "✅ 검증 확정" if f.verified else "⚠️ 미확정"
+        poc_block = ""
+        if ge and ge.get("confirmed"):
+            poc_block = (
+                '<div class="poc complete"><div class="poc-h">완성형 PoC '
+                '<span class="badge-c">실측 검증</span></div>'
+                f'<div class="meta">UNION <code>{_esc(ge.get("context"))}</code> · '
+                f'컬럼 {_esc(ge.get("columns"))}개 · 반영 #{_esc(ge.get("reflected_column"))}</div>'
+                + (f'<div class="extracted">추출 데이터: <code>{_esc(ge.get("extracted",""))[:400]}</code></div>'
+                   if ge.get("extracted") else "")
+                + f'<pre><code>{_esc(ge.get("curl",""))}</code></pre></div>'
+            )
+        else:
+            poc_block = (f'<div class="poc"><div class="poc-h">재현 PoC</div>'
+                         f'<pre><code>{_esc(_probe_curl(f))}</code></pre></div>')
+        evidence = ""
+        if f.evidence.response_excerpt:
+            evidence = (f'<div class="ev">응답 근거: '
+                        f'<code>{_esc(f.evidence.response_excerpt[:220])}</code></div>')
+        cards.append(
+            f'<div class="card sev-{c.severity}">'
+            f'<div class="card-h"><span class="num">#{i}</span>'
+            f'<span class="vuln">{_esc(_VULN_KO.get(f.vuln_type, f.vuln_type))}</span>'
+            f'<span class="sig">{_esc(f.signal)}</span>'
+            f'<span class="sev">{_esc(sev)}</span>'
+            f'<span class="verified {vcls}">{vtxt}</span></div>'
+            f'<div class="loc"><code>{_esc(loc.get("method",""))} {_esc(loc.get("url",""))}</code>'
+            f' · 파라미터 <code>{_esc(loc.get("param",""))}</code> · 신뢰도 {_esc(f.confidence)}</div>'
+            f'{poc_block}{evidence}'
+            f'<div class="rem">조치: {_esc(_REMEDIATION.get(f.vuln_type, "-"))}</div>'
+            f'</div>'
+        )
+
+    return _TEMPLATE.format(
+        title=_esc(title), target=_esc(target), today=date.today().isoformat(),
+        total=len(candidates), verified=verified,
+        stages=stage_html, cards="".join(cards),
+    )
+
+
+def _probe_curl(finding: Any) -> str:
+    from .poc import PoCGenerator
+    try:
+        return PoCGenerator.build(finding).curl
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+_TEMPLATE = """<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+:root{{--bg:#f6f7f9;--card:#fff;--ink:#1a1d21;--mut:#5b636b;--line:#e3e6ea;
+--hi:#2563eb;--hi2:#1e40af;--code:#0f172a;--codeink:#e2e8f0;
+--high:#dc2626;--med:#d97706;--low:#2563eb;}}
+@media (prefers-color-scheme:dark){{:root:not([data-theme="light"]){{
+--bg:#0f1216;--card:#171b21;--ink:#e6e9ee;--mut:#9aa4af;--line:#262c34;
+--hi:#60a5fa;--code:#0b0e12;--codeink:#d7e0ea;}}}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--ink);
+font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans KR",sans-serif;}}
+.wrap{{max-width:980px;margin:0 auto;padding:28px 16px 60px}}
+h1{{font-size:22px;margin:0 0 4px}}
+.sub{{color:var(--mut);margin-bottom:20px}}
+.counts{{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0 26px}}
+.pill{{background:var(--card);border:1px solid var(--line);border-radius:10px;
+padding:10px 14px}}
+.pill b{{font-size:20px;color:var(--hi)}}
+.flow{{display:flex;align-items:stretch;gap:6px;flex-wrap:wrap;margin:0 0 30px}}
+.stage{{background:var(--card);border:1px solid var(--line);border-radius:10px;
+padding:8px 12px;min-width:120px}}
+.snum{{display:inline-block;width:20px;height:20px;line-height:20px;text-align:center;
+background:var(--hi);color:#fff;border-radius:50%;font-size:12px;margin-right:6px}}
+.sname{{font-weight:600}} .sdetail{{display:block;color:var(--mut);font-size:12px;margin-top:3px}}
+.arrow{{display:flex;align-items:center;color:var(--mut);font-size:18px}}
+.card{{background:var(--card);border:1px solid var(--line);border-left:5px solid var(--line);
+border-radius:12px;padding:16px 18px;margin:14px 0}}
+.card.sev-high{{border-left-color:var(--high)}}
+.card.sev-medium{{border-left-color:var(--med)}}
+.card.sev-low{{border-left-color:var(--low)}}
+.card-h{{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}}
+.num{{color:var(--mut)}} .vuln{{font-weight:700;font-size:16px}}
+.sig{{color:var(--mut);font-size:13px}}
+.sev{{margin-left:auto;font-size:12px;font-weight:700;padding:2px 8px;border-radius:6px;
+background:var(--high);color:#fff}}
+.card.sev-medium .sev{{background:var(--med)}} .card.sev-low .sev{{background:var(--low)}}
+.verified{{font-size:12px;padding:2px 8px;border-radius:6px;border:1px solid var(--line)}}
+.verified.ok{{color:#16a34a}} .verified.warn{{color:var(--med)}}
+.loc{{color:var(--mut);font-size:13px;margin-bottom:10px}}
+code{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;
+background:rgba(127,127,127,.12);padding:1px 5px;border-radius:4px}}
+pre{{background:var(--code);color:var(--codeink);padding:12px;border-radius:8px;
+overflow-x:auto;margin:8px 0 0}} pre code{{background:none;padding:0;color:inherit}}
+.poc{{margin:10px 0}} .poc-h{{font-weight:600;margin-bottom:4px}}
+.poc.complete{{border:1px dashed var(--high);border-radius:8px;padding:10px 12px;
+background:rgba(220,38,38,.05)}}
+.badge-c{{font-size:11px;background:var(--high);color:#fff;padding:1px 7px;border-radius:5px}}
+.meta,.extracted,.ev{{font-size:12.5px;color:var(--mut);margin:6px 0}}
+.rem{{margin-top:10px;font-size:13px;color:var(--mut)}}
+.foot{{color:var(--mut);font-size:12px;margin-top:30px;border-top:1px solid var(--line);
+padding-top:14px}}
+</style></head><body><div class="wrap">
+<h1>{title}</h1>
+<div class="sub">대상 <code>{target}</code> · 생성 {today}</div>
+<div class="counts">
+<div class="pill"><b>{total}</b><br>탐지 후보</div>
+<div class="pill"><b>{verified}</b><br>검증 확정</div>
+</div>
+<h2 style="font-size:15px;color:var(--mut)">파이프라인</h2>
+<div class="flow">{stages}</div>
+<h2 style="font-size:15px;color:var(--mut)">발견</h2>
+{cards}
+<div class="foot">자동 생성 · 모든 테스트는 인가된 환경에서만 수행됨. 완성형 PoC 는 실제 응답으로
+검증된 실측 결과입니다.</div>
+</div></body></html>"""

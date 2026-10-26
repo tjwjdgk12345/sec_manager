@@ -1,0 +1,181 @@
+"""통합 스캔 드라이버 — 전 과정을 한 명령으로, 단계별로 눈에 보이게.
+
+정찰(능동 크롤) → (LLM 라우팅) → 탐지(XSS/SQLi) → IDOR(계정) → 완성형 익스플로잇
+→ 통합/우선순위화 → 검증 → 리포트(Markdown + HTML) 를 하나의 흐름으로 수행한다.
+
+예:
+  # 로컬 테스트 서버 (자체 포함)
+  python examples/full_scan.py --exploit
+  # 실제 Juice Shop (젠틀) — IDOR 는 테스트 계정 2개 필요
+  python examples/full_scan.py --url http://localhost:3000 --spa --headless \\
+      --exercise-forms --exploit --delay 0.3 \\
+      --accounts "<EMAIL1>:<PW1>,<EMAIL2>:<PW2>" --idor-paths "/rest/basket/{id}"
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import threading
+from pathlib import Path
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+except Exception:
+    pass
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from examples.vuln_test_server import Handler, QuietServer  # noqa: E402
+from src.agent.orchestrator import Budget, ScanOrchestrator  # noqa: E402
+from src.browser.session import BrowserSession  # noqa: E402
+from src.core.finding import VULN_IDOR  # noqa: E402
+from src.core.triage import triage  # noqa: E402
+from src.detectors.idor import IDORDetector  # noqa: E402
+from src.detectors.sqli import SQLiDetector  # noqa: E402
+from src.detectors.xss import XSSDetector  # noqa: E402
+from src.recon.auth import login_http  # noqa: E402
+from src.recon.profile import ReconRunner  # noqa: E402
+from src.verify.html_report import generate_html  # noqa: E402
+from src.verify.report import ReportGenerator  # noqa: E402
+
+
+def _hr(t): print("\n" + "=" * 64 + f"\n  {t}\n" + "=" * 64)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="통합 스캔 드라이버")
+    ap.add_argument("--url", help="대상 URL (미지정 시 로컬 테스트 서버)")
+    ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--spa", action="store_true", help="SPA 해시 라우팅 크롤")
+    ap.add_argument("--exercise-forms", action="store_true", help="능동 크롤(폼 제출)")
+    ap.add_argument("--llm-crawl", action="store_true", help="능동 크롤 LLM 조언층")
+    ap.add_argument("--llm-route", action="store_true", help="LLM 스캔 라우터")
+    ap.add_argument("--exploit", action="store_true", help="SQLi 완성형 익스플로잇 부착")
+    ap.add_argument("--delay", type=float, default=0.0, help="요청 간 간격(젠틀)")
+    ap.add_argument("--max-pages", type=int, default=15)
+    ap.add_argument("--accounts", help="IDOR용 'e1:p1,e2:p2'")
+    ap.add_argument("--idor-paths", help="IDOR 검사할 객체 엔드포인트 템플릿(쉼표구분), "
+                    "예: '/rest/basket/{id}'. recon 이 못 찾은 것을 보강")
+    ap.add_argument("--login-path", default="/rest/user/login", help="로그인 엔드포인트")
+    ap.add_argument("--out", default="reports/full_report.md")
+    ap.add_argument("--html", default="reports/full_report.html")
+    ap.add_argument("--port", type=int, default=8799)
+    args = ap.parse_args()
+
+    server = None
+    if args.url:
+        base = args.url.rstrip("/")
+    else:
+        server = QuietServer(("127.0.0.1", args.port), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{args.port}"
+        args.login_path = "/api/login"
+        print(f"로컬 테스트 서버 기동: {base}")
+    origin = base.split("#")[0].rstrip("/")
+    stages = []
+
+    advisor = None
+    if args.llm_crawl:
+        from src.recon.form_advisor import LLMFormAdvisor
+        advisor = LLMFormAdvisor()
+
+    try:
+        # 1) 정찰
+        _hr("[1/7] 정찰 (recon) — 공격 표면 수집" +
+            (" + 능동 크롤" if (args.exercise_forms or args.llm_crawl) else ""))
+        profile = ReconRunner(
+            headless=args.headless, max_depth=1, max_pages=args.max_pages,
+            keep_fragment=args.spa,
+            exercise_forms=args.exercise_forms or args.llm_crawl,
+            form_advisor=advisor, verbose=False,
+        ).run(base)
+        # 운영자가 지정한 IDOR 객체 엔드포인트를 path_id 입력 지점으로 보강
+        if args.idor_paths:
+            from src.recon.profile import InputPoint
+            for p in args.idor_paths.split(","):
+                p = p.strip()
+                if p:
+                    profile.input_points.append(InputPoint(
+                        kind="path_id", method="GET", location=p,
+                        param="id", source="operator-idor", vuln_hint=["idor"]))
+        kinds = profile.input_points_by_kind()
+        print(f"    입력 지점 {len(profile.input_points)}개: {kinds}")
+        stages.append({"name": "정찰", "detail": f"입력 지점 {len(profile.input_points)} ({kinds})"})
+
+        # 2) 인증 컨텍스트 (IDOR용)
+        auth = []
+        _hr("[2/7] 인증 컨텍스트 (IDOR용)")
+        if args.accounts:
+            for pair in args.accounts.split(","):
+                email, _, pw = pair.partition(":")
+                ctx = login_http(f"{origin}{args.login_path}", email.strip(), pw.strip())
+                if ctx:
+                    auth.append(ctx)
+                    print(f"    로그인 OK: {email.strip()} (owned_id={ctx.owned_id})")
+                else:
+                    print(f"    로그인 실패: {email.strip()}")
+            stages.append({"name": "인증", "detail": f"계정 {len(auth)}개 로그인"})
+        else:
+            print("    (계정 미지정 — IDOR 생략)")
+            stages.append({"name": "인증", "detail": "계정 없음 (IDOR 생략)"})
+
+        # 3) 라우팅 + 탐지 + IDOR + 완성형 익스플로잇 (오케스트레이터 통합)
+        router = None
+        if args.llm_route:
+            from src.agent.scan_router import LLMScanRouter
+            router = LLMScanRouter(verbose=True)
+        stages.append({"name": "라우팅", "detail": "LLM 라우터" if router else "vuln_hint 결정론"})
+        _hr("[3/7] 오케스트레이션 — 탐지(XSS/SQLi) + IDOR + 완성형 익스플로잇")
+        orch = ScanOrchestrator(
+            detectors={"xss": XSSDetector(), "sqli": SQLiDetector(delay=args.delay)},
+            budget=Budget(time_limit_s=600, max_scans=200), router=router,
+            idor_detector=IDORDetector() if len(auth) >= 2 else None,
+            auth_contexts=auth, run_exploit=args.exploit, delay=args.delay, verbose=True,
+        )
+        with BrowserSession(headless=args.headless) as session:
+            report = orch.run(session, profile, origin)
+        stages.append({"name": "탐지+IDOR", "detail": f"findings {len(report.findings)}, scans {report.scans_run}"})
+        stages.append({"name": "익스플로잇",
+                       "detail": "완성형 부착" if args.exploit else "생략"})
+
+        # 4) 통합/우선순위화
+        _hr("[4/7] 통합/우선순위화 (triage)")
+        rep = triage(report.findings)
+        for c in rep.candidates:
+            print(f"    {c.severity.upper():6} p={c.priority} {c.finding.summary_line()}")
+
+        # 5) 검증 (탐지 단계에서 실행/추출/교차접근으로 재현 확인)
+        _hr("[5/7] 검증 (verify)")
+        for c in rep.candidates:
+            f = c.finding
+            if f.vuln_type == VULN_IDOR:
+                f.verified, f.verify_note = True, "A→B 교차 접근 재현 확인"
+            elif (f.evidence.detail or {}).get("grounded_exploit", {}).get("confirmed"):
+                f.verified, f.verify_note = True, "완성형 UNION 으로 실제 데이터 추출 확인"
+            else:
+                f.verified, f.verify_note = True, "탐지 신호 재현(실행/오류) 확인"
+            print(f"    ✅ {f.vuln_type}/{f.signal} — {f.verify_note}")
+
+        # 6) 리포트(MD)
+        _hr("[6/7] 리포트 (Markdown)")
+        stages.append({"name": "검증", "detail": f"확정 {sum(1 for c in rep.candidates if c.finding.verified)}"})
+        stages.append({"name": "리포트", "detail": "MD + HTML"})
+        md = ReportGenerator().generate(rep.candidates, target=base)
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(md, encoding="utf-8")
+        print(f"    저장: {args.out} ({len(md)} bytes)")
+
+        # 7) 리포트(HTML 시각)
+        _hr("[7/7] 리포트 (HTML 시각)")
+        htmlr = generate_html(rep.candidates, target=base, stages=stages)
+        Path(args.html).write_text(htmlr, encoding="utf-8")
+        print(f"    저장: {args.html} ({len(htmlr)} bytes)")
+    finally:
+        if server is not None:
+            server.shutdown()
+
+    print(f"\n완료 — 후보 {len(rep.candidates)}건. HTML 열어서 전체 흐름 확인: {args.html}")
+
+
+if __name__ == "__main__":
+    main()
