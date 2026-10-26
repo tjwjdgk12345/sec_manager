@@ -1,0 +1,88 @@
+"""기법 레지스트리 + 선택기 테스트 (하이브리드). 브라우저/LLM 불필요.
+
+- 레지스트리가 상황에 맞는 기법만 '적용 가능'으로 고르는가
+- 선택기가 (LLM 없이도) 기법을 시도해 결정론 검증으로 성공 판정하는가
+- 성공 시 finding 에 완성형 PoC 가 기록되는가
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from examples.vuln_test_server import Handler, QuietServer  # noqa: E402
+from src.detectors.base import InjectionTarget  # noqa: E402
+from src.detectors.sqli import SQLiDetector  # noqa: E402
+from src.techniques.registry import TechniqueRegistry  # noqa: E402
+from src.techniques.selector import TechniqueSelector  # noqa: E402
+
+PORT = 8782
+_BASE = f"http://127.0.0.1:{PORT}"
+_SRV = None
+
+
+def _ensure():
+    global _SRV
+    if _SRV is None:
+        _SRV = QuietServer(("127.0.0.1", PORT), Handler)
+        threading.Thread(target=_SRV.serve_forever, daemon=True).start()
+
+
+def _sqli_finding(url, param, kind="query", method="GET", body=None):
+    t = InjectionTarget(url=url, param=param, kind=kind, method=method, body_template=body)
+    f = SQLiDetector(try_time_based=False).run(None, t)
+    return f[0] if f else None
+
+
+def test_registry_applicable_login_vs_search():
+    _ensure()
+    login = _sqli_finding(f"{_BASE}/api/login", "email", "json_body", "POST",
+                          {"email": "t@t.com", "password": "x"})
+    reg = TechniqueRegistry()
+    names = {t.name for t in reg.applicable(login)}
+    assert "auth_bypass" in names, names          # 로그인류엔 인증우회 적용
+    search = _sqli_finding(f"{_BASE}/product?id=1", "id")
+    names2 = {t.name for t in reg.applicable(search)}
+    assert "auth_bypass" not in names2 and "union_extract" in names2, names2
+
+
+def test_selector_exploits_search_union():
+    _ensure()
+    f = _sqli_finding(f"{_BASE}/product?id=1", "id")
+    res = TechniqueSelector().exploit(f)   # client=None → 결정론 순서
+    assert res.success and res.technique == "union_extract"
+    cp = f.evidence.detail.get("complete_poc")
+    assert cp and "products" in (cp.get("extracted") or "")
+
+
+def test_selector_exploits_login_authbypass():
+    _ensure()
+    f = _sqli_finding(f"{_BASE}/api/login", "email", "json_body", "POST",
+                      {"email": "t@t.com", "password": "x"})
+    res = TechniqueSelector().exploit(f)
+    assert res.success and res.technique == "auth_bypass", res
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+    except Exception:
+        pass
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    passed = 0
+    for fn in tests:
+        try:
+            fn(); print(f"  [PASS] {fn.__name__}"); passed += 1
+        except AssertionError as e:
+            print(f"  [FAIL] {fn.__name__}: {e}")
+        except Exception as e:  # noqa: BLE001
+            print(f"  [ERROR] {fn.__name__}: {e}")
+    print(f"결과: {passed}/{len(tests)} 통과")
+    return 0 if passed == len(tests) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
