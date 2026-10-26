@@ -76,12 +76,15 @@ class IDORDetector(Detector):
         sim_cross_victim = SequenceMatcher(
             None, r_cross.text[:4000], r_victim.text[:4000]
         ).ratio()
-        sim_cross_own = SequenceMatcher(
-            None, r_cross.text[:4000], r_own.text[:4000]
-        ).ratio()
+        # own 과 victim 이 '서로 다른 객체'인지. 빈/유사 구조 객체는 유사도가 높아도
+        # (id/소유자/타임스탬프만 달라) 실제로는 다른 레코드이므로, 유사도 임계값 대신
+        # **바이트 불일치**로 판단한다. 공개/동일응답(누구에게나 같은 데이터)이면
+        # own==victim 으로 완전히 같아 걸러진다.
+        own_differs = r_own.text.strip() != r_victim.text.strip()
 
-        # A 의 교차 응답이 B 의 정답과 거의 같고, A 자신의 데이터와는 다름 → IDOR
-        vulnerable = sim_cross_victim >= 0.9 and sim_cross_own < 0.95
+        # A 의 교차 응답이 B 의 정답과 거의 같고(= B 객체 획득), A 자기 것과 B 것이
+        # 서로 다른 객체면(= 진짜 교차 접근, 공개/동일응답 아님) → IDOR
+        vulnerable = sim_cross_victim >= 0.9 and own_differs
         if not vulnerable:
             return []
 
@@ -100,7 +103,7 @@ class IDORDetector(Detector):
                     detail={
                         "cross_status": r_cross.status_code,
                         "sim_cross_victim": round(sim_cross_victim, 3),
-                        "sim_cross_own": round(sim_cross_own, 3),
+                        "own_differs": own_differs,
                         "owner_id": target.owner_id,
                         "victim_id": target.victim_id,
                     },
