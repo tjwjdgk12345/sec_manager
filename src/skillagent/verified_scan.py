@@ -1,0 +1,79 @@
+"""검증 게이트 (스킬 에이전트 심화).
+
+스킬 에이전트(LLM)는 자유롭게 조사해 '취약/아님' 결론을 낸다 — 그러나 7B 는
+환각(없는데 취약 주장)·누락(있는데 못 봄)이 있다. 그래서 LLM 결론을 그대로 믿지
+않고, **같은 대상에 결정론 탐지기를 돌려 교차확인**한다.
+
+verdict 매트릭스 (LLM 주장 × 결정론 확인):
+  - CONFIRMED            : 둘 다 취약 → 신뢰(보고 대상)
+  - LLM_CLAIM_UNCONFIRMED: LLM 만 취약 주장, 결정론 미확인 → 환각 의심(보고 보류)
+  - MISSED_BY_LLM        : 결정론은 취약, LLM 이 놓침 → 탐지기가 구제
+  - AGREES_SAFE          : 둘 다 안전
+
+핵심: **'취약 확정'은 결정론 확인이 있을 때만.** LLM 은 탐색·설명, 판정은 결정론.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ..core.finding import Finding
+from ..detectors.base import InjectionTarget
+from ..detectors.sqli import SQLiDetector
+from ..detectors.xss import XSSDetector
+from .agent import SkillAgent
+
+_POS = ("취약", "vulnerable", "injection 가능", "우회 성공", "확인됨", "exploitable")
+_NEG = ("취약하지 않", "취약점 없", "not vulnerable", "no vulnerability", "아닙니다", "아님")
+
+
+def claims_vulnerable(text: str) -> bool:
+    """에이전트 결론 문장이 '취약하다'는 주장인지(부정 표현 제외)."""
+    low = (text or "").lower()
+    neg = any(n in text or n in low for n in _NEG)
+    pos = any(p in text or p in low for p in _POS)
+    return pos and not neg
+
+
+@dataclass
+class VerifiedResult:
+    skill: str
+    agent_conclusion: str
+    agent_claims_vuln: bool
+    confirmed: bool               # 결정론 탐지기가 확인했는가(이게 '확정'의 기준)
+    verdict: str
+    finding: Finding | None = None
+
+
+def _confirm(skill: str, target: InjectionTarget, session: Any) -> Finding | None:
+    """결정론 탐지기로 교차확인. (IDOR 는 두 계정 컨텍스트 필요 → 여기선 미지원)"""
+    if skill == "sqli":
+        f = SQLiDetector(try_time_based=False).run(None, target)
+    elif skill == "xss":
+        f = XSSDetector().run(session, target)
+    else:
+        return None
+    return f[0] if f else None
+
+
+class VerifiedSkillScan:
+    """스킬 에이전트 조사 + 결정론 교차확인."""
+
+    def __init__(self, agent: Any = None) -> None:
+        self.agent = agent or SkillAgent()
+
+    def scan(self, skill: str, target: InjectionTarget, task: str,
+             session: Any = None) -> VerifiedResult:
+        res = self.agent.run(skill, task, session=session)
+        conclusion = getattr(res, "final_content", str(res))
+        claims = claims_vulnerable(conclusion)
+        finding = _confirm(skill, target, session)
+        confirmed = finding is not None
+        verdict = (
+            "CONFIRMED" if (claims and confirmed) else
+            "LLM_CLAIM_UNCONFIRMED" if (claims and not confirmed) else
+            "MISSED_BY_LLM" if (not claims and confirmed) else
+            "AGREES_SAFE"
+        )
+        return VerifiedResult(skill, conclusion, claims, confirmed, verdict, finding)
