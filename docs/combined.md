@@ -56,6 +56,15 @@ CombinedScanner.scan(skill, target, task)
 - **설계상 3단 프로빙**(에이전트 탐색 + 결정론 게이트 재탐지 + A 완성형)은 의도된 것 —
   게이트의 독립 재탐지가 LLM 비신뢰의 핵심. delay 로 연약 타깃을 보호한다.
 
+## 전체 스캔 배선 (#7 — recon → orchestrator → combined)
+`ScanOrchestrator(..., combined=CombinedScanner(...))` 로 주면, 오케스트레이터가 정찰이
+찾은 **모든 입력 지점**을 per-target 으로 결합 경로에 태운다:
+- query/json_body/… → `combined.scan(vt, target, build_task(vt, target), session)`
+- path_id(+인증 2개) → `combined.scan_idor(IDORTarget, ...)`
+`combined` 를 안 주면 기존 **결정론 전용**(빠름). 7B 가 느리므로 '결합 모드'는 선택 옵션.
+`build_task` 로 task 를 타깃에서 자동 생성(사람이 좌표를 손으로 안 적음, #6과 맞물림).
+
 ## 위치
 - `src/combined/pipeline.py` — `CombinedScanner`(`scan`, `scan_idor`), `CombinedResult`
+- `src/agent/orchestrator.py` — `ScanOrchestrator(combined=...)` 로 per-target 결합 라우팅
 - B: `src/skillagent/`, A: `src/techniques/` (각 브랜치에서 병합)

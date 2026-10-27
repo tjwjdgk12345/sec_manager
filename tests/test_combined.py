@@ -135,6 +135,36 @@ def test_idor_missed_by_llm_still_exploited():
     assert r.verdict == "MISSED_BY_LLM" and r.confirmed and r.exploited, r
 
 
+def test_orchestrator_combined_routes_sqli_and_idor():
+    """#7: 오케스트레이터가 combined 로 per-target 라우팅 — query SQLi + path_id IDOR
+    둘 다 B→게이트→A 를 거쳐 완성형까지 report 에 모인다."""
+    _ensure()
+    from src.agent.orchestrator import ScanOrchestrator
+    from src.detectors.idor import IDORDetector
+    from src.detectors.sqli import SQLiDetector
+    from src.recon.profile import InputPoint
+
+    a = type("AC", (), {"owned_id": "1",
+                        "headers": {"Authorization": "Bearer tok-alice@example.com"}})()
+    b = type("AC", (), {"owned_id": "2",
+                        "headers": {"Authorization": "Bearer tok-bob@example.com"}})()
+    profile = type("P", (), {"input_points": [
+        InputPoint(kind="query", method="GET", location="/product", param="id",
+                   vuln_hint=["sqli"]),
+        InputPoint(kind="path_id", method="GET", location="/api/profile/{id}", param="id",
+                   vuln_hint=["idor"]),
+    ]})()
+    orch = ScanOrchestrator(
+        detectors={"sqli": SQLiDetector(try_time_based=False)},
+        idor_detector=IDORDetector(), auth_contexts=[a, b],
+        combined=CombinedScanner(agent=_FakeAgent("취약함")), verbose=False)
+    report = orch.run(None, profile, _BASE)
+    vts = {f.vuln_type for f in report.findings}
+    assert "sqli" in vts and "idor" in vts, [f.vuln_type for f in report.findings]
+    sqli_f = next(f for f in report.findings if f.vuln_type == "sqli")
+    assert sqli_f.evidence.detail.get("complete_poc"), sqli_f.evidence.detail
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
