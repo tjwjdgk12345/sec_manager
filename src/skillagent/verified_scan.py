@@ -72,7 +72,8 @@ class VerifiedSkillScan:
 
     def scan(self, skill: str, target: InjectionTarget, task: str,
              session: Any = None, delay: float = 0.0) -> VerifiedResult:
-        res = self.agent.run(skill, task, session=session)
+        # target 을 에이전트에 전달 → 도구가 주입 지점에 바인딩(좌표 고정·본문 주입 자동)
+        res = self.agent.run(skill, task, session=session, target=target)
         conclusion = getattr(res, "final_content", str(res))
         claims = claims_vulnerable(conclusion)
         finding = _confirm(skill, target, session, delay=delay)

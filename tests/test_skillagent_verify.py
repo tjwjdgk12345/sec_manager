@@ -31,7 +31,7 @@ class _FakeAgent:
     """고정 결론을 내는 가짜 스킬 에이전트(LLM 대역)."""
     def __init__(self, conclusion):
         self.conclusion = conclusion
-    def run(self, skill, task, session=None):
+    def run(self, skill, task, session=None, target=None):
         return type("R", (), {"final_content": self.conclusion, "steps": 1})()
 
 

@@ -36,7 +36,7 @@ class _FakeAgent:
     """고정 결론을 내는 가짜 스킬 에이전트(LLM 대역)."""
     def __init__(self, conclusion):
         self.conclusion = conclusion
-    def run(self, skill, task, session=None):
+    def run(self, skill, task, session=None, target=None):
         return type("R", (), {"final_content": self.conclusion, "steps": 1})()
 
 
@@ -86,6 +86,23 @@ def test_xss_without_session_fails_fast():
     except ValueError:
         raised = True
     assert raised, "xss + session=None 은 ValueError 로 즉시 실패해야 함"
+
+
+def test_bound_tool_injects_into_json_body():
+    """#6: 타깃 바인딩 도구는 json_body 로그인에서 '본문'에 주입한다.
+    (query 전용 도구가 놓치던 것을 바인딩이 해결 — value 만으로 인증 우회 관측)."""
+    _ensure()
+    from src.agents.expert_tools import build_sqli_tools
+    from src.detectors.base import InjectionTarget
+
+    login = InjectionTarget(url=f"{_BASE}/api/login", param="email", kind="json_body",
+                            method="POST", body_template={"email": "t@t.com", "password": "x"})
+    reg = build_sqli_tools(login)
+    base = reg.call("sql_probe", {"value": "t@t.com"})          # 거짓(로그인 실패)
+    inj = reg.call("sql_probe", {"value": "' OR 1=1-- "})       # 인증 우회 시도
+    # 본문에 실제로 주입됐다면 우회 시 응답(상태/길이)이 기준과 달라진다
+    assert (inj.get("status"), inj.get("length")) != (base.get("status"), base.get("length")), \
+        (base, inj)
 
 
 def _idor_target(path):

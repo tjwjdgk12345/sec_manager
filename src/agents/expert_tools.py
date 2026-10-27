@@ -30,10 +30,85 @@ def _url_with_param(url: str, param: str, value: str) -> str:
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
 
 
+def _sqli_request(target: Any, value: str):
+    """바인딩된 타깃의 kind 에 맞게 값을 주입해 요청. query/json_body 지원.
+
+    LLM 은 '무슨 값'만 정하고 '어디에(어느 URL/param, 쿼리냐 본문이냐)'는 코드가 고정 —
+    이로써 엉뚱한 엔드포인트/본문 미주입 같은 브리틀한 결합을 구조적으로 제거한다.
+    """
+    kind = getattr(target, "kind", "query") or "query"
+    method = (getattr(target, "method", "GET") or "GET").upper()
+    if kind == "json_body":
+        body = dict(getattr(target, "body_template", None) or {})
+        body[target.param] = value
+        return requests.request(method if method != "GET" else "POST",
+                                target.url, json=body, timeout=10)
+    # 기본: 쿼리 파라미터(GET)
+    return requests.get(_url_with_param(target.url, target.param, value), timeout=10)
+
+
+def _observe(r, value: str) -> dict[str, Any]:
+    low = r.text.lower()
+    hit = next((s for s in _DB_ERRORS if s in low), None)
+    return {
+        "value": value, "status": r.status_code, "length": len(r.text),
+        "db_error": hit, "body_excerpt": r.text[:120].replace("\n", " "),
+    }
+
+
 # --- XSS 전문가 도구 --------------------------------------------------------
 
-def build_xss_tools(session: Any) -> ToolRegistry:
+def _xss_observe(session: Any, inject_url: str, marker: str, tag: str,
+                 prop: str, prefix: str) -> dict[str, Any]:
+    try:
+        session.get(inject_url)
+        time.sleep(0.5)
+        d = session.driver
+        parsed = d.execute_script(f"return document.getElementsByTagName('{tag}').length;")
+        executed = d.execute_script(f"return window.{prop}||0;")
+        src = d.page_source or ""
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)[:160]}
+    return {
+        "prefix": prefix,
+        "reflected": marker in src or tag in src,
+        "dom_parsed": bool(parsed),
+        "executed": bool(executed),
+    }
+
+
+def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
+    """XSS 관측 도구. target 을 주면 그 타깃(url/param)에 바인딩된 xss_probe(prefix) 노출."""
     reg = ToolRegistry()
+
+    def _payload(prefix: str):
+        marker = uuid.uuid4().hex[:8]
+        tag = "xp" + marker
+        prop = "__" + marker
+        return marker, tag, prop, f"{prefix}<{tag}></{tag}><img src=x onerror=window.{prop}=1>"
+
+    if target is not None:
+        @reg.register(
+            name="xss_probe",
+            description=(
+                f"고정된 반영 지점({target.url} [{target.param}])에 컨텍스트 탈출 접두(prefix)를 "
+                "주면 고유 태그+실행 프로브를 붙여 주입하고 reflected/dom_parsed/executed 를 관측한다. "
+                "URL/파라미터는 고정이니 prefix 만 정하라(빈문자열, \", ', \"'>, </title> 등)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "prefix": {"type": "string", "description": "컨텍스트 탈출용 접두 문자열"},
+                },
+                "required": ["prefix"],
+            },
+        )
+        def xss_probe(prefix: str) -> dict[str, Any]:
+            marker, tag, prop, payload = _payload(prefix)
+            return _xss_observe(session, _url_with_param(target.url, target.param, payload),
+                                marker, tag, prop, prefix)
+
+        return reg
 
     @reg.register(
         name="xss_probe",
@@ -54,33 +129,54 @@ def build_xss_tools(session: Any) -> ToolRegistry:
         },
     )
     def xss_probe(url: str, param: str, prefix: str) -> dict[str, Any]:
-        marker = uuid.uuid4().hex[:8]
-        tag = "xp" + marker
-        prop = "__" + marker
-        payload = f"{prefix}<{tag}></{tag}><img src=x onerror=window.{prop}=1>"
-        try:
-            session.get(_url_with_param(url, param, payload))
-            time.sleep(0.5)
-            d = session.driver
-            parsed = d.execute_script(f"return document.getElementsByTagName('{tag}').length;")
-            executed = d.execute_script(f"return window.{prop}||0;")
-            src = d.page_source or ""
-        except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)[:160]}
-        return {
-            "prefix": prefix,
-            "reflected": marker in src or tag in src,
-            "dom_parsed": bool(parsed),
-            "executed": bool(executed),
-        }
+        marker, tag, prop, payload = _payload(prefix)
+        return _xss_observe(session, _url_with_param(url, param, payload),
+                            marker, tag, prop, prefix)
 
     return reg
 
 
 # --- SQLi 전문가 도구 -------------------------------------------------------
 
-def build_sqli_tools() -> ToolRegistry:
+def build_sqli_tools(target: Any = None) -> ToolRegistry:
+    """SQLi 관측 도구.
+
+    target 을 주면 **그 타깃에 바인딩**된 sql_probe(value) 를 노출한다 — URL/param/kind
+    (쿼리냐 json_body 냐)는 코드가 고정하고 LLM 은 값만 정한다(브리틀 결합 제거,
+    본문 주입도 자동). target 이 없으면 기존 sql_probe(url, param, value) 로 동작.
+    """
     reg = ToolRegistry()
+
+    if target is not None:
+        ep = f"{(target.method or 'GET').upper()} {target.url} [{target.param}/{target.kind}]"
+
+        @reg.register(
+            name="sql_probe",
+            description=(
+                f"고정된 주입 지점({ep})에 주어진 값을 넣어 요청하고 관측값을 돌려준다: "
+                "status, length, db_error, body_excerpt. URL/파라미터/본문위치는 고정이니 "
+                "value(페이로드)만 정하라. 기준값과 변형값(1, 1', \"1 AND 1=1\", "
+                "\"1 AND 1=2\", ' OR 1=1-- 등)을 보내 비교하라."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string", "description": "주입할 값/페이로드"},
+                },
+                "required": ["value"],
+            },
+        )
+        def sql_probe(value: str) -> dict[str, Any]:
+            t0 = time.monotonic()
+            try:
+                r = _sqli_request(target, value)
+            except Exception as exc:  # noqa: BLE001
+                return {"error": str(exc)[:160]}
+            out = _observe(r, value)
+            out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+            return out
+
+        return reg
 
     @reg.register(
         name="sql_probe",
@@ -107,16 +203,9 @@ def build_sqli_tools() -> ToolRegistry:
             r = requests.get(full, timeout=10)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)[:160]}
-        low = r.text.lower()
-        hit = next((s for s in _DB_ERRORS if s in low), None)
-        return {
-            "value": value,
-            "status": r.status_code,
-            "length": len(r.text),
-            "elapsed_ms": int((time.monotonic() - t0) * 1000),
-            "db_error": hit,
-            "body_excerpt": r.text[:120].replace("\n", " "),
-        }
+        out = _observe(r, value)
+        out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+        return out
 
     return reg
 
