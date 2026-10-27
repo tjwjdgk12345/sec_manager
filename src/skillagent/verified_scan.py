@@ -47,14 +47,16 @@ class VerifiedResult:
 
 
 def _confirm(skill: str, target: InjectionTarget, session: Any,
-             delay: float = 0.0) -> Finding | None:
+             delay: float = 0.0, try_time_based: bool = False) -> Finding | None:
     """결정론 탐지기로 교차확인. (IDOR 는 두 계정 컨텍스트 필요 → 여기선 미지원)
 
     delay: 연약한 타깃 보호용 요청 간 지연(젠틀 모드). SQLi 탐지기에 전달.
+    try_time_based: 완전 블라인드(응답차·에러 없음) 타깃을 시간 기반으로도 확정할지.
+      느리므로 기본 off(opt-in). SQLite 는 sleep 미지원이라 실효 낮음.
     XSS 는 브라우저 세션이 필수 — 세션이 없으면 결정론 확인 불가로 None(크래시 방지).
     """
     if skill == "sqli":
-        f = SQLiDetector(try_time_based=False, delay=delay).run(None, target)
+        f = SQLiDetector(try_time_based=try_time_based, delay=delay).run(None, target)
     elif skill == "xss":
         if session is None:
             return None  # 세션 없이는 XSS 결정론 확인 불가(직접 호출 크래시 방지)
@@ -67,8 +69,9 @@ def _confirm(skill: str, target: InjectionTarget, session: Any,
 class VerifiedSkillScan:
     """스킬 에이전트 조사 + 결정론 교차확인."""
 
-    def __init__(self, agent: Any = None) -> None:
+    def __init__(self, agent: Any = None, try_time_based: bool = False) -> None:
         self.agent = agent or SkillAgent()
+        self.try_time_based = try_time_based   # 게이트의 시간 기반 확정(opt-in)
 
     def scan(self, skill: str, target: InjectionTarget, task: str,
              session: Any = None, delay: float = 0.0) -> VerifiedResult:
@@ -76,7 +79,8 @@ class VerifiedSkillScan:
         res = self.agent.run(skill, task, session=session, target=target)
         conclusion = getattr(res, "final_content", str(res))
         claims = claims_vulnerable(conclusion)
-        finding = _confirm(skill, target, session, delay=delay)
+        finding = _confirm(skill, target, session, delay=delay,
+                           try_time_based=self.try_time_based)
         confirmed = finding is not None
         verdict = (
             "CONFIRMED" if (claims and confirmed) else

@@ -32,7 +32,16 @@ TechniqueSelector  ─ 적용 가능 기법 중 LLM 이 '순서' 제안
 `tests/test_techniques.py` — 레지스트리 적용성 판정, 선택기가 /product→UNION 추출,
 /api/login→인증 우회로 성공(결정론 검증). LLM 없이도 통과(결정론 폴백).
 
+## SQLi 추출 3단 폴백 (커버리지)
+타깃이 하나씩 전제를 깨도 다음 단으로 폴백:
+1. **UNION**(union_dump/extract) — 결과 반영 + 에러 경계 필요. 완성형 스키마 덤프.
+2. **blind_boolean** — 참/거짓 응답 차이만 있으면 OK(반영·에러 불필요).
+3. **blind_time** (opt-in) — 응답차·에러·불리언차 **모두 없을 때**. '참이면 지연'을
+   오라클로 추출. 느리고 지터 민감 → `TechniqueRegistry(include_time_blind=True)` 로 명시
+   활성화. 방언 지연식 MySQL(SLEEP)/PostgreSQL(pg_sleep)은 신뢰도 높고, **SQLite 는 sleep
+   미지원이라 실효 낮음**(heavy-op best-effort). 로그인류는 auth_bypass 가 우선.
+
 ## 다음 단계(실험)
 - 기법 수를 늘려 LLM 순서 선택의 실익 측정(기법↑일수록 가치↑)
-- 체이닝: `union_extract` 성공 → 추출 테이블로 '컬럼 덤프' 후속 기법 자동 연결
-- 오케스트레이터가 탐지 후 `TechniqueSelector.exploit` 를 호출하도록 연결
+- 추출 문자열 함수 방언 일반화(지금 length/substr/unicode = SQLite식; MySQL/PG용 분기)
+- 2차 주입·특정 WAF 우회 기법 추가
