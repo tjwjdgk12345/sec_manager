@@ -80,6 +80,36 @@ def test_selector_exploits_login_authbypass():
     assert res.success and res.technique == "auth_bypass", res
 
 
+def test_blind_succeeds_where_union_fails_on_hidden_errors():
+    """에러 숨김·결과 미반영 타깃(/product_blind): UNION 은 실패, 블라인드가 성공.
+
+    블라인드 기법 등록이 '하드닝 타깃' 커버리지를 실제로 넓힘을 보인다.
+    (결정론 성공 판정: 글자가 실제 복원돼야 success)
+    """
+    _ensure()
+    from src.core.finding import Evidence, Finding, VULN_SQLI
+    from src.verify.exploit import UnionExploitBuilder, detect_db_engine
+
+    def mkf():
+        return Finding(VULN_SQLI, {"url": f"{_BASE}/product_blind", "param": "id",
+                                   "kind": "query", "method": "GET"},
+                       "boolean-based", 0.8, Evidence())
+
+    # UNION 단독은 실패(에러 경계·반영 둘 다 없음)
+    ub = UnionExploitBuilder().build(
+        None, InjectionTarget(url=f"{_BASE}/product_blind", param="id", kind="query"),
+        detect_db_engine(mkf()))
+    assert not ub.confirmed, "에러 숨김 타깃에서 UNION 이 confirmed 되면 안 됨"
+
+    # 레지스트리(블라인드 포함)는 성공 — 실제 값 복원까지
+    f = mkf()
+    res = TechniqueSelector().exploit(f)
+    assert res.success and res.technique == "blind_boolean", res
+    poc = f.evidence.detail.get("complete_poc") or {}
+    assert "users" in (poc.get("tables") or ""), poc
+    assert "@example.com" in (poc.get("sample_user") or ""), poc
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
