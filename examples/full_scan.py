@@ -6,6 +6,8 @@
 예:
   # 로컬 테스트 서버 (자체 포함)
   python examples/full_scan.py --exploit
+  # 결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 레지스트리)로 (LLM, 느림)
+  python examples/full_scan.py --combined
   # 실제 Juice Shop (젠틀) — IDOR 는 테스트 계정 2개 필요
   python examples/full_scan.py --url http://localhost:3000 --spa --headless \\
       --exercise-forms --exploit --delay 0.3 \\
@@ -50,6 +52,10 @@ def main() -> None:
     ap.add_argument("--exercise-forms", action="store_true", help="능동 크롤(폼 제출)")
     ap.add_argument("--llm-crawl", action="store_true", help="능동 크롤 LLM 조언층")
     ap.add_argument("--llm-route", action="store_true", help="LLM 스캔 라우터")
+    ap.add_argument("--combined", action="store_true",
+                    help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
+                    "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
+    ap.add_argument("--model", default="qwen2.5:7b", help="결합 모드 LLM 모델")
     ap.add_argument("--exploit", action="store_true", help="SQLi 완성형 익스플로잇 부착")
     ap.add_argument("--delay", type=float, default=0.0, help="요청 간 간격(젠틀)")
     ap.add_argument("--max-pages", type=int, default=15)
@@ -125,12 +131,21 @@ def main() -> None:
             from src.agent.scan_router import LLMScanRouter
             router = LLMScanRouter(verbose=True)
         stages.append({"name": "라우팅", "detail": "LLM 라우터" if router else "vuln_hint 결정론"})
-        _hr("[3/7] 오케스트레이션 — 탐지(XSS/SQLi) + IDOR + 완성형 익스플로잇")
+        combined = None
+        if args.combined:
+            from src.combined.pipeline import CombinedScanner
+            from src.skillagent.agent import SkillAgent
+            combined = CombinedScanner(
+                agent=SkillAgent(model=args.model, max_steps=6, time_limit_s=120),
+                client=None, verbose=True)
+        mode = "결합(B→게이트→A)" if combined else "결정론"
+        _hr(f"[3/7] 오케스트레이션 [{mode}] — 탐지(XSS/SQLi) + IDOR + 완성형 익스플로잇")
         orch = ScanOrchestrator(
             detectors={"xss": XSSDetector(), "sqli": SQLiDetector(delay=args.delay)},
             budget=Budget(time_limit_s=600, max_scans=200), router=router,
             idor_detector=IDORDetector() if len(auth) >= 2 else None,
             auth_contexts=auth, run_exploit=args.exploit, delay=args.delay, verbose=True,
+            combined=combined,
         )
         with BrowserSession(headless=args.headless) as session:
             report = orch.run(session, profile, origin)
@@ -148,10 +163,11 @@ def main() -> None:
         _hr("[5/7] 검증 (verify)")
         for c in rep.candidates:
             f = c.finding
+            det = f.evidence.detail or {}
             if f.vuln_type == VULN_IDOR:
                 f.verified, f.verify_note = True, "A→B 교차 접근 재현 확인"
-            elif (f.evidence.detail or {}).get("grounded_exploit", {}).get("confirmed"):
-                f.verified, f.verify_note = True, "완성형 UNION 으로 실제 데이터 추출 확인"
+            elif det.get("grounded_exploit", {}).get("confirmed") or det.get("complete_poc"):
+                f.verified, f.verify_note = True, "완성형 PoC 로 실제 재현/추출 확인"
             else:
                 f.verified, f.verify_note = True, "탐지 신호 재현(실행/오류) 확인"
             print(f"    ✅ {f.vuln_type}/{f.signal} — {f.verify_note}")
