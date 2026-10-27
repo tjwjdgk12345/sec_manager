@@ -4,8 +4,9 @@
 관측으로 판단한다. **인가된 실습 대상에만** 수행한다.
 
 ## 사용 도구
-- `xss_probe(url, param, prefix)` : 컨텍스트 탈출 접두(prefix)를 바꿔 주입하고, 주입 태그가
-  DOM 으로 파싱됐는지(dom_parsed)·스크립트가 실행됐는지(executed)를 관측한다.
+- `xss_probe(prefix)` : **접두(prefix) 하나만** 넘긴다. 반영 지점(URL·파라미터)은 이미
+  고정돼 있으니 URL/param 을 넘기지 말 것 — prefix 만 바꿔 주입하면 주입 태그가 DOM 으로
+  파싱됐는지(dom_parsed)·스크립트가 실행됐는지(executed)를 관측해 돌려준다.
 
 ## 절차
 1. 여러 접두를 시도한다: 빈 문자열, `"`, `'`, `"'>`, `</title>`, `</script>`.
