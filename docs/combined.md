@@ -40,6 +40,22 @@ CombinedScanner.scan(skill, target, task)
   - `/product_safe`: B 가 `'`·boolean 시도 후 안전 결론 → AGREES_SAFE → A 미호출,
     오탐 0 (~117s).
 
+## 커버리지 (3대 취약점 전부 완성형)
+레지스트리가 이제 SQLi 뿐 아니라 XSS·IDOR 완성형 기법까지 포함:
+| 취약점 | 입구 | 완성형 기법 | 비고 |
+|---|---|---|---|
+| SQLi | `scan("sqli", InjectionTarget, ...)` | union_dump / union_extract / blind_boolean / auth_bypass | 에러노출·블라인드·로그인 모두 |
+| XSS | `scan("xss", ..., session=BrowserSession)` | xss_weaponize | 브라우저 실행 확인(HIT) 시 무기화 PoC |
+| IDOR | `scan_idor(IDORTarget, ...)` | idor_access | 두 계정 컨텍스트 교차 접근 재현 |
+
+## 견고화 (결합 진단 후 수정)
+- **세션 가드**: `xss` 는 브라우저 세션 필수 → 없으면 깊은 크래시 대신 즉시 `ValueError`.
+  `sqli`/`idor` 는 HTTP 만으로 동작(세션 불필요).
+- **젠틀 전파**: `delay` 가 A(기법)뿐 아니라 B(검증 게이트의 SQLi 탐지기)까지 전달.
+  (XSS 탐지기는 브라우저 단발이라 delay 비해당; IDOR 는 타깃당 3요청으로 저부하.)
+- **설계상 3단 프로빙**(에이전트 탐색 + 결정론 게이트 재탐지 + A 완성형)은 의도된 것 —
+  게이트의 독립 재탐지가 LLM 비신뢰의 핵심. delay 로 연약 타깃을 보호한다.
+
 ## 위치
-- `src/combined/pipeline.py` — `CombinedScanner`, `CombinedResult`
+- `src/combined/pipeline.py` — `CombinedScanner`(`scan`, `scan_idor`), `CombinedResult`
 - B: `src/skillagent/`, A: `src/techniques/` (각 브랜치에서 병합)

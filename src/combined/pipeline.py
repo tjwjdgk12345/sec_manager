@@ -20,9 +20,21 @@ from typing import Any
 
 from ..core.finding import Finding
 from ..detectors.base import InjectionTarget
-from ..skillagent.verified_scan import VerifiedSkillScan
+from ..detectors.idor import IDORDetector, IDORTarget
+from ..skillagent.verified_scan import VerifiedSkillScan, claims_vulnerable
 from ..techniques.registry import TechniqueRegistry
 from ..techniques.selector import TechniqueSelector
+
+
+def _verdict(claims: bool, confirmed: bool) -> str:
+    return ("CONFIRMED" if (claims and confirmed) else
+            "LLM_CLAIM_UNCONFIRMED" if (claims and not confirmed) else
+            "MISSED_BY_LLM" if (not claims and confirmed) else
+            "AGREES_SAFE")
+
+# 브라우저 세션이 반드시 필요한 스킬(관측 도구가 DOM 실행/탐지에 driver 사용).
+# sqli/idor 는 HTTP(requests)만으로 동작 → 세션 불필요.
+_SESSION_REQUIRED_SKILLS = {"xss"}
 
 
 @dataclass
@@ -62,8 +74,13 @@ class CombinedScanner:
 
     def scan(self, skill: str, target: InjectionTarget, task: str,
              session: Any = None, delay: float = 0.0) -> CombinedResult:
-        # 1) B: 스킬 플레이북으로 조사하고, 결정론 탐지기로 교차확인
-        vr = self.verifier.scan(skill, target, task, session=session)
+        # 세션 가드: xss 는 브라우저 세션 필수 — 없으면 깊은 곳에서 크래시하지 말고 즉시 실패.
+        if skill in _SESSION_REQUIRED_SKILLS and session is None:
+            raise ValueError(
+                f"스킬 '{skill}' 은 브라우저 세션이 필요합니다(session=BrowserSession(...)). "
+                "sqli/idor 는 세션 없이 가능.")
+        # 1) B: 스킬 플레이북으로 조사하고, 결정론 탐지기로 교차확인(delay=젠틀 전파)
+        vr = self.verifier.scan(skill, target, task, session=session, delay=delay)
         self._log(f"[B] {skill} {target.url} → verdict={vr.verdict} "
                   f"confirmed={vr.confirmed}")
         res = CombinedResult(
@@ -84,3 +101,36 @@ class CombinedScanner:
             else:
                 self._log(f"[A] 확정됐으나 완성형 기법 실패: {tr.summary[:80]}")
         return res
+
+    def scan_idor(self, idor_target: IDORTarget, task: str, session: Any = None,
+                  delay: float = 0.0, run_agent: bool = True) -> CombinedResult:
+        """IDOR 전용 결합 — 단일 주입점이 아니라 두 계정 컨텍스트(IDORTarget)가 입력.
+
+        B(idor 스킬 LLM 조사, 선택) + 결정론 교차확인(IDORDetector) → 확정 시 A 의
+        idor_access 기법으로 교차 접근 완성형 PoC 표면화. 검증 게이트 의미는 동일:
+        confirmed(결정론 교차접근 재현)일 때만 완성형으로 승격.
+        """
+        conclusion, claims = "", False
+        if run_agent:
+            res = self.verifier.agent.run("idor", task, session=session)
+            conclusion = getattr(res, "final_content", str(res))
+            claims = claims_vulnerable(conclusion)
+        findings = IDORDetector().run(None, idor_target)
+        finding = findings[0] if findings else None
+        confirmed = finding is not None
+        verdict = _verdict(claims, confirmed)
+        self._log(f"[B] idor {idor_target.url_template} → verdict={verdict} "
+                  f"confirmed={confirmed}")
+        out = CombinedResult(
+            skill="idor", target=idor_target.url_template, verdict=verdict,
+            confirmed=confirmed, exploited=False, agent_conclusion=conclusion,
+            finding=finding)
+        if confirmed and finding is not None:
+            tr = self.selector.exploit(finding, session=session, delay=delay)
+            if tr.success:
+                out.exploited = True
+                out.technique = tr.technique
+                out.complete_poc = (finding.evidence.detail.get("complete_poc")
+                                    or tr.poc or {})
+                self._log(f"[A] 완성형: {tr.technique}")
+        return out

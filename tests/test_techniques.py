@@ -110,6 +110,27 @@ def test_blind_succeeds_where_union_fails_on_hidden_errors():
     assert "@example.com" in (poc.get("sample_user") or ""), poc
 
 
+def test_xss_weaponize_surfaces_complete_poc():
+    """#2: 브라우저 실행 확인된 XSS Finding → xss_weaponize 로 완성형 표면화.
+    실행 미확인(reflected-parsed)은 적용 제외(완성형 불가)."""
+    from src.core.finding import Evidence, Finding, VULN_XSS
+
+    executed = Finding(
+        VULN_XSS, {"url": "http://x/reflect", "method": "GET", "param": "q"},
+        "reflected-executed", 0.95,
+        Evidence(detail={"complete_poc": {"type": "xss", "browser_url": "http://x/reflect?q=...",
+                                          "weaponized": "<img src=x onerror=...>"}}))
+    res = TechniqueSelector().exploit(executed)
+    assert res.success and res.technique == "xss_weaponize", res
+    assert executed.evidence.detail["complete_poc"].get("weaponized"), res
+
+    parsed = Finding(
+        VULN_XSS, {"url": "http://x/reflect", "method": "GET", "param": "q"},
+        "reflected-parsed", 0.8, Evidence(detail={}))
+    res2 = TechniqueSelector().exploit(parsed)
+    assert not res2.success, res2   # 실행 미확인 → 완성형 기법 없음
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]

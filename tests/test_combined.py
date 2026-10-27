@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from examples.vuln_test_server import Handler, QuietServer  # noqa: E402
 from src.combined.pipeline import CombinedScanner  # noqa: E402
 from src.detectors.base import InjectionTarget  # noqa: E402
+from src.detectors.idor import IDORTarget  # noqa: E402
 
 PORT = 8783
 _BASE = f"http://127.0.0.1:{PORT}"
@@ -73,6 +74,48 @@ def test_agrees_safe_noop():
     _ensure()
     r = _scan("취약하지 않음", "/product_safe?id=1")
     assert r.verdict == "AGREES_SAFE" and not r.confirmed and not r.exploited, r
+
+
+def test_xss_without_session_fails_fast():
+    """#3: xss 스킬에 세션을 안 주면 깊은 크래시 대신 즉시 ValueError."""
+    t = InjectionTarget(url=f"{_BASE}/reflect?q=1", param="q", kind="query")
+    sc = CombinedScanner(agent=_FakeAgent("취약함"))
+    raised = False
+    try:
+        sc.scan("xss", t, "task", session=None)
+    except ValueError:
+        raised = True
+    assert raised, "xss + session=None 은 ValueError 로 즉시 실패해야 함"
+
+
+def _idor_target(path):
+    return IDORTarget(
+        url_template=f"{_BASE}{path}?id={{id}}", owner_id="1", victim_id="2",
+        attacker_cookies={"token": "tokenA"}, victim_cookies={"token": "tokenB"},
+        param="id")
+
+
+def test_idor_confirmed_then_exploited():
+    _ensure()  # /account: 소유권 검사 없음 → A 가 B 객체 접근
+    sc = CombinedScanner(agent=_FakeAgent("취약함"))
+    r = sc.scan_idor(_idor_target("/account"), "A 자격으로 타 계정 접근 시도")
+    assert r.verdict == "CONFIRMED" and r.confirmed, r
+    assert r.exploited and r.technique == "idor_access", r
+    assert r.complete_poc.get("type") == "idor" and r.complete_poc.get("curl"), r.complete_poc
+
+
+def test_idor_safe_noop():
+    _ensure()  # /account_safe: 남의 객체면 403 → 교차 접근 실패
+    sc = CombinedScanner(agent=_FakeAgent("취약하지 않음"))
+    r = sc.scan_idor(_idor_target("/account_safe"), "A 자격으로 타 계정 접근 시도")
+    assert r.verdict == "AGREES_SAFE" and not r.confirmed and not r.exploited, r
+
+
+def test_idor_missed_by_llm_still_exploited():
+    _ensure()  # LLM 이 놓쳐도 결정론 교차확인 → 완성형 승격
+    sc = CombinedScanner(agent=_FakeAgent("취약하지 않음"))
+    r = sc.scan_idor(_idor_target("/account"), "조사")
+    assert r.verdict == "MISSED_BY_LLM" and r.confirmed and r.exploited, r
 
 
 def main() -> int:

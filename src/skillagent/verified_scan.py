@@ -46,11 +46,18 @@ class VerifiedResult:
     finding: Finding | None = None
 
 
-def _confirm(skill: str, target: InjectionTarget, session: Any) -> Finding | None:
-    """결정론 탐지기로 교차확인. (IDOR 는 두 계정 컨텍스트 필요 → 여기선 미지원)"""
+def _confirm(skill: str, target: InjectionTarget, session: Any,
+             delay: float = 0.0) -> Finding | None:
+    """결정론 탐지기로 교차확인. (IDOR 는 두 계정 컨텍스트 필요 → 여기선 미지원)
+
+    delay: 연약한 타깃 보호용 요청 간 지연(젠틀 모드). SQLi 탐지기에 전달.
+    XSS 는 브라우저 세션이 필수 — 세션이 없으면 결정론 확인 불가로 None(크래시 방지).
+    """
     if skill == "sqli":
-        f = SQLiDetector(try_time_based=False).run(None, target)
+        f = SQLiDetector(try_time_based=False, delay=delay).run(None, target)
     elif skill == "xss":
+        if session is None:
+            return None  # 세션 없이는 XSS 결정론 확인 불가(직접 호출 크래시 방지)
         f = XSSDetector().run(session, target)
     else:
         return None
@@ -64,11 +71,11 @@ class VerifiedSkillScan:
         self.agent = agent or SkillAgent()
 
     def scan(self, skill: str, target: InjectionTarget, task: str,
-             session: Any = None) -> VerifiedResult:
+             session: Any = None, delay: float = 0.0) -> VerifiedResult:
         res = self.agent.run(skill, task, session=session)
         conclusion = getattr(res, "final_content", str(res))
         claims = claims_vulnerable(conclusion)
-        finding = _confirm(skill, target, session)
+        finding = _confirm(skill, target, session, delay=delay)
         confirmed = finding is not None
         verdict = (
             "CONFIRMED" if (claims and confirmed) else

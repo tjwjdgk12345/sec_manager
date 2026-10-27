@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from ..core.finding import VULN_SQLI, Finding
+from ..core.finding import VULN_IDOR, VULN_SQLI, VULN_XSS, Finding
 from ..verify.exploit import (
     BlindBooleanExtractor, UnionExploitBuilder, attach_auth_bypass,
     detect_db_engine,
@@ -143,6 +143,40 @@ def _blind_attempt(f: Finding, session=None, delay: float = 0.0) -> TechniqueRes
     return TechniqueResult("blind_boolean", True, summ, poc)
 
 
+def _xss_applies(f: Finding) -> bool:
+    # XSS 완성형은 '브라우저 실행이 확인된'(reflected-executed) 경우에만. 반영만 된
+    # (reflected-parsed) 경우는 실행 미확인 → 완성형 불가로 적용 제외(정직).
+    return f.vuln_type == VULN_XSS and f.signal == "reflected-executed"
+
+
+def _xss_attempt(f: Finding, session=None, delay: float = 0.0) -> TechniqueResult:
+    """XSS 무기화: 탐지 단계에서 브라우저 실행이 확인되면(HIT) 탐지기가 이미 완성형
+    PoC(browser_url + 쿠키/토큰 탈취 무기화 페이로드)를 Finding 에 담는다. 그 완성형을
+    표면화해 SQLi 기법들과 동일한 selector 경로로 통일한다. 실행 미확인이면 실패.
+    """
+    cp = (f.evidence.detail or {}).get("complete_poc") or {}
+    if cp.get("type") == "xss" and cp.get("weaponized"):
+        return TechniqueResult(
+            "xss_weaponize", True,
+            f"브라우저 실행 확인(HIT) → 무기화 페이로드 제시: {cp.get('browser_url','')}", cp)
+    return TechniqueResult("xss_weaponize", False, "브라우저 실행 미확인 — 완성형 불가")
+
+
+def _idor_applies(f: Finding) -> bool:
+    return f.vuln_type == VULN_IDOR
+
+
+def _idor_attempt(f: Finding, session=None, delay: float = 0.0) -> TechniqueResult:
+    """IDOR 완성형: 교차 접근(A 자격으로 B 객체 획득)은 탐지 단계에서 이미 재현된다.
+    탐지기가 담아둔 완성형 PoC(공격자 자격 curl + 피해자 데이터 반환)를 표면화한다.
+    """
+    cp = (f.evidence.detail or {}).get("complete_poc") or {}
+    if cp.get("type") == "idor" and cp.get("curl"):
+        return TechniqueResult(
+            "idor_access", True, f"교차 접근 완성형: {cp.get('note','')[:90]}", cp)
+    return TechniqueResult("idor_access", False, "교차 접근 완성형 PoC 없음")
+
+
 DEFAULT_TECHNIQUES: list[Technique] = [
     Technique("union_dump", VULN_SQLI,
               "UNION 체이닝: 테이블→민감 테이블의 컬럼→표본 행까지 단계적으로 추출",
@@ -157,6 +191,12 @@ DEFAULT_TECHNIQUES: list[Technique] = [
               "블라인드(불리언): 참/거짓 응답 차이만으로 값 추출 — 에러 숨김·결과 "
               "미반영 타깃에서도 통하는 폴백(UNION 실패 시)",
               _blind_applies, _blind_attempt),
+    Technique("xss_weaponize", VULN_XSS,
+              "XSS 무기화: 브라우저 실행 확인 시 쿠키/토큰 탈취 완성형 페이로드 제시",
+              _xss_applies, _xss_attempt),
+    Technique("idor_access", VULN_IDOR,
+              "IDOR 완성형: 공격자 자격으로 피해자 객체 교차 접근 재현(PoC curl)",
+              _idor_applies, _idor_attempt),
 ]
 
 
