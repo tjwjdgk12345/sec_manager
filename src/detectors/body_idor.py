@@ -1,0 +1,308 @@
+"""본문 소유자-필드 IDOR (mass-assignment) 탐지기 (#2).
+
+기존 IDORDetector 는 URL 의 객체 id 를 바꿔 **남의 객체를 읽는** 수평 IDOR 만 본다.
+그러나 Broken Access Control 의 상당수는 **쓰기 요청 본문의 소유자/외래키 필드**
+(UserId, BasketId, author 등)를 남의 id 로 바꿔 보내, 서버가 그걸 그대로 신뢰해
+'남의 소유로' 레코드를 만들거나 바꾸는 유형이다:
+  - Manipulate Basket : POST /api/BasketItems { BasketId: <피해자 바스켓> }
+  - Forged Feedback   : POST /api/Feedbacks   { UserId: <피해자> }
+  - Forged Review      : PATCH .../reviews      { author/id: <피해자> }
+
+핵심 불변식(결정론 확정) 유지 — 두 단계로 판정한다:
+  1. 위조 쓰기: 소유자 필드를 피해자 id 로, 본문엔 고유 마커를 심어 전송(공격자 A 세션)
+  2. 읽기-확인(가능하면): 조회 엔드포인트에서 '그 마커 레코드'를 찾아 **소유자가 실제로
+     피해자 id 인지** 확인 → 서버가 세션 사용자로 강제 교정(safe)했는지, 클라 값 신뢰
+     (vuln)했는지를 응답이 아니라 **저장된 사실**로 가른다.
+  읽기-확인 엔드포인트가 없을 때만 응답 echo 차등으로 약한 신호를 낸다(낮은 신뢰도).
+
+읽기-확인이 되면 공개/동일응답·단순 echo 오탐이 구조적으로 걸러진다.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import requests
+
+from ..core.finding import VULN_IDOR, Evidence, Finding
+from .base import Detector
+
+
+@dataclass
+class BodyIDORTarget:
+    """본문 소유자-필드 IDOR 검사 대상.
+
+    두 shape 를 지원한다:
+      - mode="create" : 생성 요청 본문의 **소유자 필드**(owner_field)를 피해자 id 로
+        위조해, 서버가 그대로 신뢰해 '남의 소유로' 레코드를 만드는지(mass-assignment).
+      - mode="update" : 본문에 **피해자의 기존 객체 id**(object_id)를 참조해, 권한검사
+        없이 그 객체를 바꾸는지(Forged Review 류). content_field 에 마커를 써서
+        조회에서 '그 객체가 실제로 바뀌었고 여전히 피해자 소유'인지로 확정.
+    """
+
+    write_url: str                       # 쓰기 엔드포인트
+    owner_field: str                     # [create] 본문 내 소유자/외래키 필드명(UserId, BasketId)
+    attacker_id: str                     # 공격자 A 소유 식별값(create=id, update=소유자값 예:이메일)
+    victim_id: str                       # 피해자 B 소유 식별값(위조/소유 확인 대상)
+    body_template: dict = field(default_factory=dict)  # 나머지 본문
+    method: str = "POST"                 # POST | PUT | PATCH
+    attacker_cookies: dict = field(default_factory=dict)
+    attacker_headers: dict = field(default_factory=dict)
+    # --- 읽기-확인(선택, 강한 확정) ---
+    verify_url: str | None = None        # 쓴/바꾼 레코드가 나타나는 조회(GET) 엔드포인트
+    verify_cookies: dict = field(default_factory=dict)   # 조회 세션(피해자 B 또는 공개)
+    verify_headers: dict = field(default_factory=dict)
+    marker_field: str | None = None      # [create] 고유 마커를 담을 본문 필드(없으면 owner echo만)
+    read_owner_field: str | None = None  # 조회 레코드의 소유자 필드명(기본=owner_field)
+    # --- update(객체참조) 모드 ---
+    mode: str = "create"                 # "create" | "update"
+    object_id_field: str | None = None   # [update] 본문에서 피해자 객체를 가리키는 필드(예: "id")
+    object_id: str | None = None         # [update] 피해자 객체의 실제 id(예: 리뷰 _id)
+    content_field: str | None = None     # [update] 마커로 덮어쓸 필드(예: "message")
+    read_id_field: str | None = None     # [update] 조회 레코드의 id 필드명(기본=object_id_field)
+
+
+def _as_jsonable(v):
+    """id 가 순수 숫자면 int 로(서버가 타입 엄격할 수 있음), 아니면 원본 유지."""
+    if isinstance(v, str) and v.isdigit():
+        try:
+            return int(v)
+        except ValueError:
+            return v
+    return v
+
+
+def _find_field(obj, name):
+    """중첩 dict/list 에서 키 name 의 첫 값을 반환(정확 일치 우선, 없으면 대소문자 무시)."""
+    lname = name.lower()
+    if isinstance(obj, dict):
+        if name in obj:
+            return obj[name]
+        for k, v in obj.items():
+            if isinstance(k, str) and k.lower() == lname:
+                return v
+        for v in obj.values():
+            r = _find_field(v, name)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_field(v, name)
+            if r is not None:
+                return r
+    return None
+
+
+def _find_record_with_marker(obj, marker):
+    """마커 문자열을 값으로 가진 레코드(dict)를 중첩 구조에서 찾아 반환."""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            if isinstance(v, str) and marker in v:
+                return obj
+        for v in obj.values():
+            r = _find_record_with_marker(v, marker)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_record_with_marker(v, marker)
+            if r is not None:
+                return r
+    return None
+
+
+def _find_record_by_id(obj, id_field, id_value):
+    """id_field 값이 id_value 와 같은 레코드(dict)를 중첩 구조에서 찾아 반환."""
+    if isinstance(obj, dict):
+        v = obj.get(id_field)
+        if v is not None and str(v) == str(id_value):
+            return obj
+        for vv in obj.values():
+            r = _find_record_by_id(vv, id_field, id_value)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for vv in obj:
+            r = _find_record_by_id(vv, id_field, id_value)
+            if r is not None:
+                return r
+    return None
+
+
+class BodyIDORDetector(Detector):
+    vuln_type = VULN_IDOR
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        self.timeout = timeout
+
+    # 네트워크 경계 — 테스트에서 가짜로 교체(오프라인 결정론 검증)
+    def _send(self, method, url, body, cookies, headers):
+        r = requests.request(method.upper(), url, json=body, cookies=cookies,
+                             headers=headers or {}, timeout=self.timeout)
+        try:
+            js = r.json()
+        except Exception:  # noqa: BLE001
+            js = None
+        return r.status_code, js, (r.text or "")
+
+    def _read(self, url, cookies, headers):
+        r = requests.get(url, cookies=cookies, headers=headers or {}, timeout=self.timeout)
+        try:
+            js = r.json()
+        except Exception:  # noqa: BLE001
+            js = None
+        return r.status_code, js, (r.text or "")
+
+    def run(self, session, target: BodyIDORTarget) -> list[Finding]:  # type: ignore[override]
+        if str(target.victim_id) == str(target.attacker_id):
+            return []  # 두 식별값이 같으면 교차가 성립하지 않음
+        if target.mode == "update":
+            return self._run_update(target)
+        return self._run_create(target)
+
+    def _run_create(self, target: BodyIDORTarget) -> list[Finding]:
+        import uuid
+        marker = "idor" + uuid.uuid4().hex[:8]
+        body = dict(target.body_template)
+        body[target.owner_field] = _as_jsonable(target.victim_id)
+        if target.marker_field:
+            body[target.marker_field] = f"{body.get(target.marker_field, '')}{marker}"
+
+        # 1) 위조 쓰기(공격자 A 세션, 소유자=피해자)
+        try:
+            st, js, _tx = self._send(target.method, target.write_url, body,
+                                     target.attacker_cookies, target.attacker_headers)
+        except Exception:  # noqa: BLE001
+            return []
+        if st not in (200, 201):
+            return []
+
+        read_owner_field = target.read_owner_field or target.owner_field
+
+        # 2) 읽기-확인(강): 마커 레코드를 찾아 소유자가 실제로 피해자인지
+        if target.verify_url and target.marker_field:
+            try:
+                _rst, rjs, _rtx = self._read(target.verify_url, target.verify_cookies,
+                                             target.verify_headers)
+            except Exception:  # noqa: BLE001
+                rjs = None
+            rec = _find_record_with_marker(rjs, marker) if rjs is not None else None
+            if rec is not None:
+                stored_owner = _find_field(rec, read_owner_field)
+                if str(stored_owner) == str(target.victim_id):
+                    return [self._finding(
+                        target, marker, signal="body-idor-verified", confidence=0.9,
+                        stored_owner=stored_owner, how="readback",
+                        note=("공격자 A 세션으로 쓴 레코드가 조회에서 피해자 소유로 확인됨 "
+                              f"({read_owner_field}={stored_owner}=피해자). 서버가 클라이언트가 "
+                              "보낸 소유자 필드를 그대로 신뢰함."))]
+                # 세션 사용자로 교정됐으면(=attacker) safe
+                return []
+            # 마커 레코드를 못 찾음 → 확정 불가(과탐 방지: finding 없음)
+            return []
+
+        # 3) 읽기-확인 불가 → 응답 echo 차등(약): 응답의 소유자가 피해자로 되돌아오면 의심
+        echoed = _find_field(js, read_owner_field)
+        if echoed is not None and str(echoed) == str(target.victim_id):
+            return [self._finding(
+                target, marker, signal="body-idor-echo", confidence=0.6,
+                stored_owner=echoed, how="echo",
+                note=("응답이 소유자 필드를 피해자 id 로 되돌림(서버가 클라 값 신뢰로 추정). "
+                      "읽기-확인 엔드포인트가 없어 저장 사실 미확정 — verify_url 로 승격 권장."))]
+        return []
+
+    def _finding(self, target, marker, *, signal, confidence, stored_owner, how, note,
+                 field_label=None, forged_value=None):
+        fl = field_label or target.owner_field
+        fv = forged_value if forged_value is not None else target.victim_id
+        auth_flags = ""
+        if target.attacker_headers:
+            auth_flags = " " + " ".join(
+                f'-H "{k}: Bearer <ATTACKER_TOKEN>"' if k.lower() == "authorization"
+                else f'-H "{k}: <{k}>"' for k in target.attacker_headers)
+        elif target.attacker_cookies:
+            auth_flags = " " + " ".join(
+                f'-b "{k}=<ATTACKER_{k.upper()}>"' for k in target.attacker_cookies)
+        method = target.method.upper()
+        if how == "update-readback" and method == "POST":
+            method = "PATCH"
+        complete_poc = {
+            "type": "body-idor",
+            "curl": (f"curl -s -X {method}{auth_flags} "
+                     f"-H 'Content-Type: application/json' "
+                     f"-d '{{\"{fl}\": {fv}, ...}}' "
+                     f"\"{target.write_url}\""),
+            "note": note,
+        }
+        return Finding(
+            vuln_type=self.vuln_type,
+            location={"url": target.write_url, "method": method, "param": fl},
+            signal=signal,
+            confidence=confidence,
+            evidence=Evidence(
+                request=(f"공격자(A, {target.attacker_id}) 세션으로 "
+                         f"{fl}={fv}(피해자 소유) 대상 쓰기"),
+                response_excerpt=f"{fl}={fv} → stored_owner={stored_owner} (marker={marker})",
+                detail={
+                    "mode": target.mode,
+                    "field": fl,
+                    "forged_value": fv,
+                    "attacker_id": target.attacker_id,
+                    "victim_id": target.victim_id,
+                    "stored_owner": stored_owner,
+                    "confirm_by": how,
+                    "marker": marker,
+                    "complete_poc": complete_poc,
+                },
+            ),
+            repro_steps=[
+                f"A 세션으로 {target.write_url} 에 {fl}={fv}(피해자) 로 쓰기",
+                (f"조회({target.verify_url})에서 대상 객체가 피해자 소유로 바뀜/생성됨 확인"
+                 if how in ("readback", "update-readback") else "응답의 소유자 필드가 피해자 id 로 반환됨"),
+                "서버가 클라이언트 제공 소유자/객체참조를 권한검사 없이 신뢰 → 남의 소유에 쓰기 성립",
+            ],
+            preconditions={"accounts": ["A", "B"], "type": "mass-assignment" if target.mode == "create"
+                           else "object-reference", "field": fl},
+        )
+
+    def _run_update(self, target: BodyIDORTarget) -> list[Finding]:
+        """[update] 피해자의 기존 객체를 id 로 참조해 권한검사 없이 바꾸는지(Forged Review 류).
+
+        확정: 바꾼 뒤 조회에서 '그 객체가 A 마커로 바뀌었고' 소유자는 여전히 피해자인지.
+        (조회·객체 id·내용 필드가 있어야 결정론 확정 가능 — 없으면 미탐)
+        """
+        if not (target.object_id and target.content_field and target.verify_url):
+            return []
+        import uuid
+        marker = "idor" + uuid.uuid4().hex[:8]
+        id_field = target.object_id_field or "id"
+        body = dict(target.body_template)
+        body[id_field] = _as_jsonable(target.object_id)
+        body[target.content_field] = f"{body.get(target.content_field, '')}{marker}".strip()
+        method = target.method if target.method.upper() != "POST" else "PATCH"
+        try:
+            st, _js, _tx = self._send(method, target.write_url, body,
+                                      target.attacker_cookies, target.attacker_headers)
+        except Exception:  # noqa: BLE001
+            return []
+        if st not in (200, 201):
+            return []
+        try:
+            _r, rjs, _t = self._read(target.verify_url, target.verify_cookies, target.verify_headers)
+        except Exception:  # noqa: BLE001
+            rjs = None
+        read_id_field = target.read_id_field or id_field
+        rec = _find_record_by_id(rjs, read_id_field, target.object_id) if rjs is not None else None
+        if not isinstance(rec, dict):
+            return []
+        changed = marker in str(rec.get(target.content_field, ""))
+        owner_val = _find_field(rec, target.read_owner_field) if target.read_owner_field else None
+        owner_is_victim = (target.read_owner_field is None) or str(owner_val) == str(target.victim_id)
+        if changed and owner_is_victim:
+            return [self._finding(
+                target, marker, signal="body-idor-verified", confidence=0.9,
+                stored_owner=(owner_val if owner_val is not None else target.victim_id),
+                how="update-readback", field_label=id_field, forged_value=target.object_id,
+                note=(f"공격자 A 가 피해자 소유 객체(id={target.object_id})를 권한검사 없이 수정함 "
+                      "(조회에서 내용이 A 마커로 바뀌고 소유자는 여전히 피해자). 본문 객체참조 IDOR."))]
+        return []
