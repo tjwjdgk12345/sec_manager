@@ -83,6 +83,8 @@ def main() -> None:
                     help="본문 소유자-필드/객체참조 IDOR 단계 활성화(2계정 필요). "
                     "json_body 소유자필드 자동 + spec(Forged Review 등)")
     ap.add_argument("--write-spec", help="저장형 XSS·본문 IDOR 앱별 spec JSON 파일 경로")
+    ap.add_argument("--login-as", help="로그인 SQLi 로 '특정 유저로 로그인' 시도할 이메일들"
+                    "(쉼표구분), 예: 'bender@juice-sh.op,jim@juice-sh.op'")
     ap.add_argument("--exploit", action="store_true", help="SQLi 완성형 익스플로잇 부착")
     ap.add_argument("--delay", type=float, default=0.0, help="요청 간 간격(젠틀)")
     ap.add_argument("--max-pages", type=int, default=15)
@@ -193,6 +195,7 @@ def main() -> None:
             combined=combined,
             stored_xss_detector=stored_det, body_idor_detector=body_det,
             stored_xss_targets=stored_targets, body_idor_targets=body_targets,
+            login_as=[e.strip() for e in args.login_as.split(",")] if args.login_as else None,
         )
         with BrowserSession(headless=args.headless) as session:
             report = orch.run(session, profile, origin)

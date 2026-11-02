@@ -71,6 +71,7 @@ class ScanOrchestrator:
         body_idor_detector: Any = None,
         stored_xss_targets: list[Any] | None = None,
         body_idor_targets: list[Any] | None = None,
+        login_as: list[str] | None = None,
     ) -> None:
         """detectors: vuln_type -> Detector (예: {"xss": XSSDetector()}).
 
@@ -99,6 +100,7 @@ class ScanOrchestrator:
         self.body_idor_detector = body_idor_detector
         self.stored_xss_targets = stored_xss_targets or []
         self.body_idor_targets = body_idor_targets or []
+        self.login_as = login_as or []
 
     def _idor_ready(self) -> bool:
         return self.idor_detector is not None and len(self.auth_contexts) >= 2
@@ -245,7 +247,20 @@ class ScanOrchestrator:
                     self._log(f"        → {f.summary_line()}")
 
     def _maybe_exploit(self, finding: Finding, session: Any) -> None:
-        """확인된 SQLi finding 에 완성형 UNION 익스플로잇을 실측해 붙인다(run_exploit 시)."""
+        """확인된 SQLi finding 에 완성형 익스플로잇을 실측해 붙인다.
+
+        login_as 가 주어지면 로그인류(json_body) SQLi 에 '특정 유저로 로그인'(Login
+        Bender/Jim)을 먼저 시도해 붙인다. 그 뒤 run_exploit 시 UNION/인증우회 완성형.
+        """
+        if (self.login_as and finding.vuln_type == VULN_SQLI
+                and finding.location.get("kind") == "json_body"):
+            try:
+                from ..verify.exploit import attach_targeted_auth_bypass
+                hits = attach_targeted_auth_bypass(finding, self.login_as, delay=self.delay)
+                if hits:
+                    self._log(f"          ⤷ 특정 유저 로그인: {[e for e, _ in hits]}")
+            except Exception:  # noqa: BLE001 - 타깃 로그인 실패가 스캔을 막지 않도록
+                pass
         if not self.run_exploit or finding.vuln_type != VULN_SQLI:
             return
         try:
