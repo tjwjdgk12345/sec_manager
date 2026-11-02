@@ -44,6 +44,27 @@ from src.verify.report import ReportGenerator  # noqa: E402
 def _hr(t): print("\n" + "=" * 64 + f"\n  {t}\n" + "=" * 64)
 
 
+def _load_write_specs(path):
+    """--write-spec JSON({"stored_xss":[...],"body_idor":[...]}) → spec 데이터클래스 목록.
+
+    각 항목은 해당 spec 의 알려진 필드만 취해 구성(모르는 키는 무시). 없으면 ([],[]).
+    """
+    if not path:
+        return [], []
+    import dataclasses
+    import json
+    from src.recon.write_surface import BodyIDORSpec, StoredXSSSpec
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+
+    def _mk(cls, d):
+        allowed = {f.name for f in dataclasses.fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in allowed})
+
+    sx = [_mk(StoredXSSSpec, d) for d in data.get("stored_xss", [])]
+    bi = [_mk(BodyIDORSpec, d) for d in data.get("body_idor", [])]
+    return sx, bi
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="통합 스캔 드라이버")
     ap.add_argument("--url", help="대상 URL (미지정 시 로컬 테스트 서버)")
@@ -56,6 +77,12 @@ def main() -> None:
                     help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
                     "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
     ap.add_argument("--model", default="qwen2.5:7b", help="결합 모드 LLM 모델")
+    ap.add_argument("--stored-xss", action="store_true",
+                    help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
+    ap.add_argument("--body-idor", action="store_true",
+                    help="본문 소유자-필드/객체참조 IDOR 단계 활성화(2계정 필요). "
+                    "json_body 소유자필드 자동 + spec(Forged Review 등)")
+    ap.add_argument("--write-spec", help="저장형 XSS·본문 IDOR 앱별 spec JSON 파일 경로")
     ap.add_argument("--exploit", action="store_true", help="SQLi 완성형 익스플로잇 부착")
     ap.add_argument("--delay", type=float, default=0.0, help="요청 간 간격(젠틀)")
     ap.add_argument("--max-pages", type=int, default=15)
@@ -138,14 +165,34 @@ def main() -> None:
             combined = CombinedScanner(
                 agent=SkillAgent(model=args.model, max_steps=6, time_limit_s=120),
                 client=None, verbose=True)
+        # 쓰기 표면 단계 대상 구성(저장형 XSS · 본문 IDOR) — recon 자동 + spec
+        stored_det = body_det = None
+        stored_targets: list = []
+        body_targets: list = []
+        if args.stored_xss or args.body_idor:
+            from src.recon.write_surface import (build_body_idor_targets,
+                                                 build_stored_xss_targets)
+            sx_specs, bi_specs = _load_write_specs(args.write_spec)
+            if args.stored_xss:
+                from src.detectors.stored_xss import StoredXSSDetector
+                stored_det = StoredXSSDetector(settle=0.6)
+                stored_targets = build_stored_xss_targets(profile, origin, specs=sx_specs)
+            if args.body_idor:
+                from src.detectors.body_idor import BodyIDORDetector
+                body_det = BodyIDORDetector(timeout=10.0)
+                body_targets = build_body_idor_targets(profile, origin, auth, specs=bi_specs)
+            print(f"    쓰기표면 대상: 저장형XSS {len(stored_targets)}, 본문IDOR {len(body_targets)}")
+
         mode = "결합(B→게이트→A)" if combined else "결정론"
-        _hr(f"[3/7] 오케스트레이션 [{mode}] — 탐지(XSS/SQLi) + IDOR + 완성형 익스플로잇")
+        _hr(f"[3/7] 오케스트레이션 [{mode}] — 탐지(XSS/SQLi) + IDOR + 저장형XSS/본문IDOR + 완성형")
         orch = ScanOrchestrator(
             detectors={"xss": XSSDetector(), "sqli": SQLiDetector(delay=args.delay)},
             budget=Budget(time_limit_s=600, max_scans=200), router=router,
             idor_detector=IDORDetector() if len(auth) >= 2 else None,
             auth_contexts=auth, run_exploit=args.exploit, delay=args.delay, verbose=True,
             combined=combined,
+            stored_xss_detector=stored_det, body_idor_detector=body_det,
+            stored_xss_targets=stored_targets, body_idor_targets=body_targets,
         )
         with BrowserSession(headless=args.headless) as session:
             report = orch.run(session, profile, origin)

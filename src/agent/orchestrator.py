@@ -67,6 +67,10 @@ class ScanOrchestrator:
         delay: float = 0.0,
         verbose: bool = True,
         combined: Any = None,
+        stored_xss_detector: Any = None,
+        body_idor_detector: Any = None,
+        stored_xss_targets: list[Any] | None = None,
+        body_idor_targets: list[Any] | None = None,
     ) -> None:
         """detectors: vuln_type -> Detector (예: {"xss": XSSDetector()}).
 
@@ -91,6 +95,10 @@ class ScanOrchestrator:
         self.delay = delay
         self.verbose = verbose
         self.combined = combined
+        self.stored_xss_detector = stored_xss_detector
+        self.body_idor_detector = body_idor_detector
+        self.stored_xss_targets = stored_xss_targets or []
+        self.body_idor_targets = body_idor_targets or []
 
     def _idor_ready(self) -> bool:
         return self.idor_detector is not None and len(self.auth_contexts) >= 2
@@ -181,9 +189,60 @@ class ScanOrchestrator:
                         self._maybe_exploit(f, session)
                         self._log(f"        → {f.summary_line()}")
 
+        # 쓰기 표면 단계: 저장형 XSS · 본문 IDOR (범용 주입 루프와 별개로 대상 목록 순회)
+        self._run_write_phase(session, profile, base_url, report, start)
+
         report.elapsed_s = time.monotonic() - start
         report.findings = _dedup(report.findings)
         return report
+
+    def _budget_hit(self, report: ScanReport, start: float) -> bool:
+        if time.monotonic() - start >= self.budget.time_limit_s:
+            report.stopped_reason = "time_limit"
+            return True
+        if report.scans_run >= self.budget.max_scans:
+            report.stopped_reason = "scan_limit"
+            return True
+        return False
+
+    def _run_write_phase(self, session: Any, profile: Any, base_url: str,
+                         report: ScanReport, start: float) -> None:
+        """저장형 XSS(write↔view) · 본문 IDOR(소유자/객체참조) 대상 목록을 순회 검사.
+
+        대상 목록은 호출자가 recon/spec 으로 미리 구성해(write_surface) 넘긴다.
+        각 탐지기의 결정론 게이트가 판정하므로 과대제안은 안전(느릴 뿐).
+        """
+        # 저장형 XSS (브라우저 세션 필요 — 조회 뷰 렌더 관찰)
+        for t in self.stored_xss_targets:
+            if self._budget_hit(report, start):
+                return
+            views = t.views() if hasattr(t, "views") else [getattr(t, "view_url", "")]
+            self._log(f"[스캔] stored-xss ← write {getattr(t, 'write_url', '')} → {views}")
+            report.scans_run += 1
+            try:
+                found = self.stored_xss_detector.run(session, t) if self.stored_xss_detector else []
+            except Exception:  # noqa: BLE001
+                found = []
+            for f in found:
+                if f.signal != "error":
+                    report.findings.append(f)
+                    self._log(f"        → {f.summary_line()}")
+
+        # 본문 IDOR (requests 기반, 세션 불필요; 2계정 기반 대상)
+        for t in self.body_idor_targets:
+            if self._budget_hit(report, start):
+                return
+            self._log(f"[스캔] body-idor ← [{getattr(t, 'mode', 'create')}] "
+                      f"{getattr(t, 'write_url', '')} field={getattr(t, 'owner_field', '')}")
+            report.scans_run += 1
+            try:
+                found = self.body_idor_detector.run(None, t) if self.body_idor_detector else []
+            except Exception:  # noqa: BLE001
+                found = []
+            for f in found:
+                if f.signal != "error":
+                    report.findings.append(f)
+                    self._log(f"        → {f.summary_line()}")
 
     def _maybe_exploit(self, finding: Finding, session: Any) -> None:
         """확인된 SQLi finding 에 완성형 UNION 익스플로잇을 실측해 붙인다(run_exploit 시)."""
