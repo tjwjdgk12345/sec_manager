@@ -39,9 +39,16 @@ def _run():
             safe = det.run(session, StoredXSSTarget(
                 write_url=f"{base}/api/comment", write_param="text",
                 view_url=f"{base}/comments_safe"))
+            # 헤더 벡터(#4): X-Client-IP 헤더 → /lastip 에서 렌더
+            hvuln = det.run(session, StoredXSSTarget(
+                write_url=f"{base}/api/track", write_param="X-Client-IP",
+                view_url=f"{base}/lastip", write_kind="header", method="POST"))
+            hsafe = det.run(session, StoredXSSTarget(
+                write_url=f"{base}/api/track", write_param="X-Client-IP",
+                view_url=f"{base}/lastip_safe", write_kind="header", method="POST"))
     finally:
         server.shutdown()
-    _RESULT = {"vuln": vuln, "safe": safe}
+    _RESULT = {"vuln": vuln, "safe": safe, "hvuln": hvuln, "hsafe": hsafe}
     return _RESULT
 
 
@@ -53,6 +60,16 @@ def test_stored_xss_detected_on_vulnerable_view():
 
 def test_stored_xss_no_false_positive_on_safe_view():
     assert not _run()["safe"], "안전 조회 페이지가 저장형 XSS 로 오탐"
+
+
+def test_header_xss_detected_on_vulnerable_view():
+    hvuln = _run()["hvuln"]
+    assert hvuln, "헤더 기반 저장형 XSS 탐지 실패"
+    assert hvuln[0].signal in ("stored-executed", "stored-parsed")
+
+
+def test_header_xss_no_false_positive_on_safe_view():
+    assert not _run()["hsafe"], "안전 조회 페이지가 헤더 XSS 로 오탐"
 
 
 def main() -> int:

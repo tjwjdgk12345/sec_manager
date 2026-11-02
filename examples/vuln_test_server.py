@@ -50,6 +50,9 @@ import threading as _threading  # noqa: E402
 
 _COMMENTS: list[str] = []
 _COMMENTS_LOCK = _threading.Lock()
+# 헤더 기반 저장형 XSS: 요청 헤더(X-Client-IP) 값을 '마지막 IP'로 보관 → 뷰에서 출력
+# (Juice Shop True-Client-IP → last-login-IP 흐름 모사)
+_HEADER_STORE: list[str] = []
 
 
 def _cookie_value(cookie_header: str | None, name: str) -> str:
@@ -138,6 +141,13 @@ class Handler(BaseHTTPRequestHandler):
                 _COMMENTS.append(text)
             self._send_json({"stored": True, "count": len(_COMMENTS)})
             return
+        if parts.path == "/api/track":
+            # 헤더 기반 저장형 XSS 쓰기: X-Client-IP 헤더 값을 escape 없이 보관
+            ip = self.headers.get("X-Client-IP", "")
+            with _COMMENTS_LOCK:
+                _HEADER_STORE.append(ip)
+            self._send_json({"stored": True})
+            return
         if parts.path not in ("/api/login", "/api/login_safe"):
             self._send_json({"error": "not found"}, status=404)
             return
@@ -212,6 +222,17 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 body = "".join(f"<li>{c}</li>" for c in items)  # 취약: escape 없음
             self._send(f"<html><body><h1>Comments</h1><ul>{body}</ul></body></html>")
+            return
+
+        if parts.path in ("/lastip", "/lastip_safe"):
+            # 헤더 기반 저장형 XSS 읽기: 보관된 X-Client-IP 를 페이지에 출력
+            with _COMMENTS_LOCK:
+                items = list(_HEADER_STORE)
+            if parts.path == "/lastip_safe":
+                body = "".join(f"<li>{html.escape(c)}</li>" for c in items)  # 안전
+            else:
+                body = "".join(f"<li>{c}</li>" for c in items)  # 취약: escape 없음
+            self._send(f"<html><body><h1>Last IP</h1><ul>{body}</ul></body></html>")
             return
 
         if parts.path == "/blind":

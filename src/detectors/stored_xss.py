@@ -27,11 +27,12 @@ class StoredXSSTarget:
     """저장형 XSS 검사 대상: 쓰기 지점 + 조회 페이지(들)."""
 
     write_url: str                 # 페이로드를 저장할 엔드포인트
-    write_param: str               # 저장할 필드/파라미터 이름
+    write_param: str               # 저장할 필드/파라미터/헤더 이름
     view_url: str                  # 저장된 내용이 출력되는 (대표) 조회 페이지
-    write_kind: str = "json_body"  # json_body | query
+    write_kind: str = "json_body"  # json_body | query | header
     method: str = "POST"
     body_template: dict = field(default_factory=dict)  # json_body: 유지할 본문 틀
+    write_headers: dict = field(default_factory=dict)  # header: 함께 보낼 고정 헤더(인증 등)
     # 저장된 값이 어느 화면에서 터질지 모를 때 여러 뷰를 순회 관찰(없으면 view_url 하나).
     view_urls: list[str] | None = None
 
@@ -61,7 +62,15 @@ class StoredXSSDetector(Detector):
             return {}
 
     def _write(self, target: StoredXSSTarget, payload: str, cookies: dict) -> None:
-        if target.write_kind == "json_body":
+        if target.write_kind == "header":
+            # 헤더 벡터: 지정 헤더(write_param)에 페이로드 주입(True-Client-IP 류).
+            # 저장 트리거가 본문/인증을 요구할 수 있어 body_template·고정 헤더도 함께 보낸다.
+            headers = {target.write_param: payload, **dict(target.write_headers or {})}
+            kwargs: dict = {"headers": headers, "cookies": cookies, "timeout": self.timeout}
+            if target.body_template:
+                kwargs["json"] = dict(target.body_template)
+            requests.request((target.method or "GET").upper(), target.write_url, **kwargs)
+        elif target.write_kind == "json_body":
             body = dict(target.body_template)
             body[target.write_param] = payload
             requests.request((target.method or "POST").upper(), target.write_url,

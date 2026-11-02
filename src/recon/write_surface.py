@@ -72,11 +72,12 @@ class BodyIDORSpec:
 @dataclass
 class StoredXSSSpec:
     write_path: str
-    write_param: str
+    write_param: str                    # 필드/파라미터/헤더 이름
     view_paths: list[str]
-    write_kind: str = "json_body"       # json_body | query
+    write_kind: str = "json_body"       # json_body | query | header
     method: str = "POST"
     body_template: dict = field(default_factory=dict)
+    write_headers: dict = field(default_factory=dict)  # header 벡터: 함께 보낼 고정 헤더
 
 
 def _owner_value(ctx: Any, owner_from: str) -> str:
@@ -151,5 +152,6 @@ def build_stored_xss_targets(profile: Any, base_url: str,
             write_url=_abs(base_url, s.write_path), write_param=s.write_param,
             view_url=_abs(base_url, s.view_paths[0]) if s.view_paths else _abs(base_url, s.write_path),
             view_urls=[_abs(base_url, v) for v in s.view_paths],
-            write_kind=s.write_kind, method=s.method, body_template=dict(s.body_template)))
+            write_kind=s.write_kind, method=s.method, body_template=dict(s.body_template),
+            write_headers=dict(s.write_headers)))
     return out
