@@ -12,27 +12,39 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
-from typing import Any
 
 import requests
 
 from ..core.finding import VULN_XSS, Evidence, Finding
 from .base import Detector
-from .xss import XSSDetector
+from . import xss_oracle
+from .xss_oracle import make_probe, observe_urls
 
 
 @dataclass
 class StoredXSSTarget:
-    """저장형 XSS 검사 대상: 쓰기 지점 + 조회 페이지."""
+    """저장형 XSS 검사 대상: 쓰기 지점 + 조회 페이지(들)."""
 
     write_url: str                 # 페이로드를 저장할 엔드포인트
     write_param: str               # 저장할 필드/파라미터 이름
-    view_url: str                  # 저장된 내용이 출력되는 조회 페이지
+    view_url: str                  # 저장된 내용이 출력되는 (대표) 조회 페이지
     write_kind: str = "json_body"  # json_body | query
     method: str = "POST"
     body_template: dict = field(default_factory=dict)  # json_body: 유지할 본문 틀
+    # 저장된 값이 어느 화면에서 터질지 모를 때 여러 뷰를 순회 관찰(없으면 view_url 하나).
+    view_urls: list[str] | None = None
+
+    def views(self) -> list[str]:
+        if self.view_urls:
+            # view_url 을 선두에 두되 중복 제거
+            seen, out = set(), []
+            for u in [self.view_url, *self.view_urls]:
+                if u and u not in seen:
+                    seen.add(u)
+                    out.append(u)
+            return out
+        return [self.view_url]
 
 
 class StoredXSSDetector(Detector):
@@ -60,11 +72,11 @@ class StoredXSSDetector(Detector):
                         cookies=cookies, timeout=self.timeout)
 
     def run(self, session, target: StoredXSSTarget) -> list[Finding]:  # type: ignore[override]
-        marker, tag, exec_prop, payload = XSSDetector()._make_probe()
+        probe = make_probe()
 
         # 1) 쓰기: 페이로드 저장
         try:
-            self._write(target, payload, self._cookies(session) if session else {})
+            self._write(target, probe.payload, self._cookies(session) if session else {})
         except Exception as exc:  # noqa: BLE001
             return [Finding(
                 vuln_type=self.vuln_type,
@@ -74,51 +86,39 @@ class StoredXSSDetector(Detector):
                                   detail={"error": str(exc)[:200]}),
             )]
 
-        # 2) 읽기: 조회 페이지를 로드해 실행/파싱 확인
-        driver = session.driver
-        driver.get(target.view_url)
-        if self.settle:
-            time.sleep(self.settle)
-        try:
-            parsed = driver.execute_script(
-                f"return document.getElementsByTagName('{tag}').length;")
-            executed = driver.execute_script(f"return window.{exec_prop} || null;")
-        except Exception:  # noqa: BLE001
-            parsed, executed = 0, None
-
-        if executed == "HIT":
+        # 2) 읽기: 조회 뷰(들)를 순회 로드해 공용 오라클로 실행/파싱 확인
+        #    (저장된 값이 어느 화면에서 터질지 모를 수 있어 여러 뷰를 본다 — 실행>파싱 우선)
+        hit_url, res = observe_urls(session.driver, probe, target.views(), settle=self.settle)
+        if res.executed:
             signal, confidence = "stored-executed", 0.95
-        elif parsed and parsed > 0:
+        elif res.parsed:
             signal, confidence = "stored-parsed", 0.8
         else:
-            return []  # 저장은 됐으나 조회 페이지에서 실행/파싱 안 됨 → 취약 아님
+            return []  # 저장은 됐으나 어느 조회 뷰에서도 실행/파싱 안 됨 → 취약 아님
 
-        src = driver.page_source or ""
+        view = hit_url or target.view_url
         return [Finding(
             vuln_type=self.vuln_type,
-            location={"url": target.view_url, "method": "GET", "param": target.write_param},
+            location={"url": view, "method": "GET", "param": target.write_param},
             signal=signal,
             confidence=confidence,
             evidence=Evidence(
                 request=f"WRITE {target.method} {target.write_url} [{target.write_param}] "
-                        f"→ VIEW GET {target.view_url}",
-                response_excerpt=self._excerpt(src, marker),
-                detail={"payload": payload, "dom_parsed_count": parsed,
-                        "script_executed": executed == "HIT",
-                        "write_url": target.write_url, "view_url": target.view_url},
+                        f"→ VIEW GET {view}",
+                response_excerpt=res.excerpt,
+                detail={"payload": probe.payload, "dom_parsed_count": res.parsed_count,
+                        "script_executed": res.executed,
+                        "write_url": target.write_url, "view_url": view,
+                        "views_checked": target.views()},
             ),
             repro_steps=[
                 f"쓰기: {target.write_param} 에 페이로드 저장 → {target.write_url}",
-                f"읽기: 조회 페이지 로드 → {target.view_url}",
+                f"읽기: 조회 페이지 로드 → {view}",
                 "조회 페이지에서 저장된 스크립트의 DOM 파싱/실행 확인",
             ],
-            preconditions={"type": "stored", "write": target.write_url, "view": target.view_url},
+            preconditions={"type": "stored", "write": target.write_url, "view": view},
         )]
 
     @staticmethod
     def _excerpt(src: str, marker: str, span: int = 80) -> str:
-        idx = src.find(marker)
-        if idx < 0:
-            return ""
-        start = max(0, idx - span)
-        return src[start:idx + len(marker) + span].replace("\n", " ")
+        return xss_oracle._excerpt(src, marker, span)
