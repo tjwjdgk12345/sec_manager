@@ -131,8 +131,13 @@ def build_web_profile(
     target: str,
     crawl: CrawlResult,
     network: NetworkProfile,
+    js_texts: list[str] | None = None,
 ) -> WebProfile:
-    """크롤 결과 + 네트워크 결과 → 통합 프로파일(입력 지점 목록 포함)."""
+    """크롤 결과 + 네트워크 결과 → 통합 프로파일(입력 지점 목록 포함).
+
+    js_texts: JS 번들 본문들(선택). 주면 정적 분석으로 '안 눌러본' 엔드포인트·id경로·
+    파라미터를 추가 발견해 표면을 넓힌다(passive 크롤의 천장 보완).
+    """
     scope_host = crawl.scope_host
     points: dict[tuple[str, str, str, str], InputPoint] = {}
 
@@ -274,6 +279,28 @@ def build_web_profile(
                            location=r.path, param="(channel)",
                            source=f"net:{r.url[:80]}", vuln_hint=[]))
 
+    # 8) JS 번들 정적 분석 → 트리거 없이 발견한 엔드포인트/id경로/파라미터 (표면 확장)
+    if js_texts:
+        from .js_analyzer import harvest_js
+        h = harvest_js(js_texts)
+        # 8a) JS 에서 본 쿼리 파라미터가 있는 엔드포인트 → api_param
+        for path, names in h.params.items():
+            for name in sorted(names):
+                add(InputPoint(kind="api_param", method="GET", location=path,
+                               param=name, source="js-static",
+                               vuln_hint=["sqli", "idor", "xss"]))
+        # 8b) id 템플릿 경로 → path_id (IDOR 후보)
+        for tpl in sorted(h.id_paths):
+            add(InputPoint(kind="path_id", method="GET", location=tpl,
+                           param="id", source="js-static", vuln_hint=["idor"]))
+        # 8c) 파라미터 못 찾은 순수 엔드포인트도 표면으로 기록(재크롤/수동 확장 후보).
+        #     주입 대상이 아니므로 vuln_hint 비움(탐지기는 param 필요).
+        known = {ip.location for ip in points.values()}
+        for ep in sorted(h.endpoints):
+            if ep not in h.params and ep not in known:
+                add(InputPoint(kind="api_param", method="GET", location=ep,
+                               param="", source="js-static-endpoint", vuln_hint=[]))
+
     return WebProfile(
         target=target,
         scope_host=scope_host,
@@ -296,6 +323,7 @@ class ReconRunner:
         login: LoginConfig | None = None,
         exercise_forms: bool = False,
         form_advisor: Any = None,
+        analyze_js: bool = True,
         verbose: bool = True,
     ) -> None:
         self.headless = headless
@@ -310,6 +338,8 @@ class ReconRunner:
         # LLM 조언 층(LLMFormAdvisor). 있으면 FormExerciser 가 제출 판단에 활용하되,
         # 파괴적 액션 차단은 결정론 게이트가 최종 거부권을 가진다. (하이브리드)
         self.form_advisor = form_advisor
+        # JS 번들 정적 분석: 안 눌러본 엔드포인트/id경로/파라미터를 추가 발견(표면 확장).
+        self.analyze_js = analyze_js
         self.verbose = verbose
 
     def run(self, target_url: str) -> WebProfile:
@@ -349,4 +379,27 @@ class ReconRunner:
             )
             crawl = explorer.crawl(target_url)
             network = collector.snapshot()
-        return build_web_profile(target_url, crawl, network)
+            js_texts = None
+            if self.analyze_js:
+                js_texts = self._fetch_js(session, network, scope)
+        return build_web_profile(target_url, crawl, network, js_texts=js_texts)
+
+    def _fetch_js(self, session: Any, network: NetworkProfile,
+                  scope: str) -> list[str] | None:
+        """정찰 세션의 쿠키로 동일 호스트 JS 본문을 내려받아 정적 분석에 쓴다."""
+        try:
+            from .js_analyzer import fetch_js
+            urls = network.js_resources()
+            if not urls:
+                return None
+            cookies = {}
+            try:
+                cookies = {c["name"]: c["value"] for c in session.driver.get_cookies()}
+            except Exception:  # noqa: BLE001
+                pass
+            texts = fetch_js(urls, cookies=cookies, scope_host=scope)
+            if self.verbose:
+                print(f"[JS정적분석] 스크립트 {len(urls)}개 중 {len(texts)}개 분석")
+            return texts
+        except Exception:  # noqa: BLE001 - JS 분석 실패가 정찰을 막지 않도록
+            return None
