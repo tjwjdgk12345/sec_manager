@@ -138,6 +138,7 @@ class ScanOrchestrator:
     ) -> ScanReport:
         report = ScanReport()
         start = time.monotonic()
+        self._emails: set[str] = set()  # 익스플로잇이 덤프한 유저 이메일(타깃 로그인 체인용)
 
         for ip, chosen in self._plan(profile):
             elapsed = time.monotonic() - start
@@ -194,6 +195,9 @@ class ScanOrchestrator:
         # 쓰기 표면 단계: 저장형 XSS · 본문 IDOR (범용 주입 루프와 별개로 대상 목록 순회)
         self._run_write_phase(session, profile, base_url, report, start)
 
+        # 사후 패스: 자율 추출 이메일(+운영자 login_as)로 로그인 SQLi 에 타깃 로그인 완성형
+        self._targeted_login_pass(report)
+
         report.elapsed_s = time.monotonic() - start
         report.findings = _dedup(report.findings)
         return report
@@ -247,29 +251,43 @@ class ScanOrchestrator:
                     self._log(f"        → {f.summary_line()}")
 
     def _maybe_exploit(self, finding: Finding, session: Any) -> None:
-        """확인된 SQLi finding 에 완성형 익스플로잇을 실측해 붙인다.
-
-        login_as 가 주어지면 로그인류(json_body) SQLi 에 '특정 유저로 로그인'(Login
-        Bender/Jim)을 먼저 시도해 붙인다. 그 뒤 run_exploit 시 UNION/인증우회 완성형.
+        """확인된 SQLi finding 에 완성형 익스플로잇(UNION 추출/인증우회)을 실측해 붙이고,
+        자격증명 덤프에서 유저 이메일을 수확해 타깃 로그인 체인(사후 패스)에 공급한다.
         """
-        if (self.login_as and finding.vuln_type == VULN_SQLI
-                and finding.location.get("kind") == "json_body"):
-            try:
-                from ..verify.exploit import attach_targeted_auth_bypass
-                hits = attach_targeted_auth_bypass(finding, self.login_as, delay=self.delay)
-                if hits:
-                    self._log(f"          ⤷ 특정 유저 로그인: {[e for e, _ in hits]}")
-            except Exception:  # noqa: BLE001 - 타깃 로그인 실패가 스캔을 막지 않도록
-                pass
         if not self.run_exploit or finding.vuln_type != VULN_SQLI:
             return
         try:
-            from ..verify.exploit import attach_exploit
+            from ..verify.exploit import attach_exploit, harvest_emails
             ex = attach_exploit(finding, session=session, delay=self.delay)
             if ex and ex.confirmed:
                 self._log(f"          ⤷ 완성형 익스플로잇: {ex.summary()}")
+            ge = finding.evidence.detail.get("grounded_exploit") or {}
+            if ge.get("sample"):
+                self._emails.update(harvest_emails(str(ge.get("sample"))))
         except Exception:  # noqa: BLE001 - 익스플로잇 실패가 스캔을 막지 않도록
             pass
+
+    def _targeted_login_pass(self, report: ScanReport) -> None:
+        """자율 추출 이메일 + 운영자 지정(login_as)으로 로그인 SQLi 에 '특정 유저 로그인'
+        완성형(Login Bender/Jim 등)을 붙인다.
+
+        A(자격증명 덤프)와 B(로그인 SQLi)의 체인: 덤프로 얻은 피해자 이메일을 로그인
+        주입에 먹여 비밀번호 없이 그 신원으로 로그인되는지 실측 확정. 운영자가 login_as 를
+        주면 합집합으로 함께 시도. 수확 표본이 소량(LIMIT 3)이라 요청 수도 바운디드.
+        """
+        emails = sorted(self._emails | set(self.login_as))
+        if not emails:
+            return
+        from ..verify.exploit import attach_targeted_auth_bypass
+        for f in report.findings:
+            if f.vuln_type != VULN_SQLI or f.location.get("kind") != "json_body":
+                continue
+            try:
+                hits = attach_targeted_auth_bypass(f, emails, delay=self.delay)
+                if hits:
+                    self._log(f"        ⤷ 타깃 로그인(자율 이메일 체인): {[e for e, _ in hits]}")
+            except Exception:  # noqa: BLE001 - 타깃 로그인 실패가 스캔을 막지 않도록
+                pass
 
     def _scan_combined(self, vt: str, target: Any, session: Any,
                        report: ScanReport) -> None:

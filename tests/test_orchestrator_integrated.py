@@ -65,6 +65,28 @@ def test_orchestrator_attaches_exploit_to_sqli():
     assert ge and ge.get("confirmed") and "products" in (ge.get("extracted") or ""), ge
 
 
+def test_credential_to_targeted_login_chain():
+    """자율 체인: 검색 SQLi 덤프로 얻은 유저 이메일을 로그인 SQLi 타깃 로그인에 자동
+    공급(login_as 미지정) → 특정 유저(alice/bob)로 비밀번호 없이 로그인 확정."""
+    _ensure()
+    prof = _Profile([
+        InputPoint(kind="query", method="GET", location="/search", param="q",
+                   vuln_hint=["sqli"]),
+        InputPoint(kind="json_body", method="POST", location="/api/login",
+                   param="email", vuln_hint=["sqli"],
+                   body_example={"email": "probe@example.com", "password": "x"}),
+    ])
+    orch = ScanOrchestrator(detectors={"sqli": SQLiDetector(try_time_based=False)},
+                            run_exploit=True, verbose=False)  # login_as 없음 — 자율
+    rep = orch.run(None, prof, _BASE)
+    login = next((f for f in rep.findings
+                  if f.vuln_type == "sqli" and f.location.get("kind") == "json_body"), None)
+    assert login is not None, "로그인 SQLi 미탐지"
+    victims = {e.get("victim")
+               for e in (login.evidence.detail or {}).get("targeted_auth_bypass", [])}
+    assert "alice@example.com" in victims and "bob@example.com" in victims, victims
+
+
 def test_no_idor_without_auth_contexts():
     _ensure()
     # 인증 컨텍스트 없으면 path_id 는 IDOR 수행 안 함(기존 동작 유지)
