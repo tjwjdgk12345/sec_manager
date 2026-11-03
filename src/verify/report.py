@@ -84,7 +84,14 @@ class ReportGenerator:
                 lines.append(f"- 주입 컨텍스트: UNION `{ge.get('context')}`, "
                              f"컬럼 {ge.get('columns')}개, 반영 컬럼 #{ge.get('reflected_column')}")
                 if ge.get("extracted"):
-                    lines.append(f"- 실제 추출된 데이터(테이블 등): `{ge['extracted'][:200]}`")
+                    lines.append(f"- 실제 추출된 데이터(테이블 등): `{str(ge['extracted'])[:200]}`")
+                # 민감 테이블 덤프(자격증명 등) — '다음 수'까지 실측으로 추출된 경우
+                if ge.get("table") and ge.get("sample"):
+                    col = ge.get("sampled_column")
+                    lines.append(f"- 덤프 테이블 `{ge['table']}`"
+                                 + (f" (컬럼: `{str(ge['table_columns'])[:160]}`)"
+                                    if ge.get("table_columns") else ""))
+                    lines.append(f"- 추출 표본 `{col}`: `{str(ge['sample'])[:200]}`")
                 lines.append("")
                 lines.append("```bash")
                 lines.append(ge.get("curl", poc.curl))
