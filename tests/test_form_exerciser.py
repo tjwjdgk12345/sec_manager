@@ -44,6 +44,45 @@ def test_pick_safe_submit_skips_destructive():
     assert label == "Search"  # 파괴적 'Delete' 건너뜀
 
 
+# --- 제출 버튼 재선택(_choose_submit): 채운 뒤 type=submit/폼내부/intent 점수화 ----
+
+def _rich(*b):
+    # (라벨, is_submit, in_form) → (_EL, 라벨, is_submit, in_form)
+    return [(_EL, lbl, sub, inf) for lbl, sub, inf in b]
+
+
+def test_choose_submit_prefers_real_submit_over_search_toggle():
+    """로그인 폼: 검색 토글('search')이 아니라 type=submit 'Log in' 버튼을 고른다."""
+    fx = FormExerciser()
+    el, label = fx._choose_submit(
+        _rich(("search", False, False), ("Log in", True, True),
+              ("Log in with Google", False, False)), "login")
+    assert label == "Log in", label
+
+
+def test_choose_submit_login_skips_lone_search_toggle():
+    """로그인 폼에 '진짜 제출'이 없고 검색 토글뿐이면 (None) → Enter 폴백."""
+    fx = FormExerciser()
+    el, label = fx._choose_submit(_rich(("search", False, False),
+                                        ("account", False, False)), "login")
+    assert el is None, label
+
+
+def test_choose_submit_skips_destructive():
+    fx = FormExerciser()
+    el, label = fx._choose_submit(_rich(("Delete", True, True),
+                                        ("Search", False, True)), "search")
+    assert label == "Search", label
+
+
+def test_choose_submit_matches_advice_button():
+    fx = FormExerciser(advisor=object())
+    adv = FormAdvice(submit=True, intent="other", button="Apply filter")
+    el, label = fx._choose_submit(_rich(("Apply filter", False, True),
+                                        ("Reset", False, True)), "other", adv)
+    assert label == "Apply filter", label
+
+
 # --- LLM 조언 + 결정론 거부권 (하이브리드) --------------------------------
 
 def test_llm_submit_but_destructive_button_vetoed():

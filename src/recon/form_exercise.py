@@ -95,10 +95,13 @@ def _has_destructive(text: str) -> bool:
 
 
 class FormExerciser:
-    def __init__(self, advisor: Any = None, verbose: bool = False) -> None:
+    def __init__(self, advisor: Any = None, verbose: bool = False,
+                 post_submit_settle: float = 1.0) -> None:
         # advisor: LLMFormAdvisor 또는 None(결정론 규칙만)
         self.advisor = advisor
         self.verbose = verbose
+        # 제출 후 비동기 XHR(로그인 POST 등)이 발사·캡처될 시간을 준다(공유 타깃도 소량).
+        self.post_submit_settle = post_submit_settle
 
     def _log(self, *a: Any) -> None:
         if self.verbose:
@@ -108,13 +111,15 @@ class FormExerciser:
 
     def exercise_current_page(self, driver, page_url: str) -> list[ExerciseAction]:
         """현재 로드된 페이지에서 안전한 폼 하나를 식별·제출한다. 수행 기록 반환."""
+        import time
         try:
             fields = self._fillable_fields(driver)
         except Exception as exc:  # noqa: BLE001 - DOM 접근 실패는 건너뜀
             return [ExerciseAction(page_url, "skipped", False, reason=f"DOM 접근 실패: {exc}")]
         if not fields:
             return []
-        buttons = self._candidate_buttons(driver)
+        rich = self._candidate_buttons(driver)
+        buttons = [(el, label) for el, label, _is, _inf in rich]
 
         # 결정: LLM 조언(있으면) → 결정론 거부권 적용 / 없으면 결정론 규칙
         advice = None
@@ -142,6 +147,18 @@ class FormExerciser:
             except Exception:  # noqa: BLE001 - 개별 필드 실패는 건너뜀
                 continue
 
+        # 제출 버튼은 '채운 뒤' 다시 고른다 — 유효해야 활성화되는(disabled-until-valid)
+        # 제출 버튼(Angular/React 흔함)이 이제 나타나고, type=submit·폼 내부·intent 적합
+        # 버튼을 우선해 엉뚱한 토글(예: 검색 아이콘)을 누르지 않는다. (범용)
+        try:
+            time.sleep(0.3)  # 입력 이벤트 반영(폼 유효성 → 버튼 활성화) 대기
+            rich_post = self._candidate_buttons(driver)
+        except Exception:  # noqa: BLE001
+            rich_post = rich
+        el2, label2 = self._choose_submit(rich_post, decision.intent, advice)
+        if el2 is not None:
+            decision.submit_el, decision.submit_label = el2, label2
+
         # 제출 (버튼 클릭 우선, 오버레이 등으로 막히면 Enter 로 폴백)
         try:
             if decision.submit_el is not None:
@@ -154,8 +171,10 @@ class FormExerciser:
         except Exception as exc:  # noqa: BLE001
             return [ExerciseAction(page_url, decision.intent, False, filled, f"제출 실패: {exc}")]
 
+        if self.post_submit_settle:
+            time.sleep(self.post_submit_settle)  # 비동기 XHR 발사·캡처 대기
         self._log(f"      [능동/{decision.source}] {decision.intent} 폼 제출 "
-                  f"(필드 {len(filled)}개) @ {page_url}")
+                  f"(필드 {len(filled)}개, 버튼='{decision.submit_label}') @ {page_url}")
         return [ExerciseAction(page_url, decision.intent, True, filled,
                                f"[{decision.source}] 제출: {decision.submit_label}")]
 
@@ -220,9 +239,13 @@ class FormExerciser:
                 continue
         return out
 
-    def _candidate_buttons(self, driver) -> list[tuple[Any, str]]:
-        """(요소, 라벨) — 보이고 활성화된 제출/버튼 후보들."""
-        out: list[tuple[Any, str]] = []
+    def _candidate_buttons(self, driver) -> list[tuple[Any, str, bool, bool]]:
+        """(요소, 라벨, is_submit, in_form) — 보이고 활성화된 제출/버튼 후보들.
+
+        is_submit(type=submit)·in_form(<form> 내부) 메타를 함께 수집해 제출 버튼을
+        토글류와 구분한다(채운 뒤 재수집 시 disabled-until-valid 버튼이 포함됨).
+        """
+        out: list[tuple[Any, str, bool, bool]] = []
         sel = ("button[type=submit], input[type=submit], button, "
                "[role=button], input[type=button]")
         for el in driver.find_elements(By.CSS_SELECTOR, sel):
@@ -231,10 +254,55 @@ class FormExerciser:
                     continue
                 label = (el.text or el.get_attribute("value")
                          or el.get_attribute("aria-label") or "").strip()
-                out.append((el, label))
+                is_submit = (el.get_attribute("type") or "").lower() == "submit"
+                try:
+                    in_form = bool(driver.execute_script(
+                        "return arguments[0].closest('form')!=null;", el))
+                except Exception:  # noqa: BLE001
+                    in_form = False
+                out.append((el, label, is_submit, in_form))
             except Exception:  # noqa: BLE001
                 continue
         return out
+
+    # intent 별로 '진짜 제출'로 선호하는 라벨 힌트
+    _INTENT_HINTS = {
+        "login": ("login", "log in", "sign in", "signin", "submit", "로그인"),
+        "search": ("search", "go", "submit", "검색"),
+    }
+    # 로그인 폼에서 제출로 오인하기 쉬운 토글/내비게이션 라벨(감점)
+    _LOGIN_DECOYS = ("search", "menu", "account", "cart", "basket", "language", "google")
+
+    def _choose_submit(self, rich_buttons, intent: str, advice=None):
+        """채운 뒤의 버튼 중 '진짜 제출'을 점수화로 고른다(범용).
+
+        type=submit·폼 내부·intent 적합 라벨을 가점하고, 로그인 폼에서 검색/메뉴 같은
+        토글은 감점한다. advice.button 이 있으면(비파괴적) 우선 매칭. 없으면 (None,"")
+        → 호출부가 Enter 로 폴백. 파괴적 라벨은 제외.
+        """
+        hints = self._INTENT_HINTS.get(intent, ("submit", "go", "apply", "save", "continue", "next"))
+        want_btn = (advice.button.lower() if (advice and getattr(advice, "button", None)) else None)
+        best, best_score = None, 0
+        for el, label, is_submit, in_form in rich_buttons:
+            low = (label or "").lower()
+            if _has_destructive(low):
+                continue
+            score = 0
+            # 폼 내부(in_form)가 '이 폼의 제출'을 가장 잘 가리킨다 — 툴바의 type=submit
+            # 아이콘 버튼(폼 밖)보다 우선. is_submit 은 보조 가점.
+            if in_form:
+                score += 8
+            if is_submit:
+                score += 6
+            if any(h in low for h in hints):
+                score += 4
+            if want_btn and want_btn in low:
+                score += 8
+            if intent == "login" and any(d in low for d in self._LOGIN_DECOYS):
+                score -= 10
+            if score > best_score:
+                best, best_score = (el, label), score
+        return best if (best and best_score > 0) else (None, "")
 
     def _classify(self, fields: list[tuple[Any, str, str]]) -> str | None:
         """폼 의도를 로그인/검색으로만 양성 식별. 그 외는 None(제출 안 함)."""
