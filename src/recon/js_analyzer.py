@@ -25,8 +25,11 @@ import requests
 _API_PATH = re.compile(r"""['"`](/(?:rest|api|graphql)[A-Za-z0-9_\-/.]*)""")
 # 경로 + 쿼리스트링 → 경로와 파라미터 키를 함께.
 _URL_QS = re.compile(r"""['"`](/[A-Za-z0-9_\-/.]+)\?([A-Za-z0-9_\-=&%.]+)['"`]""")
-# 템플릿 id: `/rest/basket/${x}` 또는 `/api/Users/` + 숫자/변수 뒤따름
+# 템플릿 id: `'/rest/basket/${x}'`(따옴표 바로 뒤 경로)
 _TMPL_ID = re.compile(r"""['"`](/[A-Za-z0-9_\-/.]*?/)\$\{[^}]+\}""")
+# 템플릿 id(접두사 앞에 붙는 형태): `${this.hostServer}/rest/basket/${t}` 처럼 호스트
+# 변수가 앞서는 흔한 Angular/React 패턴. API 접두(/rest|/api|/graphql)로 한정해 오탐 방지.
+_TMPL_ID_API = re.compile(r"""(/(?:rest|api|graphql)[A-Za-z0-9_\-/.]*?/)\$\{[^}]+\}""")
 # Express/Angular 스타일 `:id` 경로
 _COLON_ID = re.compile(r"""['"`](/[A-Za-z0-9_\-/.]*?)/:(?:id|[A-Za-z]+Id)\b""")
 # SPA 라우트 정의(Angular routes 배열): path: '...'
@@ -34,6 +37,12 @@ _SPA_ROUTE = re.compile(r"""\bpath\s*:\s*['"]([^'"]+)['"]""")
 
 _MAX_FILES = 20
 _MAX_BYTES = 2_000_000
+
+
+def _is_internal_path(p: str) -> bool:
+    """내부 경로인가 — 단일 '/'로 시작(앱 내부). '//host/...'(프로토콜-상대 외부 URL)는
+    경로처럼 보여도 다른 호스트라 제외한다(외부 썸네일 CDN 등 오염 방지)."""
+    return p.startswith("/") and not p.startswith("//")
 
 
 @dataclass
@@ -56,9 +65,13 @@ def harvest_js(texts: list[str]) -> JSHarvest:
         if not text:
             continue
         for m in _API_PATH.finditer(text):
-            h.endpoints.add(m.group(1).rstrip("/") or "/")
+            p = m.group(1).rstrip("/") or "/"
+            if _is_internal_path(p):
+                h.endpoints.add(p)
         for m in _URL_QS.finditer(text):
             path = m.group(1).rstrip("/") or "/"
+            if not _is_internal_path(path):
+                continue
             h.endpoints.add(path)
             for kv in m.group(2).split("&"):
                 key = kv.split("=", 1)[0].strip()
@@ -66,11 +79,15 @@ def harvest_js(texts: list[str]) -> JSHarvest:
                     h.add_param(path, key)
         for m in _TMPL_ID.finditer(text):
             base = m.group(1).rstrip("/")
-            if base:
+            if base and _is_internal_path(base):
+                h.id_paths.add(base + "/{id}")
+        for m in _TMPL_ID_API.finditer(text):
+            base = m.group(1).rstrip("/")
+            if base and _is_internal_path(base):
                 h.id_paths.add(base + "/{id}")
         for m in _COLON_ID.finditer(text):
             base = m.group(1).rstrip("/")
-            if base:
+            if base and _is_internal_path(base):
                 h.id_paths.add(base + "/{id}")
         for m in _SPA_ROUTE.finditer(text):
             r = m.group(1).strip()

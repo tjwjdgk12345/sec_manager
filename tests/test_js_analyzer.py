@@ -23,6 +23,10 @@ _JS = r"""
   const routes = [{ path: 'administration', component: A }, { path: 'score-board' }];
   this.http.post('/rest/user/login', body);
   window.location = 'https://evil.example/not-an-endpoint';
+  this.http.get(`${this.hostServer}/rest/wallet/${walletId}`);
+  const img = `https://cdn.evil/thumb/${vid}`;
+  const yt = `//img.youtube.com/vi/${videoId}/hqdefault.jpg`;
+  const vt = `//vumbnail.com/${videoId}.jpg`;
 """
 
 
@@ -32,9 +36,15 @@ def test_harvest_endpoints_params_idpaths_routes():
     assert "/rest/user/login" in h.endpoints, h.endpoints
     # 쿼리 파라미터 q
     assert "q" in h.params.get("/rest/products/search", set()), h.params
-    # id 템플릿 경로 두 종류(${}, :id)
+    # id 템플릿 경로 세 종류(따옴표뒤 ${}, 호스트접두 ${}, :id)
     assert "/rest/basket/{id}" in h.id_paths, h.id_paths
     assert "/api/Users/{id}" in h.id_paths, h.id_paths
+    # 호스트 변수가 앞서는 템플릿(`${host}/rest/wallet/${id}`)도 내부 객체 경로로 잡음
+    assert "/rest/wallet/{id}" in h.id_paths, h.id_paths
+    # 외부 호스트 썸네일 템플릿(https:// 또는 //host 프로토콜-상대)은 id 경로로 안 잡힘(오염 방지)
+    assert not any("thumb" in p for p in h.id_paths), h.id_paths
+    assert not any(p.startswith("//") for p in h.id_paths), h.id_paths
+    assert not any("youtube" in p or "vumbnail" in p for p in h.id_paths), h.id_paths
     # SPA 라우트
     assert "/administration" in h.routes and "/score-board" in h.routes, h.routes
     # 외부 호스트는 엔드포인트로 안 잡힘
