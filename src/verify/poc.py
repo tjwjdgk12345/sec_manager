@@ -95,6 +95,21 @@ class PoCGenerator:
             hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
             data = json.dumps(json_body, ensure_ascii=False)
             curl = f"curl -s -X {method}{hdr} -d '{data}' \"{run_url}\""
+        elif kind == "header":
+            # 요청 헤더 값에 페이로드를 주입해 재현 (쿼리 파라미터가 아님).
+            # payload 는 이미 기준값("1", SQLiDetector._base_value)+프로브 꼴이라
+            # 그대로 헤더 값으로 쓴다(예: User-Agent: 1').
+            run_url = url
+            note = f"{param} 요청 헤더 값에 페이로드 주입"
+            headers[param] = payload           # 주입 헤더를 전송 헤더에 포함 → PoCRunner 도 재현
+            hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
+            curl = f'curl -s{hdr} "{run_url}"'
+        elif kind == "cookie":
+            # 쿠키 값에 페이로드를 주입해 재현 (-b). payload 는 이미 기준값+프로브 꼴.
+            run_url = url
+            note = f"{param} 쿠키 값에 페이로드 주입"
+            hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
+            curl = f'curl -s{hdr} -b "{param}={payload}" "{run_url}"'
         else:
             run_url = _url_with_param(url, param, payload) if param else url
             note = f"{param} 파라미터에 페이로드 주입"
