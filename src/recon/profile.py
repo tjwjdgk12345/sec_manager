@@ -144,6 +144,22 @@ def _page_location(url: str) -> str:
     return path
 
 
+def _benign_form_value(name: str, itype: str, observed: Any = None) -> str:
+    """폼 본문 틀(body_example)에 넣을 정상값. 관찰값이 있으면 그걸, 없으면 타입/이름으로
+    추정(이메일/비밀번호/숫자). 서버 유효성 검사를 통과해 SQL 레이어까지 도달시키기 위함.
+    앱별 하드코딩이 아니라 HTML input 타입/이름 관례만 사용(범용)."""
+    if observed:
+        return str(observed)
+    t, n = (itype or "").lower(), (name or "").lower()
+    if t == "email" or "email" in n:
+        return "test@example.com"
+    if t == "password" or "pass" in n or "pwd" in n:
+        return "Passw0rd!"
+    if t in ("number", "tel", "range"):
+        return "1"
+    return "test"
+
+
 def build_web_profile(
     target: str,
     crawl: CrawlResult,
@@ -161,11 +177,25 @@ def build_web_profile(
     def add(ip: InputPoint) -> None:
         points.setdefault(ip.key(), ip)
 
-    # 1) 폼 필드 → form 입력 지점
+    # 1) 폼 필드 → form(브라우저 제출=실행형 XSS) + form_body(urlencoded POST=SQLi) 입력 지점
+    #    브라우저 제출은 XSS 실행 오라클이 담당하고, SQLi 는 HTTP 로 본문을 직접 실어 본다.
+    #    (SQLiDetector 는 브라우저 제출 form kind 를 다루지 않으므로 form 에 sqli 힌트를
+    #     줘도 항상 무효였다 → form=xss, form_body=sqli 로 역할을 분리.)
     for fm in crawl.all_forms():
         method = (fm.get("method") or "get").upper()
         action = fm.get("action") or fm.get("page") or ""
         loc = urlsplit(action).path or action
+        src = f"page:{fm.get('page','')} form#{fm.get('id') or '-'}"
+
+        # 값을 담는 필드 전체로 urlencoded 본문 틀을 구성(주입 시 나머지 필드 정상값 유지).
+        body_example: dict[str, str] = {}
+        for i in fm.get("inputs", []):
+            name = i.get("name")
+            itype = (i.get("type") or "").lower()
+            if not name or itype in ("submit", "button", "reset", "image", "file"):
+                continue
+            body_example[name] = _benign_form_value(name, itype, i.get("value"))
+
         for i in fm.get("inputs", []):
             name = i.get("name")
             if not name:
@@ -177,22 +207,18 @@ def build_web_profile(
             if itype == "file":
                 # 파일 업로드 지점(표면 인식) — 파일명/Content-Type 조작 공격면
                 add(InputPoint(kind="file_upload", method=method, location=loc,
-                               param=name, input_type="file",
-                               source=f"page:{fm.get('page','')} form#{fm.get('id') or '-'}",
+                               param=name, input_type="file", source=src,
                                vuln_hint=[]))
                 continue
-            hint = ["xss", "sqli"] if method == "POST" else ["xss", "sqli"]
-            add(
-                InputPoint(
-                    kind="form",
-                    method=method,
-                    location=loc,
-                    param=name,
-                    input_type=itype or None,
-                    source=f"page:{fm.get('page','')} form#{fm.get('id') or '-'}",
-                    vuln_hint=hint,
-                )
-            )
+            # form: 브라우저로 채워 제출 → 실행형 XSS
+            add(InputPoint(kind="form", method=method, location=loc, param=name,
+                           input_type=itype or None, source=src, vuln_hint=["xss"]))
+            # form_body: urlencoded POST 본문 주입 → SQLi. GET 폼은 쿼리스트링이라 제외
+            # (GET 폼 필드의 서버 주입면은 query/api_param 이 담당).
+            if method == "POST":
+                add(InputPoint(kind="form_body", method="POST", location=loc,
+                               param=name, input_type=itype or None, source=src,
+                               vuln_hint=["sqli"], body_example=dict(body_example)))
 
     # 2) 페이지 URL 쿼리 파라미터 → query 입력 지점
     #    SPA 해시 라우트(#/search?q=)면 location 에 라우트를 보존해 탐지기가 '라우트 뷰'를

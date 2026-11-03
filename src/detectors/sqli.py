@@ -66,7 +66,7 @@ class SQLiDetector(Detector):
     @staticmethod
     def _base_value(target: InjectionTarget) -> str:
         """원본 요청에 쓸 기준값 (기존 값이 있으면 사용, 없으면 1)."""
-        if target.kind == "json_body":
+        if target.kind in ("json_body", "form_body"):
             v = (target.body_template or {}).get(target.param)
             return "1" if v is None else str(v)
         if target.kind in ("header", "cookie"):
@@ -84,6 +84,7 @@ class SQLiDetector(Detector):
 
         - query     : GET, 쿼리 파라미터에 value 를 얹음
         - json_body : POST/PUT/PATCH, 본문 틀의 `param` 필드만 value 로 치환
+        - form_body : POST urlencoded, 본문 틀의 `param` 필드만 value 로 치환
         """
         t0 = time.monotonic()
         if target.kind == "json_body":
@@ -92,6 +93,13 @@ class SQLiDetector(Detector):
             r = requests.request(
                 (target.method or "POST").upper(), target.url,
                 json=body, cookies=cookies, timeout=self.timeout,
+            )
+        elif target.kind == "form_body":
+            body = dict(target.body_template or {})
+            body[target.param] = value
+            r = requests.request(
+                (target.method or "POST").upper(), target.url,
+                data=body, cookies=cookies, timeout=self.timeout,
             )
         elif target.kind == "header":
             r = requests.get(target.url, headers={target.param: value},
@@ -112,8 +120,8 @@ class SQLiDetector(Detector):
     # --- 탐지 --------------------------------------------------------------
 
     def run(self, session, target: InjectionTarget) -> list[Finding]:
-        if target.kind not in ("query", "json_body", "header", "cookie"):
-            return []  # 폼/기타는 이번 버전 범위 밖
+        if target.kind not in ("query", "json_body", "form_body", "header", "cookie"):
+            return []  # 브라우저 제출 form/기타는 이번 버전 범위 밖
 
         cookies = self._cookies(session) if session is not None else {}
         base_val = self._base_value(target)
@@ -179,7 +187,8 @@ class SQLiDetector(Detector):
                 ),
                 repro_steps=[
                     f"기준 요청: {target.param}={base_val}"
-                    + (" (JSON 본문)" if target.kind == "json_body" else ""),
+                    + {"json_body": " (JSON 본문)",
+                       "form_body": " (폼 본문)"}.get(target.kind, ""),
                     "변형 요청과 비교: 오류 문자열 / 참·거짓 응답 차이 / 지연",
                     f"탐지 신호: {', '.join(signals.keys())}",
                 ],

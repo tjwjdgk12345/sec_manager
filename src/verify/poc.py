@@ -95,6 +95,20 @@ class PoCGenerator:
             hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
             data = json.dumps(json_body, ensure_ascii=False)
             curl = f"curl -s -X {method}{hdr} -d '{data}' \"{run_url}\""
+        elif kind == "form_body":
+            # urlencoded 폼 본문의 해당 필드에 페이로드를 실어 POST (--data-urlencode 로
+            # 각 필드를 안전하게 인코딩 → GET 쿼리 재현이 아니라 실제 본문 재현).
+            template = loc.get("body_template") or {}
+            base = template.get(param, "1")
+            form_body = dict(template)
+            form_body[param] = f"{base}{payload}"
+            run_url = url
+            note = f"{param} 필드(폼 본문, urlencoded)에 페이로드 주입"
+            headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+            hdr = "".join(f' -H "{k}: {v}"' for k, v in headers.items())
+            data_args = " ".join(f'--data-urlencode "{k}={v}"'
+                                 for k, v in form_body.items())
+            curl = f"curl -s -X {method}{hdr} {data_args} \"{run_url}\""
         elif kind == "header":
             # 요청 헤더 값에 페이로드를 주입해 재현 (쿼리 파라미터가 아님).
             # payload 는 이미 기준값("1", SQLiDetector._base_value)+프로브 꼴이라

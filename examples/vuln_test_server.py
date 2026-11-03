@@ -17,6 +17,9 @@
   POST /api/login_safe    → 파라미터 바인딩 (안전)
   GET /form-login         → 로그인 폼. 제출해야만 POST /api/login 발생
                             → 능동 크롤(FormExerciser)만 발견하는 json_body 공격면
+  GET /classic-login      → 네이티브 urlencoded POST 폼(action/method 명시)
+  POST /api/form_login    → urlencoded 본문 username/password 를 SQL 에 결합 (form_body 취약)
+  POST /api/form_login_safe → 파라미터 바인딩 (안전)
   GET /                   → 안내
 
 인증: 쿠키 token=tokenA(사용자 A, 계정1 소유) / token=tokenB(사용자 B, 계정2 소유)
@@ -118,6 +121,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             return {}
 
+    def _read_form_body(self) -> dict:
+        """application/x-www-form-urlencoded 본문 → {필드: 첫 값} dict."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            parsed = parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+            return {k: v[0] for k, v in parsed.items()}
+        except Exception:  # noqa: BLE001
+            return {}
+
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         parts = urlsplit(self.path)
         if parts.path == "/api/search":
@@ -147,6 +160,33 @@ class Handler(BaseHTTPRequestHandler):
             with _COMMENTS_LOCK:
                 _HEADER_STORE.append(ip)
             self._send_json({"stored": True})
+            return
+        if parts.path in ("/api/form_login", "/api/form_login_safe"):
+            # urlencoded 폼 본문 SQLi 픽스처 (form_body). JSON 로그인의 urlencoded 짝.
+            form = self._read_form_body()
+            username = str(form.get("username", ""))
+            password = str(form.get("password", ""))
+            conn = _fresh_db()
+            try:
+                if parts.path == "/api/form_login_safe":
+                    # 안전: 파라미터 바인딩 (오탐 0 확인용)
+                    cur = conn.execute(
+                        "SELECT id, email FROM users WHERE email = ? AND password = ?",
+                        (username, password),
+                    )
+                else:
+                    # 취약: urlencoded 본문 값을 SQL 에 그대로 결합 (문자열 컨텍스트)
+                    cur = conn.execute(
+                        "SELECT id, email FROM users "
+                        f"WHERE email = '{username}' AND password = '{password}'"
+                    )
+                row = cur.fetchone()
+                self._send_json({"authenticated": bool(row)},
+                                status=200 if row else 401)
+            except Exception as exc:  # noqa: BLE001 - 취약 서버: DB 오류를 응답에 노출
+                self._send_json({"error": f"SQL error: {exc}"}, status=500)
+            finally:
+                conn.close()
             return
         if parts.path not in ("/api/login", "/api/login_safe"):
             self._send_json({"error": "not found"}, status=404)
@@ -431,6 +471,18 @@ class Handler(BaseHTTPRequestHandler):
                 "</script>"
                 "</body></html>"
             )
+        elif parts.path == "/classic-login":
+            # 네이티브 urlencoded POST 폼 (action/method 명시) — form_body SQLi 경로.
+            # 크롤러가 폼을 추출 → build_web_profile 이 form_body 입력 지점 방출 →
+            # SQLiDetector 가 POST 본문 username 을 주입해 탐지.
+            self._send(
+                "<html><body><h1>Classic Login</h1>"
+                '<form method="POST" action="/api/form_login">'
+                '<input type="text" name="username" placeholder="username">'
+                '<input type="password" name="password" placeholder="password">'
+                '<button type="submit">Log in</button>'
+                "</form></body></html>"
+            )
         elif parts.path in ("/account", "/account_safe"):
             token = _token_of(self.headers.get("Cookie"))
             user = _TOKENS.get(token or "")
@@ -474,6 +526,8 @@ class Handler(BaseHTTPRequestHandler):
                 '<li><a href="/spa_safe">spa_safe (안전 — textContent)</a></li>'
                 '<li><a href="/form-login">form-login (로그인 폼 → 제출 시 POST /api/login)'
                 '</a> — 능동 크롤(--exercise-forms)로만 발견되는 JSON 본문 SQLi</li>'
+                '<li><a href="/classic-login">classic-login (네이티브 urlencoded POST 폼 '
+                '→ form_body SQLi)</a></li>'
                 "</ul>"
                 "</body></html>"
             )
