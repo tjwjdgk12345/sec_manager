@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-from ..browser.explorer import CrawlResult, PageExplorer
+from ..browser.explorer import CrawlResult, PageExplorer, PageProfile
 from ..browser.network import NetworkCollector, NetworkProfile
 from ..browser.session import BrowserSession
 from .form_exercise import FormExerciser
@@ -127,6 +127,23 @@ def _looks_like_id(segment: str) -> bool:
     )
 
 
+def _page_location(url: str) -> str:
+    """입력 지점 location 계산 — 보통은 path, 단 SPA 해시 라우트(#/route)면 라우트까지 보존.
+
+    예) http://h/#/search?q=x       → '/#/search'
+        http://h/app#/search?q=x    → '/app#/search'
+    프래그먼트 라우트를 버리면(단순 path) 탐지기가 SPA 뷰가 아니라 서버 쿼리(`/?q=`)를
+    때리게 돼 DOM XSS 를 놓친다. Angular 류 해시 라우트(`#/`로 시작)만 보존하고,
+    일반 앵커(`#section`)는 무시한다.
+    """
+    p = urlsplit(url)
+    path = p.path or "/"
+    if p.fragment.startswith("/"):
+        route = p.fragment.split("?", 1)[0]
+        return f"{path}#{route}"
+    return path
+
+
 def build_web_profile(
     target: str,
     crawl: CrawlResult,
@@ -178,17 +195,22 @@ def build_web_profile(
             )
 
     # 2) 페이지 URL 쿼리 파라미터 → query 입력 지점
+    #    SPA 해시 라우트(#/search?q=)면 location 에 라우트를 보존해 탐지기가 '라우트 뷰'를
+    #    브라우저로 구동하게 한다. 라우트 파라미터는 클라이언트 렌더 공격면이므로 힌트는
+    #    DOM XSS 중심(xss)으로 좁힌다 — 서버 쿼리(sqli/idor)는 REST api_param 이 담당.
     for prof in crawl.pages.values():
-        path = urlsplit(prof.url).path or "/"
+        loc = _page_location(prof.url)
+        is_spa_route = "#/" in loc
+        hint = ["xss"] if is_spa_route else ["xss", "sqli", "idor"]
         for pname in prof.param_names:
             add(
                 InputPoint(
                     kind="query",
                     method="GET",
-                    location=path,
+                    location=loc,
                     param=pname,
                     source=f"page:{prof.url}",
-                    vuln_hint=["xss", "sqli", "idor"],
+                    vuln_hint=hint,
                     example_value=prof.param_values.get(pname),
                 )
             )
@@ -324,6 +346,7 @@ class ReconRunner:
         exercise_forms: bool = False,
         form_advisor: Any = None,
         analyze_js: bool = True,
+        probe_spa_search: bool = False,
         verbose: bool = True,
     ) -> None:
         self.headless = headless
@@ -340,6 +363,9 @@ class ReconRunner:
         self.form_advisor = form_advisor
         # JS 번들 정적 분석: 안 눌러본 엔드포인트/id경로/파라미터를 추가 발견(표면 확장).
         self.analyze_js = analyze_js
+        # SPA 검색 하베스터: 검색창에 양성 마커를 제출해 '검색해야 생기는' 해시 라우트
+        # (#/search?q=)를 자율 발견 → DOM XSS 공격면. 능동 크롤과 같은 인가 수준에서만 켠다.
+        self.probe_spa_search = probe_spa_search
         self.verbose = verbose
 
     def run(self, target_url: str) -> WebProfile:
@@ -356,6 +382,8 @@ class ReconRunner:
             collector = NetworkCollector(session, scope_host=scope)
             exerciser = (FormExerciser(advisor=self.form_advisor, verbose=self.verbose)
                          if self.exercise_forms else None)
+            spa_routes: list[str] = []  # 하베스터가 발견한 검색 라우트(합성 페이지로 승격)
+            spa_seen: set[tuple] = set()  # (프래그먼트 라우트, 파라미터) — 같은 뷰 중복 방지
 
             def _after_visit(profile: Any) -> None:
                 # 각 페이지 방문 직후 네트워크 로그를 수집해 크롤과 동기화
@@ -367,6 +395,26 @@ class ReconRunner:
                     except Exception:  # noqa: BLE001 - 폼 조작 실패가 크롤을 막지 않도록
                         pass
                     collector.collect()
+                # SPA 검색 하베스터: 검색창에 양성 마커 제출 → 생긴 해시 라우트를 수집
+                if self.probe_spa_search and not profile.error:
+                    try:
+                        from urllib.parse import urlsplit
+
+                        from .spa_search import harvest_search_routes
+                        from ..core.urls import query_pairs
+                        for r in harvest_search_routes(session.driver, scope):
+                            # 같은 SPA 뷰(프래그먼트 라우트 + 파라미터 집합)는 경로가 달라도
+                            # 한 번만 — 중복 라우트 표현을 제거(리포트 품질·부하 절감).
+                            route = urlsplit(r).fragment.split("?", 1)[0]
+                            sig = (route, tuple(sorted(k for k, _ in query_pairs(r))))
+                            if sig in spa_seen:
+                                continue
+                            spa_seen.add(sig)
+                            spa_routes.append(r)
+                            if self.verbose:
+                                print(f"[SPA검색] 라우트 발견: {r}")
+                    except Exception:  # noqa: BLE001 - 하베스터 실패가 크롤을 막지 않도록
+                        pass
 
             explorer = PageExplorer(
                 session,
@@ -378,11 +426,28 @@ class ReconRunner:
                 after_visit=_after_visit,
             )
             crawl = explorer.crawl(target_url)
+            # 하베스터가 발견한 SPA 검색 라우트를 합성 페이지로 추가 →
+            # build_web_profile step2 가 라우트를 보존한 query 입력 지점으로 올린다.
+            self._add_spa_routes(crawl, spa_routes)
             network = collector.snapshot()
             js_texts = None
             if self.analyze_js:
                 js_texts = self._fetch_js(session, network, scope)
         return build_web_profile(target_url, crawl, network, js_texts=js_texts)
+
+    @staticmethod
+    def _add_spa_routes(crawl: CrawlResult, routes: list[str]) -> None:
+        """발견한 검색 라우트 URL 들을 CrawlResult 에 합성 PageProfile 로 추가."""
+        from ..core.urls import query_pairs
+        for rurl in routes:
+            if rurl in crawl.pages:
+                continue
+            qp = query_pairs(rurl)
+            crawl.pages[rurl] = PageProfile(
+                url=rurl, final_url=rurl, title="", depth=1,
+                param_names=[k for k, _ in qp],
+                param_values={k: v for k, v in qp},
+            )
 
     def _fetch_js(self, session: Any, network: NetworkProfile,
                   scope: str) -> list[str] | None:

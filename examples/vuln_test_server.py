@@ -213,6 +213,39 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(acct)
             return
 
+        if parts.path in ("/spa", "/spa_safe"):
+            # 미니 SPA(해시 라우팅) — DOM 기반 XSS 검증용. 서버는 입력을 안 보고,
+            # 클라이언트가 location.hash 의 q 를 DOM 에 반영한다.
+            #   /spa       : innerHTML 로 반영 (DOM XSS 취약)
+            #   /spa_safe  : textContent 로 반영 (안전)
+            # 검색 입력은 Enter 시 location.hash='#/search?q=<값>' 로 라우팅 →
+            # 범용 검색 하베스터(SPA 라우트 자율 발견) 검증에도 쓰인다.
+            sink = "textContent" if parts.path == "/spa_safe" else "innerHTML"
+            render = (
+                "el.textContent = 'Search Results - ' + q;"
+                if sink == "textContent"
+                else "el.innerHTML = '<p>Search Results - ' + q + '</p>';"
+            )
+            self._send(
+                "<html><body><h1>Mini SPA</h1>"
+                '<input type="search" id="q" aria-label="Search" '
+                'placeholder="Search products">'
+                '<div id="results"></div>'
+                "<script>"
+                "function parseQ(){var h=location.hash||'';var i=h.indexOf('?');"
+                "if(i<0)return '';"
+                "return (new URLSearchParams(h.slice(i+1))).get('q')||'';}"
+                "function render(){var q=parseQ();var el=document.getElementById('results');"
+                "if(!q){el.textContent='';return;}" + render + "}"
+                "window.addEventListener('hashchange',render);"
+                "var box=document.getElementById('q');"
+                "box.addEventListener('keydown',function(e){"
+                "if(e.key==='Enter'){location.hash='/search?q='+encodeURIComponent(box.value);}});"
+                "render();"
+                "</script></body></html>"
+            )
+            return
+
         if parts.path in ("/comments", "/comments_safe"):
             # 저장형 XSS 읽기 단계: 보관된 댓글을 페이지에 출력
             with _COMMENTS_LOCK:
@@ -437,6 +470,8 @@ class Handler(BaseHTTPRequestHandler):
                 '<li><a href="/wafop?q=Apple">wafop (= 차단 — 부등호/LIKE 조건 우회)</a></li>'
                 '<li><a href="/account?id=1">account (IDOR 취약)</a></li>'
                 '<li><a href="/account_safe?id=1">account_safe (안전)</a></li>'
+                '<li><a href="/spa">spa (DOM XSS — 해시 라우트 검색)</a></li>'
+                '<li><a href="/spa_safe">spa_safe (안전 — textContent)</a></li>'
                 '<li><a href="/form-login">form-login (로그인 폼 → 제출 시 POST /api/login)'
                 '</a> — 능동 크롤(--exercise-forms)로만 발견되는 JSON 본문 SQLi</li>'
                 "</ul>"

@@ -15,6 +15,7 @@ alert() 대신 window 전역 마커를 쓰는 이유: 다이얼로그가 자동�
 from __future__ import annotations
 
 import time
+from urllib.parse import urlsplit
 
 from ..core.finding import VULN_XSS, Evidence, Finding
 from ..core.urls import set_query_param
@@ -23,11 +24,21 @@ from .xss_oracle import make_probe, observe
 from . import xss_oracle
 
 
+def _is_spa_route(url: str) -> bool:
+    """URL 이 Angular 류 해시 라우트(#/...)를 담고 있나 — DOM XSS 를 라우트 뷰에서 구동."""
+    return urlsplit(url).fragment.startswith("/")
+
+
 class XSSDetector(Detector):
     vuln_type = VULN_XSS
 
-    def __init__(self, settle: float = 0.6) -> None:
-        self.settle = settle  # 페이로드 반영 후 렌더링 대기(초)
+    def __init__(self, settle: float = 0.6, spa_settle: float = 3.0,
+                 spa_polls: int = 6) -> None:
+        self.settle = settle        # 페이로드 반영 후 렌더링 대기(초)
+        # SPA 해시 라우트는 라우팅→비동기 렌더가 느려 단발 settle 로는 놓친다.
+        # 총 spa_settle 초를 spa_polls 번 나눠 폴링하며 오라클을 재확인한다.
+        self.spa_settle = spa_settle
+        self.spa_polls = spa_polls
 
     # --- 페이로드/마커 ------------------------------------------------------
 
@@ -42,17 +53,24 @@ class XSSDetector(Detector):
         probe = make_probe()
         payload = probe.payload
 
+        res = None  # SPA 라우트 경로는 구동 중 폴링으로 res 를 직접 채운다
         try:
             if target.kind == "query":
                 inject_url = set_query_param(target.url, target.param, payload)
-                session.get(inject_url)
                 where = inject_url
+                if _is_spa_route(inject_url):
+                    # SPA 라우트 뷰 구동 + 비동기 렌더 폴링 (서버 반영형과 달리 라우팅 필요)
+                    res = self._drive_spa(session.driver, inject_url, probe)
+                else:
+                    session.get(inject_url)
+                    if self.settle:
+                        time.sleep(self.settle)
             elif target.kind == "form":
                 where = self._submit_form(session, target, payload)
+                if self.settle:
+                    time.sleep(self.settle)
             else:
                 return []
-            if self.settle:
-                time.sleep(self.settle)
         except Exception as exc:  # noqa: BLE001 - 개별 대상 실패는 기록만
             return [
                 Finding(
@@ -66,7 +84,8 @@ class XSSDetector(Detector):
             ]
 
         # 공용 오라클로 '실제 실행/파싱'을 결정론 판정(반사형=현재 로드된 페이지 관찰).
-        res = observe(session.driver, probe)
+        if res is None:
+            res = observe(session.driver, probe)
         if res.executed:
             signal, confidence = "reflected-executed", 0.95
         elif res.parsed:
@@ -113,6 +132,42 @@ class XSSDetector(Detector):
                 ],
             )
         ]
+
+    # --- SPA 해시 라우트 구동 ----------------------------------------------
+
+    def _drive_spa(self, driver, url: str, probe):
+        """SPA 해시 라우트 뷰를 구동하고 비동기 렌더를 폴링하며 오라클로 관찰.
+
+        1) 앱 문서(해시 제거 URL)를 먼저 로드 — 라우터/번들이 초기화되게.
+        2) location.href 로 해시 라우트를 설정 — 같은 문서 내 hashchange 가 라우팅을
+           트리거하므로 driver.get(동일문서+해시) 이 무반응인 드라이버에서도 동작한다.
+        3) 총 spa_settle 초를 나눠 폴링: 실행(executed) 즉시 확정, 없으면 파싱 보관.
+        반환: 최선의 OracleResult (실행 > 파싱 > 마지막 관찰).
+        """
+        base_doc = url.split("#", 1)[0]
+        try:
+            driver.get(base_doc)
+        except Exception:  # noqa: BLE001 - 문서 로드 실패는 폴링에서 '신호 없음'으로 귀결
+            pass
+        if self.settle:
+            time.sleep(self.settle)
+        try:
+            driver.execute_script("window.location.href = arguments[0];", url)
+        except Exception:  # noqa: BLE001 - JS 불가 시 일반 내비게이트로 폴백
+            try:
+                driver.get(url)
+            except Exception:  # noqa: BLE001
+                pass
+        step = max(0.2, self.spa_settle / max(1, self.spa_polls))
+        best = None
+        for _ in range(self.spa_polls):
+            time.sleep(step)
+            r = observe(driver, probe)
+            if r.executed:
+                return r
+            if r.hit and best is None:
+                best = r
+        return best or observe(driver, probe)
 
     # --- 폼 주입 (best-effort) ---------------------------------------------
 

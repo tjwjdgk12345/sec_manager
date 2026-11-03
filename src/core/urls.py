@@ -16,11 +16,17 @@ def _target_query(url: str):
     """(위치, split결과, 해시라우트경로, 대상쿼리문자열) 반환.
 
     위치가 'fragment' 면 쿼리가 `#route?query` 형태의 fragment 안에 있다.
+    쿼리가 아직 없는 SPA 라우트(`#/search`)도 fragment 로 보고 param 을 얹을 수 있게
+    한다 — DOM XSS 를 라우트 뷰에서 구동하려면 `#/search?q=<payload>` 를 만들어야 한다.
+    단, `#section` 같은 일반 앵커(라우트 아님)는 건드리지 않는다(앵커는 '/'로 시작 안 함).
     """
     p = urlsplit(url)
-    if p.fragment and "?" in p.fragment:
-        route, _, fq = p.fragment.partition("?")
-        return "fragment", p, route, fq
+    if p.fragment:
+        if "?" in p.fragment:
+            route, _, fq = p.fragment.partition("?")
+            return "fragment", p, route, fq
+        if p.fragment.startswith("/"):  # 쿼리 없는 SPA 라우트 → 프래그먼트에 param 을 얹는다
+            return "fragment", p, p.fragment, ""
     return "query", p, None, p.query
 
 

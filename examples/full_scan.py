@@ -122,7 +122,10 @@ def main() -> None:
             headless=args.headless, max_depth=1, max_pages=args.max_pages,
             keep_fragment=args.spa,
             exercise_forms=args.exercise_forms or args.llm_crawl,
-            form_advisor=advisor, verbose=False,
+            form_advisor=advisor,
+            # SPA + 능동 크롤일 때만 검색 하베스터 ON(검색 라우트 자율 발견 → DOM XSS)
+            probe_spa_search=args.spa and (args.exercise_forms or args.llm_crawl),
+            verbose=False,
         ).run(base)
         # 운영자가 지정한 IDOR 객체 엔드포인트를 path_id 입력 지점으로 보강
         if args.idor_paths:
