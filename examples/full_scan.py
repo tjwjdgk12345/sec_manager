@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
+import time
 from pathlib import Path
 
 try:
@@ -108,6 +109,13 @@ def main() -> None:
         print(f"로컬 테스트 서버 기동: {base}")
     origin = base.split("#")[0].rstrip("/")
     stages = []
+    timings: list[tuple[str, float]] = []  # (단계, 초) — 시간 병목 진단용
+    _clock = {"t": time.monotonic()}
+
+    def _lap(name: str) -> None:
+        now = time.monotonic()
+        timings.append((name, now - _clock["t"]))
+        _clock["t"] = now
 
     advisor = None
     if args.llm_crawl:
@@ -139,6 +147,7 @@ def main() -> None:
         kinds = profile.input_points_by_kind()
         print(f"    입력 지점 {len(profile.input_points)}개: {kinds}")
         stages.append({"name": "정찰", "detail": f"입력 지점 {len(profile.input_points)} ({kinds})"})
+        _lap("정찰(recon+능동크롤)")
 
         # 2) 인증 컨텍스트 (IDOR용)
         auth = []
@@ -202,6 +211,7 @@ def main() -> None:
         )
         with BrowserSession(headless=args.headless) as session:
             report = orch.run(session, profile, origin)
+        _lap("탐지+IDOR+완성형(orchestration)")
         stages.append({"name": "탐지+IDOR", "detail": f"findings {len(report.findings)}, scans {report.scans_run}"})
         stages.append({"name": "익스플로잇",
                        "detail": "완성형 부착" if args.exploit else "생략"})
@@ -239,10 +249,17 @@ def main() -> None:
         htmlr = generate_html(rep.candidates, target=base, stages=stages)
         Path(args.html).write_text(htmlr, encoding="utf-8")
         print(f"    저장: {args.html} ({len(htmlr)} bytes)")
+        _lap("triage+검증+리포트")
     finally:
         if server is not None:
             server.shutdown()
 
+    total = sum(s for _n, s in timings)
+    print("\n── 단계별 소요(시간 병목 진단) ──")
+    for name, secs in timings:
+        pct = (secs / total * 100) if total else 0
+        print(f"    {name:<34} {secs:7.1f}s  ({pct:4.1f}%)")
+    print(f"    {'합계':<34} {total:7.1f}s")
     print(f"\n완료 — 후보 {len(rep.candidates)}건. HTML 열어서 전체 흐름 확인: {args.html}")
 
 
