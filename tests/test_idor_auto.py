@@ -53,6 +53,14 @@ def test_auto_idor_no_false_positive_on_safe():
     assert not findings, "안전 엔드포인트가 IDOR 로 오탐"
 
 
+def test_auto_idor_no_fp_on_public_collection():
+    # 공개 리뷰 목록(/api/products/{id}/reviews)은 비인증으로도 열림 → 미인증 베이스라인이
+    # 공개 데이터 오탐을 억제해야 한다(수평 IDOR 아님).
+    a, b = _ctxs()
+    findings = auto_idor_findings([f"{_BASE}/api/products/{{id}}/reviews"], a, b)
+    assert not findings, "공개 컬렉션이 IDOR 로 오탐(미인증 베이스라인 누락)"
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]

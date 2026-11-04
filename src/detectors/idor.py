@@ -88,6 +88,17 @@ class IDORDetector(Detector):
         if not vulnerable:
             return []
 
+        # 공개 데이터 오탐 억제(미인증 베이스라인): 인증을 전혀 안 실어도 같은 200 응답이
+        # 나오면 '바이패스할 접근제어가 없는' 공개 데이터다(공개 카탈로그·목록 등) → IDOR 아님.
+        # 수평 IDOR 은 '인증된 남의 사적 객체'를 보는 것이라, 비인증으로도 열리면 성립 안 함.
+        try:
+            r_anon = self._get(url_victim, {}, {})
+            if r_anon.status_code == 200 and SequenceMatcher(
+                    None, r_anon.text[:4000], r_victim.text[:4000]).ratio() >= 0.9:
+                return []
+        except Exception:  # noqa: BLE001 - 베이스라인 실패는 판정에 영향 안 줌
+            pass
+
         # 완성형 PoC: 공격자 자격으로 피해자 객체를 요청하는 '실제 재현 명령'.
         # 토큰/쿠키 값은 리포트에 그대로 싣지 않고 플레이스홀더로(자격증명 유출 방지).
         auth_flags = ""

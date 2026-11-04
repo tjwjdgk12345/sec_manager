@@ -186,8 +186,89 @@ def test_update_safe_owner_checked():
 
 def test_update_requires_config():
     srv = _FakeReviewServer(check_owner=False)
-    # object_id 없으면 확정 불가 → 미탐
+    # object_id 없고 seed_url 도 없으면 확정 불가 → 미탐
     assert _FakeUpdateDetector(srv).run(None, _utarget(object_id=None)) == []
+
+
+# ---- seed-then-forge(자율) : object_id 없이 B가 심고 A가 위조 ----
+class _FakeSeedServer:
+    """리뷰 저장소 — 생성(create)·수정(update)·조회(read). 수정 시 소유자 검사로 vuln/safe."""
+
+    def __init__(self, *, check_owner, create_status=201):
+        self.check_owner = check_owner
+        self.create_status = create_status
+        self.session_user = ATTACKER_EMAIL     # 현재 세션(=공격자 A)
+        self.seq = 0
+        self.reviews: list[dict] = []
+
+    def create(self, body):
+        if self.create_status not in (200, 201):
+            return self.create_status, {"error": "no"}, ""
+        self.seq += 1
+        self.reviews.append({"_id": f"S{self.seq}", "author": body.get("author", ""),
+                             "message": body.get("message", "")})
+        return 201, {"status": "success"}, ""
+
+    def update(self, body):
+        rec = next((r for r in self.reviews if r["_id"] == str(body.get("id"))), None)
+        if rec is None:
+            return 404, {"error": "nf"}, ""
+        if self.check_owner and rec["author"] != self.session_user:
+            return 401, {"error": "forbidden"}, ""   # 소유자 검사 통과 못 함
+        rec["message"] = body.get("message", rec["message"])
+        return 200, {"modified": 1}, ""
+
+    def read(self):
+        return 200, {"data": list(self.reviews)}, ""
+
+
+class _FakeSeedDetector(BodyIDORDetector):
+    def __init__(self, server: _FakeSeedServer):
+        super().__init__()
+        self._srv = server
+
+    def _send(self, method, url, body, cookies, headers):
+        # 서브컬렉션(.../{digit}/reviews)=생성, 평면(.../reviews)=수정 으로 분기
+        seg = url.rstrip("/").rsplit("/", 2)
+        if len(seg) >= 2 and seg[-1] == "reviews" and seg[-2].isdigit():
+            return self._srv.create(body)
+        return self._srv.update(body)
+
+    def _read(self, url, cookies, headers):
+        return self._srv.read()
+
+
+def _seedtarget(**kw):
+    base = dict(write_url="http://x/api/products/reviews", owner_field="author",
+                attacker_id=ATTACKER_EMAIL, victim_id=VICTIM_EMAIL, method="PATCH",
+                mode="update", object_id_field="id", content_field="message",
+                read_id_field="_id", read_owner_field="author",
+                verify_url="http://x/api/products/1/reviews",
+                seed_url="http://x/api/products/1/reviews", seed_method="POST",
+                seed_body_template={"author": VICTIM_EMAIL, "message": ""})
+    base.update(kw)
+    return BodyIDORTarget(**base)
+
+
+def test_seed_then_forge_vuln():
+    # object_id 없이: B가 리뷰를 심고(create) A가 그 _id 로 수정 → 소유자 검사 없음 → 확정
+    srv = _FakeSeedServer(check_owner=False)
+    out = _FakeSeedDetector(srv).run(None, _seedtarget())
+    assert out and out[0].signal == "body-idor-verified", out
+    assert str(out[0].evidence.detail["stored_owner"]) == VICTIM_EMAIL
+    assert out[0].evidence.detail["forged_value"] == "S1"   # 우리가 심은 레코드 id
+
+
+def test_seed_then_forge_safe():
+    # 수정이 소유자(세션=A)를 검사 → A는 B가 심은 리뷰를 못 바꿈 → 미탐(오탐 0)
+    srv = _FakeSeedServer(check_owner=True)
+    assert _FakeSeedDetector(srv).run(None, _seedtarget()) == []
+
+
+def test_seed_fails_no_finding():
+    # 생성이 거부되면(권한/검증) 씨앗 id 확보 불가 → 미탐
+    srv = _FakeSeedServer(check_owner=False, create_status=500)
+    assert _FakeSeedDetector(srv).run(None, _seedtarget()) == []
 
 
 def main() -> int:

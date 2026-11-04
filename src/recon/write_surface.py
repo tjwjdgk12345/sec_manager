@@ -136,6 +136,14 @@ def build_body_idor_targets(profile: Any, base_url: str, auth_contexts: list[Any
                     break
             if len(seen) >= max_auto:
                 break
+
+    # 3) 자동(update, 객체참조): seed-then-forge 로 Forged Review 류 자율 발견.
+    #    레코드 서브컬렉션을 정찰에서 짚어 B가 심고 A가 수정(쓰기는 탐지기). spec 으로 update
+    #    를 이미 준 경우엔 중복 피하려고 생략.
+    if a is not None and b is not None and not any(
+            getattr(s, "mode", "create") == "update" for s in (specs or [])):
+        from .object_write import discover_object_ref_idor_targets
+        out.extend(discover_object_ref_idor_targets(profile, base_url, auth))
     return out
 
 

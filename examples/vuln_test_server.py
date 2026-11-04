@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -56,6 +57,33 @@ _COMMENTS_LOCK = _threading.Lock()
 # 헤더 기반 저장형 XSS: 요청 헤더(X-Client-IP) 값을 '마지막 IP'로 보관 → 뷰에서 출력
 # (Juice Shop True-Client-IP → last-login-IP 흐름 모사)
 _HEADER_STORE: list[str] = []
+
+# 객체참조 쓰기 IDOR(Forged Review 류) 픽스처: 상품별 리뷰를 보관. 수정(PATCH)이 _id 로만
+# 레코드를 찾고 소유자 검사를 안 해(취약), 남의 리뷰를 위조 가능. seed-then-forge 자율 발견용.
+_REVIEWS_LOCK = _threading.Lock()
+_REVIEWS: list[dict] = []
+_REVIEW_SEQ = {"n": 0}
+
+
+def _seed_reviews() -> None:
+    """발견(필드 추론)용으로 기존 리뷰 1건을 보장(남이 쓴 것처럼 admin 소유)."""
+    with _REVIEWS_LOCK:
+        if not _REVIEWS:
+            _REVIEWS.append({"_id": "r1", "product": 1,
+                             "author": "admin@example.com", "message": "nice product"})
+
+
+# 정찰(js_analyzer)이 리뷰 서브컬렉션·엔드포인트를 정적 추출하도록 노출하는 미니 번들.
+# (Angular 류 `${host}/api/products/${id}/reviews` 템플릿 — 트리거 없이도 표면 발견)
+_APP_JS = (
+    "const host = location.origin;\n"
+    "function allProducts(){ return fetch('/api/products'); }\n"
+    "function loadReviews(id){ return fetch(`${host}/api/products/${id}/reviews`); }\n"
+    "function addReview(id, body){ return fetch(`${host}/api/products/${id}/reviews`,"
+    "{method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); }\n"
+    "function editReview(body){ return fetch('/api/products/reviews',"
+    "{method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); }\n"
+)
 
 
 def _cookie_value(cookie_header: str | None, name: str) -> str:
@@ -131,8 +159,58 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             return {}
 
+    def _create_review(self, pid: int) -> None:
+        """리뷰 생성 — author 를 본문에서 그대로 신뢰(피해자 B 가 자기 리뷰를 심는 경로)."""
+        _seed_reviews()
+        body = self._read_json_body()
+        _REVIEW_SEQ["n"] += 1
+        rid = f"r{100 + _REVIEW_SEQ['n']}"
+        rec = {"_id": rid, "product": pid,
+               "author": str(body.get("author", "")),
+               "message": str(body.get("message", ""))}
+        with _REVIEWS_LOCK:
+            _REVIEWS.append(rec)
+        self._send_json({"status": "success"}, status=201)
+
+    def do_PUT(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        parts = urlsplit(self.path)
+        m = re.match(r"^/api/products/(\d+)/reviews$", parts.path)
+        if m:
+            self._create_review(int(m.group(1)))
+            return
+        self._send_json({"error": "not found"}, status=404)
+
+    def do_PATCH(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
+        parts = urlsplit(self.path)
+        if parts.path in ("/api/products/reviews", "/api/products/reviews_safe"):
+            _seed_reviews()
+            body = self._read_json_body()
+            rid = str(body.get("id", ""))
+            with _REVIEWS_LOCK:
+                rec = next((r for r in _REVIEWS if str(r.get("_id")) == rid), None)
+                if rec is None:
+                    self._send_json({"error": "not found"}, status=404)
+                    return
+                if parts.path == "/api/products/reviews_safe":
+                    # 안전: 세션 사용자(Bearer tok-<email>)가 리뷰 소유자일 때만 수정
+                    auth = self.headers.get("Authorization", "")
+                    token = auth[7:] if auth.startswith("Bearer ") else ""
+                    session_email = token[4:] if token.startswith("tok-") else ""
+                    if rec.get("author") != session_email:
+                        self._send_json({"error": "401 forbidden"}, status=401)
+                        return
+                # 취약(/api/products/reviews): 소유자 검사 없이 _id 로 수정 → Forged Review
+                rec["message"] = str(body.get("message", rec.get("message", "")))
+            self._send_json({"status": "success", "modified": 1})
+            return
+        self._send_json({"error": "not found"}, status=404)
+
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         parts = urlsplit(self.path)
+        m = re.match(r"^/api/products/(\d+)/reviews$", parts.path)
+        if m:
+            self._create_review(int(m.group(1)))
+            return
         if parts.path == "/api/search":
             # JSON 본문 검색 API (결과 반영형) — json_body UNION 추출 검증용
             q = str(self._read_json_body().get("q", ""))
@@ -251,6 +329,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # 취약(/api/profile): 소유권 검사 없이 어떤 프로필이든 반환 → IDOR
             self._send_json(acct)
+            return
+
+        # 리뷰 서브컬렉션(객체참조 쓰기 IDOR = Forged Review 류) 조회/발견 경로
+        if parts.path == "/app.js":
+            data = _APP_JS.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if parts.path == "/api/products":
+            # 부모 컬렉션(상품) — 발견 단계가 부모 id 를 뽑아 서브컬렉션을 탐색
+            self._send_json({"status": "success", "data": [
+                {"id": 1, "name": "Apple"}, {"id": 2, "name": "Banana"},
+                {"id": 3, "name": "Cherry"}]})
+            return
+        m = re.match(r"^/api/products/(\d+)/reviews$", parts.path)
+        if m:
+            _seed_reviews()
+            pid = int(m.group(1))
+            with _REVIEWS_LOCK:
+                data = [dict(r) for r in _REVIEWS if int(r.get("product", -1)) == pid]
+            self._send_json({"status": "success", "data": data})
             return
 
         if parts.path in ("/spa", "/spa_safe"):
@@ -528,7 +630,11 @@ class Handler(BaseHTTPRequestHandler):
                 '</a> — 능동 크롤(--exercise-forms)로만 발견되는 JSON 본문 SQLi</li>'
                 '<li><a href="/classic-login">classic-login (네이티브 urlencoded POST 폼 '
                 '→ form_body SQLi)</a></li>'
+                '<li><a href="/api/products">api/products (리뷰 객체참조 IDOR — Forged '
+                'Review 류, /app.js 가 서브컬렉션 노출)</a></li>'
                 "</ul>"
+                # 리뷰 API 를 참조하는 미니 번들 로드 → js_analyzer 가 서브컬렉션 정적 추출
+                '<script src="/app.js"></script>'
                 "</body></html>"
             )
 

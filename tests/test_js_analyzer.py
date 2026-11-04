@@ -51,6 +51,35 @@ def test_harvest_endpoints_params_idpaths_routes():
     assert not any("evil.example" in e for e in h.endpoints)
 
 
+def test_harvest_subcollection_paths():
+    # `.../{id}/name` 서브컬렉션(리뷰/댓글 등)을 통째로 보존해야 객체참조 쓰기 IDOR 을 짚는다
+    js = r"""
+      function loadReviews(id){ return fetch(`${host}/api/products/${id}/reviews`); }
+      axios.get('/rest/users/:userId/comments');
+      const u = `/rest/basket/${bid}`;   // 서브컬렉션 아님(뒤 세그먼트 없음)
+    """
+    h = harvest_js([js])
+    assert "/api/products/{id}/reviews" in h.id_paths, h.id_paths
+    assert "/rest/users/{id}/comments" in h.id_paths, h.id_paths
+    # 서브컬렉션이 아닌 단순 {id} 는 기존대로 유지(퇴행 없음)
+    assert "/rest/basket/{id}" in h.id_paths, h.id_paths
+
+
+def test_harvest_varbase_subcollection_crossproduct():
+    # 리소스 base 가 변수에 담긴 미니파이 Angular 패턴(Juice Shop):
+    #   host = this.hostServer + `/rest/products`;  this.http.get(`${this.host}/${id}/reviews`)
+    # → base 가 리터럴로 ${id} 앞에 안 붙어 직접 못 잇는다. 리터럴 컬렉션 루트 × 서브이름
+    #   교차곱으로 후보를 만들어야 한다(존재하지 않는 조합은 탐지기가 거름).
+    js = r"""
+      class S { constructor(){ this.host = this.hostServer + `/rest/products`; }
+        get(t){ return this.http.get(`${this.host}/${t}/reviews`); }
+        edit(t){ return this.http.patch(this.host+`/reviews`, t); } }
+    """
+    h = harvest_js([js])
+    assert "/rest/products" in h.endpoints, h.endpoints
+    assert "/rest/products/{id}/reviews" in h.id_paths, sorted(h.id_paths)
+
+
 def _empty_profile_parts():
     crawl = CrawlResult(seed="http://localhost/", scope_host="localhost")
     from src.browser.network import NetworkProfile

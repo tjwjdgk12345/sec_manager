@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 
 import requests
@@ -60,6 +61,15 @@ class BodyIDORTarget:
     object_id: str | None = None         # [update] 피해자 객체의 실제 id(예: 리뷰 _id)
     content_field: str | None = None     # [update] 마커로 덮어쓸 필드(예: "message")
     read_id_field: str | None = None     # [update] 조회 레코드의 id 필드명(기본=object_id_field)
+    # --- seed-then-forge(자율): object_id 미상일 때 피해자 B 가 레코드를 만들어 id 확보 ---
+    #   앱별 리뷰 _id 를 손으로 주는 대신, B 세션으로 레코드를 하나 생성→조회에서 id 를
+    #   읽어와(=우리가 만든 레코드라 소유자·id 결정론 확보) 그 레코드를 A 가 수정 시도.
+    #   남의 기존 데이터가 아니라 '우리가 심은 B 소유 레코드'만 건드려 공유서버에 가장 안전.
+    seed_url: str | None = None          # B 가 레코드를 생성할 엔드포인트(없으면 seed 안 함)
+    seed_method: str = "POST"            # 생성 메서드(실패 시 POST↔PUT 폴백 — 생성 verb 불확실 대응)
+    seed_body_template: dict = field(default_factory=dict)  # 생성 본문(content_field·소유자 포함)
+    seed_headers: dict = field(default_factory=dict)        # 피해자 B 세션 헤더
+    seed_cookies: dict = field(default_factory=dict)
 
 
 def _as_jsonable(v):
@@ -230,7 +240,7 @@ class BodyIDORDetector(Detector):
             "type": "body-idor",
             "curl": (f"curl -s -X {method}{auth_flags} "
                      f"-H 'Content-Type: application/json' "
-                     f"-d '{{\"{fl}\": {fv}, ...}}' "
+                     f"-d '{{\"{fl}\": {json.dumps(_as_jsonable(fv))}, ...}}' "
                      f"\"{target.write_url}\""),
             "note": note,
         }
@@ -265,19 +275,75 @@ class BodyIDORDetector(Detector):
                            else "object-reference", "field": fl},
         )
 
+    def _seed_victim_object(self, target: BodyIDORTarget) -> str | None:
+        """피해자 B 세션으로 레코드를 하나 생성하고, 조회에서 그 레코드의 id 를 확보한다.
+
+        우리가 만든 레코드라 'id·소유자(B)'가 결정론으로 확보된다(남의 데이터 미접촉).
+        생성 verb 가 불확실하므로 seed_method 우선, 실패 시 POST↔PUT 폴백(최대 2회).
+        조회에서 씨앗 마커로 레코드를 찾고, 소유자가 실제 B 인지까지 확인(귀속 보장).
+        실패 시 None → 호출측이 미탐 처리.
+        """
+        if not (target.content_field and target.verify_url):
+            return None
+        import uuid
+        seed_marker = "seed" + uuid.uuid4().hex[:8]
+        body = dict(target.seed_body_template)
+        body[target.content_field] = f"{body.get(target.content_field, '')}{seed_marker}".strip()
+        methods: list[str] = [(target.seed_method or "POST").upper()]
+        for m in ("POST", "PUT"):          # 생성 verb 폴백(중복 제외, 최대 2종)
+            if m not in methods:
+                methods.append(m)
+        created = False
+        for m in methods[:2]:
+            try:
+                st, _js, _tx = self._send(m, target.seed_url, body,
+                                          target.seed_cookies, target.seed_headers)
+            except Exception:  # noqa: BLE001
+                continue
+            if st in (200, 201):
+                created = True
+                break
+        if not created:
+            return None
+        try:
+            _r, rjs, _t = self._read(target.verify_url, target.seed_cookies, target.seed_headers)
+        except Exception:  # noqa: BLE001
+            return None
+        rec = _find_record_with_marker(rjs, seed_marker) if rjs is not None else None
+        if not isinstance(rec, dict):
+            return None
+        read_id_field = target.read_id_field or target.object_id_field or "_id"
+        rid = rec.get(read_id_field)
+        if rid is None:                    # 추론한 id 필드가 비면 흔한 후보로 보강
+            rid = rec.get("_id") or rec.get("id")
+        if rid is None:
+            return None
+        # 씨앗이 실제로 B 소유로 저장됐는지 확인 — 아니면 'A 가 B 걸 바꿨다'를 귀속할 수 없음
+        if target.read_owner_field is not None:
+            owner = _find_field(rec, target.read_owner_field)
+            if owner is not None and str(owner) != str(target.victim_id):
+                return None
+        return str(rid)
+
     def _run_update(self, target: BodyIDORTarget) -> list[Finding]:
         """[update] 피해자의 기존 객체를 id 로 참조해 권한검사 없이 바꾸는지(Forged Review 류).
 
         확정: 바꾼 뒤 조회에서 '그 객체가 A 마커로 바뀌었고' 소유자는 여전히 피해자인지.
-        (조회·객체 id·내용 필드가 있어야 결정론 확정 가능 — 없으면 미탐)
+        object_id 가 주어지면 그걸, 없고 seed_url 이 있으면 B 가 심은 레코드의 id 를 쓴다
+        (seed-then-forge 자율). 둘 다 없으면 확정 불가 → 미탐.
         """
-        if not (target.object_id and target.content_field and target.verify_url):
+        if not (target.content_field and target.verify_url):
+            return []
+        object_id = target.object_id
+        if object_id is None and target.seed_url:
+            object_id = self._seed_victim_object(target)
+        if object_id is None:
             return []
         import uuid
         marker = "idor" + uuid.uuid4().hex[:8]
         id_field = target.object_id_field or "id"
         body = dict(target.body_template)
-        body[id_field] = _as_jsonable(target.object_id)
+        body[id_field] = _as_jsonable(object_id)
         body[target.content_field] = f"{body.get(target.content_field, '')}{marker}".strip()
         method = target.method if target.method.upper() != "POST" else "PATCH"
         try:
@@ -292,7 +358,7 @@ class BodyIDORDetector(Detector):
         except Exception:  # noqa: BLE001
             rjs = None
         read_id_field = target.read_id_field or id_field
-        rec = _find_record_by_id(rjs, read_id_field, target.object_id) if rjs is not None else None
+        rec = _find_record_by_id(rjs, read_id_field, object_id) if rjs is not None else None
         if not isinstance(rec, dict):
             return []
         changed = marker in str(rec.get(target.content_field, ""))
@@ -302,7 +368,7 @@ class BodyIDORDetector(Detector):
             return [self._finding(
                 target, marker, signal="body-idor-verified", confidence=0.9,
                 stored_owner=(owner_val if owner_val is not None else target.victim_id),
-                how="update-readback", field_label=id_field, forged_value=target.object_id,
-                note=(f"공격자 A 가 피해자 소유 객체(id={target.object_id})를 권한검사 없이 수정함 "
+                how="update-readback", field_label=id_field, forged_value=object_id,
+                note=(f"공격자 A 가 피해자 소유 객체(id={object_id})를 권한검사 없이 수정함 "
                       "(조회에서 내용이 A 마커로 바뀌고 소유자는 여전히 피해자). 본문 객체참조 IDOR."))]
         return []

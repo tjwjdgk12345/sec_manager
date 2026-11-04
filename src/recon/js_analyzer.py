@@ -32,6 +32,18 @@ _TMPL_ID = re.compile(r"""['"`](/[A-Za-z0-9_\-/.]*?/)\$\{[^}]+\}""")
 _TMPL_ID_API = re.compile(r"""(/(?:rest|api|graphql)[A-Za-z0-9_\-/.]*?/)\$\{[^}]+\}""")
 # Express/Angular 스타일 `:id` 경로
 _COLON_ID = re.compile(r"""['"`](/[A-Za-z0-9_\-/.]*?)/:(?:id|[A-Za-z]+Id)\b""")
+# 서브컬렉션 템플릿: id 뒤에 또 경로 세그먼트가 붙는 형태(예: `/rest/products/${id}/reviews`).
+# 부모 컬렉션(/rest/products) 아래 레코드 컬렉션(.../reviews)을 통째로 보존한다 —
+# 이게 있어야 '객체참조 쓰기 IDOR(Forged Review 류)'의 레코드 컬렉션을 자율로 짚는다.
+# ${} 형(프런트 번들)과 :id 형(둘 다) 모두 지원.
+_TMPL_SUBCOLL = re.compile(r"""(/(?:rest|api|graphql)[A-Za-z0-9_\-/.]*?)/\$\{[^}]+\}(/[A-Za-z0-9_\-]+)""")
+_COLON_SUBCOLL = re.compile(r"""['"`](/[A-Za-z0-9_\-/.]*?)/:(?:id|[A-Za-z]+Id)(/[A-Za-z0-9_\-]+)""")
+# 변수-접두 서브컬렉션: `${host}/${id}/reviews` 처럼 리소스 base 가 리터럴이 아니라 변수에
+# 담긴 꼴(Angular 서비스 `this.host=...+'/rest/products'` 미니파이 패턴). base 를 정적으로
+# 이을 수 없으므로 '하위 세그먼트 이름'만 뽑아, 아래에서 리터럴 컬렉션 루트들과 교차곱한다.
+_TMPL_VARBASE_SUBCOLL = re.compile(r"""\$\{[^}]+\}/\$\{[^}]+\}(/[A-Za-z0-9_\-]+)""")
+# 컬렉션 루트: `/rest/<Name>` · `/api/<Name>`(세그먼트 2개, 하위 없음) — 교차곱의 base 후보
+_COLLECTION_ROOT = re.compile(r"^/(?:rest|api|graphql)/[A-Za-z0-9_]+$")
 # SPA 라우트 정의(Angular routes 배열): path: '...'
 _SPA_ROUTE = re.compile(r"""\bpath\s*:\s*['"]([^'"]+)['"]""")
 
@@ -61,9 +73,12 @@ class JSHarvest:
 def harvest_js(texts: list[str]) -> JSHarvest:
     """JS 본문들에서 엔드포인트/파라미터/id경로/라우트를 정적 추출."""
     h = JSHarvest()
+    var_sub_names: set[str] = set()   # 변수-접두 서브컬렉션의 하위 세그먼트(예: '/reviews')
     for text in texts:
         if not text:
             continue
+        for m in _TMPL_VARBASE_SUBCOLL.finditer(text):
+            var_sub_names.add(m.group(1))
         for m in _API_PATH.finditer(text):
             p = m.group(1).rstrip("/") or "/"
             if _is_internal_path(p):
@@ -89,10 +104,33 @@ def harvest_js(texts: list[str]) -> JSHarvest:
             base = m.group(1).rstrip("/")
             if base and _is_internal_path(base):
                 h.id_paths.add(base + "/{id}")
+        # 서브컬렉션(.../{id}/name): 부모 base + {id} + 하위 세그먼트를 통째로 보존
+        for rx in (_TMPL_SUBCOLL, _COLON_SUBCOLL):
+            for m in rx.finditer(text):
+                base = m.group(1).rstrip("/")
+                suffix = m.group(2)
+                if base and _is_internal_path(base):
+                    h.id_paths.add(base + "/{id}" + suffix)
         for m in _SPA_ROUTE.finditer(text):
             r = m.group(1).strip()
             if r and not r.startswith("http"):
                 h.routes.add(r if r.startswith("/") else "/" + r)
+
+    # 변수-접두 서브컬렉션 교차곱: base 가 변수라 정적으로 못 이으므로, 리터럴 컬렉션 루트
+    # (`/rest/products` 등) × 서브컬렉션 이름(`/reviews`)을 모두 후보로 만든다. 존재하지 않는
+    # 조합은 결정론 탐지기가 프로빙에서 거르므로(과대제안 안전), 실제 짝만 살아남는다.
+    # (예: Angular `this.host=...+'/rest/products'` → `${this.host}/${id}/reviews`)
+    if var_sub_names:
+        roots = sorted(ep for ep in h.endpoints if _COLLECTION_ROOT.match(ep))
+        count = 0
+        for root in roots:
+            for name in sorted(var_sub_names):
+                h.id_paths.add(root + "/{id}" + name)
+                count += 1
+                if count >= 40:        # 교차곱 상한(부하·노이즈 보호)
+                    break
+            if count >= 40:
+                break
     return h
 
 

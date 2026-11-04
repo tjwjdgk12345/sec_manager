@@ -128,6 +128,16 @@ class ReportGenerator:
                 lines.append("```html")
                 lines.append(cp.get("weaponized", ""))
                 lines.append("```")
+            elif cp and cp.get("type") == "body-idor":
+                # 본문 IDOR 완성형 — 소유자/객체참조 필드를 위조한 쓰기(create/update).
+                # (제네릭 IDOR 의 GET 재현이 아니라 실제 위조 쓰기 명령)
+                lines.append("**완성형 PoC (본문 소유자/객체참조 위조)**")
+                lines.append("")
+                lines.append(f"- {cp.get('note','')}")
+                lines.append("")
+                lines.append("```bash")
+                lines.append(cp.get("curl", poc.curl))
+                lines.append("```")
             else:
                 lines.append("**재현(PoC)**")
                 lines.append("")

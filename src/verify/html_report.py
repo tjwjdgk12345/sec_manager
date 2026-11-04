@@ -85,6 +85,13 @@ def generate_html(candidates: list[Any], target: str,
                 f'<div class="extracted">브라우저에서 열기: <code>{_esc(cp.get("browser_url",""))[:200]}</code></div>'
                 f'<pre><code>{_esc(cp.get("weaponized",""))}</code></pre></div>'
             )
+        elif cp and cp.get("type") == "body-idor":
+            poc_block = (
+                '<div class="poc complete"><div class="poc-h">완성형 PoC '
+                '<span class="badge-c">본문 소유자/객체참조 위조</span></div>'
+                f'<div class="meta">{_esc(cp.get("note",""))}</div>'
+                f'<pre><code>{_esc(cp.get("curl",""))}</code></pre></div>'
+            )
         else:
             poc_block = (f'<div class="poc"><div class="poc-h">재현 PoC</div>'
                          f'<pre><code>{_esc(_probe_curl(f))}</code></pre></div>')
