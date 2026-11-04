@@ -40,10 +40,13 @@ _TMPL_SUBCOLL = re.compile(r"""(/(?:rest|api|graphql)[A-Za-z0-9_\-/.]*?)/\$\{[^}
 _COLON_SUBCOLL = re.compile(r"""['"`](/[A-Za-z0-9_\-/.]*?)/:(?:id|[A-Za-z]+Id)(/[A-Za-z0-9_\-]+)""")
 # 변수-접두 서브컬렉션: `${host}/${id}/reviews` 처럼 리소스 base 가 리터럴이 아니라 변수에
 # 담긴 꼴(Angular 서비스 `this.host=...+'/rest/products'` 미니파이 패턴). base 를 정적으로
-# 이을 수 없으므로 '하위 세그먼트 이름'만 뽑아, 아래에서 리터럴 컬렉션 루트들과 교차곱한다.
+# 바로 못 잇지만, 같은 서비스 클래스라 `/rest/products` 리터럴이 템플릿 '바로 앞'에 있다.
+# → 전역 교차곱(루트 전부 × 서브이름, 과대생성) 대신 **근접(proximity) 페어링**: 서브컬렉션
+#   템플릿 직전 window 에서 가장 가까운 리터럴 루트와만 묶어 bogus 폭증을 없앤다.
 _TMPL_VARBASE_SUBCOLL = re.compile(r"""\$\{[^}]+\}/\$\{[^}]+\}(/[A-Za-z0-9_\-]+)""")
-# 컬렉션 루트: `/rest/<Name>` · `/api/<Name>`(세그먼트 2개, 하위 없음) — 교차곱의 base 후보
-_COLLECTION_ROOT = re.compile(r"^/(?:rest|api|graphql)/[A-Za-z0-9_]+$")
+# 리터럴 컬렉션 루트(2세그먼트: /rest/<Name>): 근접 페어링에서 템플릿 앞 가장 가까운 것.
+_ROOT_LITERAL = re.compile(r"/(?:rest|api|graphql)/[A-Za-z0-9_]+")
+_VARBASE_WINDOW = 300    # 템플릿 직전 이 범위 안의 리터럴 루트만 후보(같은 서비스 근접)
 # SPA 라우트 정의(Angular routes 배열): path: '...'
 _SPA_ROUTE = re.compile(r"""\bpath\s*:\s*['"]([^'"]+)['"]""")
 
@@ -73,12 +76,18 @@ class JSHarvest:
 def harvest_js(texts: list[str]) -> JSHarvest:
     """JS 본문들에서 엔드포인트/파라미터/id경로/라우트를 정적 추출."""
     h = JSHarvest()
-    var_sub_names: set[str] = set()   # 변수-접두 서브컬렉션의 하위 세그먼트(예: '/reviews')
     for text in texts:
         if not text:
             continue
+        # 변수-접두 서브컬렉션(`${host}/${id}/reviews`): 템플릿 직전 window 에서 가장 가까운
+        # 리터럴 루트와만 묶는다(근접 페어링). 전역 교차곱의 bogus 폭증(루트 N개 × 서브 M개)을
+        # 피하고, 실제 서비스 짝(/rest/products + /reviews)만 복원.
         for m in _TMPL_VARBASE_SUBCOLL.finditer(text):
-            var_sub_names.add(m.group(1))
+            suffix = m.group(1)
+            window = text[max(0, m.start() - _VARBASE_WINDOW):m.start()]
+            roots = _ROOT_LITERAL.findall(window)
+            if roots and _is_internal_path(roots[-1]):   # [-1] = 템플릿에 가장 가까운 루트
+                h.id_paths.add(roots[-1] + "/{id}" + suffix)
         for m in _API_PATH.finditer(text):
             p = m.group(1).rstrip("/") or "/"
             if _is_internal_path(p):
@@ -115,22 +124,6 @@ def harvest_js(texts: list[str]) -> JSHarvest:
             r = m.group(1).strip()
             if r and not r.startswith("http"):
                 h.routes.add(r if r.startswith("/") else "/" + r)
-
-    # 변수-접두 서브컬렉션 교차곱: base 가 변수라 정적으로 못 이으므로, 리터럴 컬렉션 루트
-    # (`/rest/products` 등) × 서브컬렉션 이름(`/reviews`)을 모두 후보로 만든다. 존재하지 않는
-    # 조합은 결정론 탐지기가 프로빙에서 거르므로(과대제안 안전), 실제 짝만 살아남는다.
-    # (예: Angular `this.host=...+'/rest/products'` → `${this.host}/${id}/reviews`)
-    if var_sub_names:
-        roots = sorted(ep for ep in h.endpoints if _COLLECTION_ROOT.match(ep))
-        count = 0
-        for root in roots:
-            for name in sorted(var_sub_names):
-                h.id_paths.add(root + "/{id}" + name)
-                count += 1
-                if count >= 40:        # 교차곱 상한(부하·노이즈 보호)
-                    break
-            if count >= 40:
-                break
     return h
 
 

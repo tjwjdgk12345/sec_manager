@@ -65,11 +65,11 @@ def test_harvest_subcollection_paths():
     assert "/rest/basket/{id}" in h.id_paths, h.id_paths
 
 
-def test_harvest_varbase_subcollection_crossproduct():
+def test_harvest_varbase_subcollection_proximity():
     # 리소스 base 가 변수에 담긴 미니파이 Angular 패턴(Juice Shop):
     #   host = this.hostServer + `/rest/products`;  this.http.get(`${this.host}/${id}/reviews`)
-    # → base 가 리터럴로 ${id} 앞에 안 붙어 직접 못 잇는다. 리터럴 컬렉션 루트 × 서브이름
-    #   교차곱으로 후보를 만들어야 한다(존재하지 않는 조합은 탐지기가 거름).
+    # → base 가 리터럴로 ${id} 앞에 안 붙는다. 템플릿 '바로 앞'의 가장 가까운 리터럴 루트와
+    #   근접 페어링으로 서브컬렉션을 복원한다(전역 교차곱 없이).
     js = r"""
       class S { constructor(){ this.host = this.hostServer + `/rest/products`; }
         get(t){ return this.http.get(`${this.host}/${t}/reviews`); }
@@ -78,6 +78,20 @@ def test_harvest_varbase_subcollection_crossproduct():
     h = harvest_js([js])
     assert "/rest/products" in h.endpoints, h.endpoints
     assert "/rest/products/{id}/reviews" in h.id_paths, sorted(h.id_paths)
+
+
+def test_varbase_proximity_not_global_crossproduct():
+    # 전역 교차곱이면 먼 루트(/rest/orders)도 {id}/reviews 를 받아 과대생성된다.
+    # 근접 페어링은 템플릿에 '가장 가까운' 루트(/rest/products)만 묶어 bogus 를 안 만든다.
+    js = r"""
+      class Orders { constructor(){ this.host = this.base + `/rest/orders`; }
+        list(){ return this.http.get(`${this.host}/list`); } }
+      class Reviews { constructor(){ this.host = this.base + `/rest/products`; }
+        get(t){ return this.http.get(`${this.host}/${t}/reviews`); } }
+    """
+    h = harvest_js([js])
+    assert "/rest/products/{id}/reviews" in h.id_paths, sorted(h.id_paths)
+    assert "/rest/orders/{id}/reviews" not in h.id_paths, sorted(h.id_paths)
 
 
 def _empty_profile_parts():
