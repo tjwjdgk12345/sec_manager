@@ -388,6 +388,28 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
 
+        if parts.path == "/guestbook":
+            # 방명록 쓰기 폼 — 제출 시 fetch 로 POST /api/comment {text} 발생(능동 크롤 유발).
+            # 로드만으로는 쓰기가 안 나가므로 FormExerciser 가 제출해야 json_body 가 노출됨 →
+            # 저장형 XSS 자동짝(쓰기 필드 × 조회 뷰 /comments)의 쓰기 지점 자율 발견 경로.
+            self._send(
+                "<html><body><h1>Guestbook</h1>"
+                '<form id="gb">'
+                '<input type="text" name="message" placeholder="message">'
+                '<button type="submit" id="post">Post</button>'
+                "</form>"
+                "<script>"
+                "document.getElementById('gb').addEventListener('submit',"
+                "function(e){e.preventDefault();"
+                "fetch('/api/comment',{method:'POST',"
+                "headers:{'Content-Type':'application/json'},"
+                "body:JSON.stringify({text:document.getElementsByName('message')[0].value})});});"
+                "</script>"
+                '<p><a href="/comments">view comments</a></p>'
+                "</body></html>"
+            )
+            return
+
         if parts.path in ("/comments", "/comments_safe"):
             # 저장형 XSS 읽기 단계: 보관된 댓글을 페이지에 출력
             with _COMMENTS_LOCK:
@@ -632,6 +654,9 @@ class Handler(BaseHTTPRequestHandler):
                 '→ form_body SQLi)</a></li>'
                 '<li><a href="/api/products">api/products (리뷰 객체참조 IDOR — Forged '
                 'Review 류, /app.js 가 서브컬렉션 노출)</a></li>'
+                '<li><a href="/guestbook">guestbook (방명록 폼 → 제출 시 POST /api/comment)'
+                '</a> — 능동 크롤이 쓰기 노출 → 저장형 XSS 자동짝</li>'
+                '<li><a href="/comments">comments (저장형 XSS 조회 뷰 — escape 없음)</a></li>'
                 "</ul>"
                 # 리뷰 API 를 참조하는 미니 번들 로드 → js_analyzer 가 서브컬렉션 정적 추출
                 '<script src="/app.js"></script>'

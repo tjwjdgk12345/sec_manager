@@ -18,9 +18,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from examples.vuln_test_server import Handler, QuietServer  # noqa: E402
 from src.browser.session import BrowserSession  # noqa: E402
 from src.detectors.stored_xss import StoredXSSDetector, StoredXSSTarget  # noqa: E402
+from src.recon.profile import InputPoint  # noqa: E402
+from src.recon.write_surface import build_stored_xss_targets  # noqa: E402
 
 PORT = 8792
 _RESULT = None
+
+
+class _AutoProfile:
+    """build_stored_xss_targets 자동짝 검증용 최소 프로파일(크롤 뷰 + json_body 쓰기 필드)."""
+
+    def __init__(self, base):
+        self.crawl = type("C", (), {"pages": {f"{base}/comments": None,
+                                              f"{base}/comments_safe": None}})()
+        # 자유 텍스트 쓰기 필드(text) — 자동짝이 뷰들과 묶어야 함
+        self.input_points = [InputPoint(kind="json_body", method="POST",
+                                        location="/api/comment", param="text",
+                                        body_example={"text": ""})]
 
 
 def _run():
@@ -31,6 +45,8 @@ def _run():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{PORT}"
     det = StoredXSSDetector()
+    # 자동짝: spec 없이 프로파일에서 쓰기 필드 × 뷰들을 묶은 대상 구성
+    auto_targets = build_stored_xss_targets(_AutoProfile(base), base)
     try:
         with BrowserSession(headless=True) as session:
             vuln = det.run(session, StoredXSSTarget(
@@ -46,9 +62,12 @@ def _run():
             hsafe = det.run(session, StoredXSSTarget(
                 write_url=f"{base}/api/track", write_param="X-Client-IP",
                 view_url=f"{base}/lastip_safe", write_kind="header", method="POST"))
+            # 자동짝 end-to-end: 자동 구성 대상으로 실행 확정되는지
+            auto = det.run(session, auto_targets[0]) if auto_targets else []
     finally:
         server.shutdown()
-    _RESULT = {"vuln": vuln, "safe": safe, "hvuln": hvuln, "hsafe": hsafe}
+    _RESULT = {"vuln": vuln, "safe": safe, "hvuln": hvuln, "hsafe": hsafe,
+               "auto": auto, "auto_targets": auto_targets}
     return _RESULT
 
 
@@ -70,6 +89,24 @@ def test_header_xss_detected_on_vulnerable_view():
 
 def test_header_xss_no_false_positive_on_safe_view():
     assert not _run()["hsafe"], "안전 조회 페이지가 헤더 XSS 로 오탐"
+
+
+def test_stored_xss_auto_pairing_builds_target():
+    # spec 없이 프로파일에서 쓰기 필드(text) × 뷰들(/comments, /comments_safe)을 묶어야 함
+    tgts = _run()["auto_targets"]
+    assert len(tgts) == 1, tgts
+    t = tgts[0]
+    assert t.write_param == "text" and t.write_url.endswith("/api/comment")
+    assert any(v.endswith("/comments") for v in t.views())
+    assert any(v.endswith("/comments_safe") for v in t.views())
+
+
+def test_stored_xss_auto_pairing_detects_execution():
+    # 자동 구성한 대상으로도 취약 뷰(/comments)에서 실행이 결정론 확정돼야 함
+    auto = _run()["auto"]
+    assert auto, "자동짝 저장형 XSS 탐지 실패"
+    assert auto[0].signal in ("stored-executed", "stored-parsed")
+    assert auto[0].location["url"].endswith("/comments")   # 안전 뷰 아님
 
 
 def main() -> int:

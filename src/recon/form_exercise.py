@@ -269,6 +269,8 @@ class FormExerciser:
     _INTENT_HINTS = {
         "login": ("login", "log in", "sign in", "signin", "submit", "로그인"),
         "search": ("search", "go", "submit", "검색"),
+        "content": ("post", "submit", "send", "save", "add", "create", "comment",
+                    "continue", "ok", "등록", "작성", "저장", "보내기"),
     }
     # 로그인 폼에서 제출로 오인하기 쉬운 토글/내비게이션 라벨(감점)
     _LOGIN_DECOYS = ("search", "menu", "account", "cart", "basket", "language", "google")
@@ -305,7 +307,13 @@ class FormExerciser:
         return best if (best and best_score > 0) else (None, "")
 
     def _classify(self, fields: list[tuple[Any, str, str]]) -> str | None:
-        """폼 의도를 로그인/검색으로만 양성 식별. 그 외는 None(제출 안 함)."""
+        """폼 의도 식별: 로그인/검색/콘텐츠. 어느 것도 아니면 None(제출 안 함).
+
+        콘텐츠(content)는 자유 텍스트 필드가 있는 비(非)로그인/검색 폼 — 방명록/댓글/
+        피드백/리뷰처럼 **저장형 XSS 쓰기 지점**을 유발할 폼이다. 제출 버튼 선택은
+        _choose_submit/_pick_safe_submit 가 파괴적 라벨(delete/remove 등)을 제외하므로,
+        콘텐츠 폼을 켜도 '지우기/결제' 류를 누르지 않는다(범용·안전).
+        """
         types = {ftype for _, ftype, _ in fields}
         labels = " ".join(label.lower() for _, _, label in fields)
         if "password" in types or "email" in types:
@@ -314,6 +322,9 @@ class FormExerciser:
             return "search"
         if any(k in labels for k in ("search", "query", "q", "검색")):
             return "search"
+        # 자유 텍스트 입력이 있는 폼 → 콘텐츠 쓰기(저장형 XSS 쓰기 지점 노출용)
+        if any(ftype in ("text", "") for _, ftype, _ in fields):
+            return "content"
         return None
 
     def _pick_safe_submit(self, buttons) -> tuple[Any, str]:

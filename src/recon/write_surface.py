@@ -28,9 +28,20 @@ from ..detectors.stored_xss import StoredXSSTarget
 _OWNER_RE = re.compile(r"^(user|owner|account|basket|customer|seller|author)_?id$|^(author|owner)$",
                        re.IGNORECASE)
 
+# 자유 텍스트처럼 보이는 필드명(저장형 XSS 쓰기 후보): 사용자가 HTML 을 실을 만한 본문 필드.
+# 인증/숫자/토큰 필드에 페이로드를 뿌리지 않도록 '내용 필드'만 좁힌다(범용 관례명, 앱 무관).
+_CONTENT_FIELD_RE = re.compile(
+    r"(message|comment|text|body|content|desc|title|name|review|feedback|note|bio|"
+    r"subject|caption|post|reply|answer|question|address|about|detail)",
+    re.IGNORECASE)
+
 
 def _is_owner_field(name: str) -> bool:
     return bool(_OWNER_RE.match(name or ""))
+
+
+def _is_content_field(name: str) -> bool:
+    return bool(_CONTENT_FIELD_RE.search(name or ""))
 
 
 def _abs(base_url: str, path: str) -> str:
@@ -147,12 +158,38 @@ def build_body_idor_targets(profile: Any, base_url: str, auth_contexts: list[Any
     return out
 
 
+def _candidate_views(profile: Any, base_url: str, max_views: int = 25) -> list[str]:
+    """저장된 값이 터질 수 있는 조회 뷰 후보 — 크롤된 페이지 URL(+SPA 라우트)."""
+    views: list[str] = []
+    seen: set[str] = set()
+
+    def _add(u: str) -> None:
+        if u and u not in seen and len(views) < max_views:
+            seen.add(u)
+            views.append(u)
+
+    crawl = getattr(profile, "crawl", None)
+    for u in list(getattr(crawl, "pages", {}) or {}):
+        _add(u)
+    # SPA 라우트도 뷰 후보(저장 데이터가 특정 해시 라우트에서 렌더될 수 있음)
+    for ip in getattr(profile, "input_points", []) or []:
+        loc = ip.location or ""
+        if "#/" in loc:
+            _add(_abs(base_url, loc))
+    return views
+
+
 def build_stored_xss_targets(profile: Any, base_url: str,
-                             specs: list[StoredXSSSpec] | None = None) -> list[StoredXSSTarget]:
+                             specs: list[StoredXSSSpec] | None = None,
+                             max_auto: int = 6) -> list[StoredXSSTarget]:
     """정찰 프로파일(+spec) → StoredXSSTarget 목록.
 
-    저장형은 '쓰기↔렌더 뷰' 짝을 자동으로 신뢰성 있게 알기 어려워 spec 중심으로 만든다.
-    (자동 짝지음은 과대제안·공유서버 오염 위험이 커 보류 — spec 으로 정확히 준다.)
+    두 경로:
+      - spec(정확): 앱별 쓰기↔렌더 뷰·필드를 명시.
+      - 자동(마커 짝맞춤): 자유 텍스트 json_body 쓰기 필드(message/comment/…)마다, 크롤된
+        모든 뷰를 view_urls 로 묶은 대상을 만든다. 어느 뷰에서 터지는지는 탐지기의 실행/파싱
+        오라클(observe_urls)이 결정론으로 고른다 — 과대제안은 안전(escape 뷰는 미탐).
+        (인증/숫자 필드는 _is_content_field 로 걸러 페이로드 살포를 최소화한다.)
     """
     out: list[StoredXSSTarget] = []
     for s in specs or []:
@@ -162,4 +199,27 @@ def build_stored_xss_targets(profile: Any, base_url: str,
             view_urls=[_abs(base_url, v) for v in s.view_paths],
             write_kind=s.write_kind, method=s.method, body_template=dict(s.body_template),
             write_headers=dict(s.write_headers)))
+
+    # 자동: 자유 텍스트 json_body 쓰기 필드 × 크롤된 뷰들 (spec 로 이미 준 쓰기는 중복 생략)
+    views = _candidate_views(profile, base_url)
+    if views:
+        spec_writes = {(s.write_path, s.write_param) for s in (specs or [])}
+        n = 0
+        for ip in getattr(profile, "input_points", []) or []:
+            if ip.kind != "json_body":
+                continue
+            if (ip.method or "POST").upper() not in ("POST", "PUT", "PATCH"):
+                continue
+            if not _is_content_field(ip.param or ""):
+                continue
+            if (ip.location, ip.param) in spec_writes:
+                continue
+            out.append(StoredXSSTarget(
+                write_url=_abs(base_url, ip.location), write_param=ip.param,
+                view_url=views[0], view_urls=list(views),
+                write_kind="json_body", method=(ip.method or "POST").upper(),
+                body_template=dict(ip.body_example or {})))
+            n += 1
+            if n >= max_auto:
+                break
     return out

@@ -32,9 +32,24 @@ def test_deterministic_login_submits():
     assert not d.skip and d.intent == "login" and d.submit_label == "Log in"
 
 
-def test_deterministic_skips_non_auth_search():
+def test_deterministic_content_submits():
+    # 자유 텍스트 폼(방명록/댓글류)은 이제 'content'로 제출 — 저장형 XSS 쓰기 지점 노출용
     fx = FormExerciser()
-    d = fx._decide_deterministic(_fields("text"), [(_EL, "Submit")])
+    d = fx._decide_deterministic(_fields("text"), [(_EL, "Post")])
+    assert not d.skip and d.intent == "content" and d.submit_label == "Post"
+
+
+def test_deterministic_content_skips_when_only_destructive():
+    # 콘텐츠로 분류돼도 제출 버튼이 파괴적(삭제 등)뿐이면 안전상 건너뜀
+    fx = FormExerciser()
+    d = fx._decide_deterministic(_fields("text"), [(_EL, "Delete account")])
+    assert d.skip and d.intent.startswith("skipped")
+
+
+def test_deterministic_skips_when_no_text_field():
+    # 자유 텍스트 필드가 없으면(체크박스 등) 콘텐츠도 아니라 제출 안 함
+    fx = FormExerciser()
+    d = fx._decide_deterministic(_fields("checkbox"), [(_EL, "Submit")])
     assert d.skip and d.intent == "skipped-non-auth-search"
 
 
