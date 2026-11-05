@@ -115,40 +115,41 @@ def generate_html(candidates: list[Any], target: str,
             f'</div>'
         )
 
-    # 미확정 반응(near-miss) — 전건 노출(LLM 이 숨기지 못함). 다수결 라벨·순위만.
+    # 검토 필요(near-miss) — 게이팅: LLM 트리아지가 '검토권장'한 것만. '잡음'은 제외.
+    # 제외된 전건은 JSON 사이드카에 보존(감사용) → 리포트는 깨끗, 전체는 안 사라짐.
     nm_html = ""
     if near_misses:
         def _wr(nm: Any) -> bool:
             return bool(((nm.evidence.detail or {}) if nm.evidence else {}).get(
                 "triage", {}).get("worth_review"))
-        ordered = sorted(near_misses, key=lambda nm: (not _wr(nm)))
-        n_rev = sum(1 for nm in near_misses if _wr(nm))
-        rows = []
-        for j, nm in enumerate(ordered, 1):
-            loc = nm.location or {}
-            detail = (getattr(nm.evidence, "detail", {}) or {}) if nm.evidence else {}
-            nmd = detail.get("near_miss", {})
-            tri = detail.get("triage", {})
-            wr = bool(tri.get("worth_review"))
-            label = ('<span class="nm-y">🔎 검토권장</span>' if wr
-                     else '<span class="nm-n">· 잡음</span>')
-            votes = _esc(tri.get("votes", "") or "-")
-            guess = _esc(tri.get("guess") or _VULN_KO.get(nm.vuln_type, nm.vuln_type))
-            where = f'{_esc(loc.get("method",""))} {_esc(loc.get("url",""))} ({_esc(loc.get("param",""))})'
-            reaction = f'{_esc(nmd.get("base_status","?"))}→{_esc(nmd.get("status","?"))}'
-            reason = _esc(tri.get("reason", ""))
-            rows.append(f'<tr><td>N{j}</td><td>{label}</td><td>{votes}</td>'
-                        f'<td>{guess}</td><td><code>{where}</code></td>'
-                        f'<td>{reaction}</td><td>{reason}</td></tr>')
-        nm_html = (
-            f'<h2 style="font-size:15px;color:var(--mut)">미확정 반응 '
-            f'(near-miss {len(near_misses)}건 · 검토권장 {n_rev}건 · 전부 미확정)</h2>'
-            '<div class="nm-note">⚠️ 확정 취약점이 아님. 게이트(0 FP)가 확정 못한 반응을 '
-            '<b>하나도 숨기지 않고 전부</b> 노출. LLM 트리아지(다수결)는 검토권장/잡음 라벨·순위만 '
-            '매김(가시성 비게이트). 사람이 직접 검증 대상.</div>'
-            '<table class="nm-tbl"><thead><tr><th>#</th><th>판단</th><th>투표</th>'
-            '<th>추정</th><th>위치</th><th>반응</th><th>사유</th></tr></thead>'
-            f'<tbody>{"".join(rows)}</tbody></table>')
+        shown = [nm for nm in near_misses if _wr(nm)]
+        dropped = len(near_misses) - len(shown)
+        if shown:
+            rows = []
+            for j, nm in enumerate(shown, 1):
+                loc = nm.location or {}
+                detail = (getattr(nm.evidence, "detail", {}) or {}) if nm.evidence else {}
+                nmd = detail.get("near_miss", {})
+                tri = detail.get("triage", {})
+                votes = _esc(tri.get("votes", "") or "-")
+                guess = _esc(tri.get("guess") or _VULN_KO.get(nm.vuln_type, nm.vuln_type))
+                where = f'{_esc(loc.get("method",""))} {_esc(loc.get("url",""))} ({_esc(loc.get("param",""))})'
+                reaction = f'{_esc(nmd.get("base_status","?"))}→{_esc(nmd.get("status","?"))}'
+                reason = _esc(tri.get("reason", ""))
+                rows.append(f'<tr><td>N{j}</td><td>{votes}</td>'
+                            f'<td>{guess}</td><td><code>{where}</code></td>'
+                            f'<td>{reaction}</td><td>{reason}</td></tr>')
+            drop_note = (f' LLM 이 잡음으로 분류한 {dropped}건은 제외(전건은 .nearmiss.json).'
+                         if dropped else '')
+            nm_html = (
+                f'<h2 style="font-size:15px;color:var(--mut)">검토 필요 '
+                f'(LLM 트리아지 {len(shown)}건 · 미확정)</h2>'
+                '<div class="nm-note">⚠️ 확정 취약점이 아님. 게이트(0 FP)가 확정 못한 반응 중 '
+                'LLM 트리아지(다수결)가 검토 가치 있다 본 것. 사람이 직접 검증 대상.'
+                f'{drop_note}</div>'
+                '<table class="nm-tbl"><thead><tr><th>#</th><th>투표</th>'
+                '<th>추정</th><th>위치</th><th>반응</th><th>사유</th></tr></thead>'
+                f'<tbody>{"".join(rows)}</tbody></table>')
 
     return _TEMPLATE.format(
         title=_esc(title), target=_esc(target), today=date.today().isoformat(),

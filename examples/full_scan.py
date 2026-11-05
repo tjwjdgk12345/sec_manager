@@ -302,6 +302,18 @@ def main() -> None:
                               near_misses=report_near_misses)
         Path(args.html).write_text(htmlr, encoding="utf-8")
         print(f"    저장: {args.html} ({len(htmlr)} bytes)")
+
+        # 안전밸브: near-miss 전건(잡음 포함)을 JSON 사이드카로 보존 — 리포트는 7b 게이팅으로
+        # 깨끗하되, 7b 가 실제 FN 을 '잡음' 처리해도 전체는 감사 가능하게 남긴다.
+        if report.near_misses:
+            import json as _json
+            side = Path(args.out).with_suffix(".nearmiss.json")
+            side.write_text(_json.dumps([nm.to_dict() for nm in report.near_misses],
+                                        ensure_ascii=False, indent=2), encoding="utf-8")
+            kept = sum(1 for nm in report.near_misses
+                       if (nm.evidence.detail or {}).get("triage", {}).get("worth_review"))
+            print(f"    near-miss 전건 보존: {side} "
+                  f"(전체 {len(report.near_misses)}, 검토권장 {kept})")
         _lap("triage+검증+리포트")
     finally:
         if server is not None:
