@@ -22,8 +22,11 @@ _VULN_KO = {VULN_XSS: "XSS", VULN_SQLI: "SQL Injection", VULN_IDOR: "IDOR"}
 
 
 class ReportGenerator:
-    def __init__(self, title: str = "웹 취약점 탐지·검증 보고서") -> None:
+    def __init__(self, title: str = "웹 취약점 탐지·검증 보고서", advisor: Any = None) -> None:
         self.title = title
+        # ④ LLMReportAdvisor(선택). 확정 finding 위에 문맥 수정가이드·근본원인 그룹핑·요약을
+        # 생성한다(판정 불변 — 글쓰기만). 없거나 LLM 불가 시 정적 조치안으로 폴백.
+        self.advisor = advisor
 
     def generate(
         self,
@@ -33,6 +36,14 @@ class ReportGenerator:
     ) -> str:
         extra_headers_by_url = extra_headers_by_url or {}
         verified = [c for c in candidates if c.finding.verified]
+        # ④ 확정 finding 위에서 수정가이드·그룹핑·요약(배치 1콜). 실패/불가 시 정적 폴백.
+        adv: dict = {}
+        if self.advisor is not None:
+            try:
+                adv = self.advisor.advise([c.finding for c in candidates]) or {}
+            except Exception:  # noqa: BLE001
+                adv = {}
+        rem_map = adv.get("remediations", {})
         lines: list[str] = []
 
         lines.append(f"# {self.title}")
@@ -58,6 +69,19 @@ class ReportGenerator:
                 f"{_VULN_KO.get(f.vuln_type, f.vuln_type)} | {f.signal} | {where} | {v} |"
             )
         lines.append("")
+
+        # ④ LLM 분석: 근본 원인 그룹 + 요약 (확정 finding 위 글쓰기 — 판정 불변)
+        if adv.get("groups") or adv.get("summary"):
+            lines.append("## 근본 원인·요약 (LLM 분석)")
+            lines.append("")
+            if adv.get("summary"):
+                lines.append(adv["summary"])
+                lines.append("")
+            for g in adv.get("groups", []):
+                nums = ", ".join(f"#{m + 1}" for m in g.get("members", []))
+                note = f" — {g['note']}" if g.get("note") else ""
+                lines.append(f"- **{g.get('root', '')}** ({nums}){note}")
+            lines.append("")
 
         # 상세
         lines.append("## 상세")
@@ -161,7 +185,8 @@ class ReportGenerator:
                          if k not in ("grounded_exploit", "complete_poc")}
                 lines.append(f"- 상세: `{shown}`")
             lines.append("")
-            lines.append(f"**조치 방안**: {_REMEDIATION.get(f.vuln_type, '-')}")
+            rem = rem_map.get(i - 1) or _REMEDIATION.get(f.vuln_type, "-")
+            lines.append(f"**조치 방안**: {rem}")
             lines.append("")
             if f.preconditions:
                 lines.append(f"**사전 조건**: {f.preconditions}")

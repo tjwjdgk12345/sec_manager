@@ -80,6 +80,8 @@ def main() -> None:
                     help="LLM 내비 자문(콘텐츠 폼 라우트 방문+제출 → 숨은 쓰기 노출)")
     ap.add_argument("--llm-payload", action="store_true",
                     help="LLM 적응형 페이로드 변이(표준 막힘+반응 시, 결정론 게이트가 확정)")
+    ap.add_argument("--llm-report", action="store_true",
+                    help="LLM 리포트 자문(확정 finding 위 문맥 수정가이드·근본원인 그룹핑)")
     ap.add_argument("--combined", action="store_true",
                     help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
                     "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
@@ -260,7 +262,11 @@ def main() -> None:
         _hr("[6/7] 리포트 (Markdown)")
         stages.append({"name": "검증", "detail": f"확정 {sum(1 for c in rep.candidates if c.finding.verified)}"})
         stages.append({"name": "리포트", "detail": "MD + HTML"})
-        md = ReportGenerator().generate(rep.candidates, target=base)
+        report_advisor = None
+        if args.llm_report:
+            from src.agent.report_advisor import LLMReportAdvisor
+            report_advisor = LLMReportAdvisor(verbose=True)
+        md = ReportGenerator(advisor=report_advisor).generate(rep.candidates, target=base)
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(md, encoding="utf-8")
         print(f"    저장: {args.out} ({len(md)} bytes)")
