@@ -20,7 +20,7 @@ from typing import Any
 
 import requests
 
-from ..core.finding import VULN_SQLI, Evidence, Finding
+from ..core.finding import SIGNAL_NEAR_MISS, VULN_SQLI, Evidence, Finding
 from ..core.urls import get_query_param, set_query_param
 from .base import Detector, InjectionTarget
 from .sqli_payloads import (
@@ -38,13 +38,15 @@ _DB_ERRORS = [
     "quoted string not properly terminated",
 ]
 
-# 지연 기반 페이로드 (대상 DBMS 미상일 때 여러 개 시도)
-_TIME_PAYLOADS = [
-    "{v} AND SLEEP(3)",              # MySQL (numeric)
-    "{v}' AND SLEEP(3)-- ",          # MySQL (string)
-    "{v}'||pg_sleep(3)-- ",          # PostgreSQL
+# 지연 기반 페이로드 — 재울 초를 {s} 로 파라미터화(재확인·대조군 생성용).
+# 같은 템플릿으로 SLEEP(n)(주입)과 SLEEP(0)(대조군)을 만들어 차등을 본다.
+_TIME_TEMPLATES = [
+    "{v} AND SLEEP({s})",              # MySQL (numeric)
+    "{v}' AND SLEEP({s})-- ",          # MySQL (string)
+    "{v}'||pg_sleep({s})-- ",          # PostgreSQL
 ]
-_TIME_THRESHOLD = 2.5  # 초
+_SLEEP_SECS = 3          # 주입 시 재울 초
+_TIME_THRESHOLD = 2.5    # 지연 '있음' 판정 임계(초)
 
 
 def _looks_erroring(text: str) -> bool:
@@ -188,6 +190,7 @@ class SQLiDetector(Detector):
         signals: dict[str, object] = {}
 
         # 1) 오류 기반 (여러 컨텍스트의 구조 깨는 문자 시도)
+        reacted_probe: dict | None = None   # 확정은 아니나 '반응'한 프로브(near-miss 원재료)
         for probe in ERROR_PROBES:
             try:
                 r, _ = self._probe(target, base_val + probe, cookies)
@@ -197,21 +200,28 @@ class SQLiDetector(Detector):
             if new_errs:
                 signals["error-based"] = {"errors": sorted(new_errs), "probe": probe}
                 break
+            # SQL 시그니처(확정)엔 못 미쳤지만 상태변화/에러성 응답이면 near-miss 후보로 기억.
+            # (버리지 않고 FN 티어로 넘기기 위함 — 확정 아님.)
+            if reacted_probe is None and (
+                r.status_code != base_resp.status_code or _looks_erroring(r.text)):
+                reacted_probe = {"probe": probe, "status": r.status_code,
+                                 "base_status": base_resp.status_code,
+                                 "snippet": (r.text or "")[:200]}
 
         # 2) 불리언 기반 — 컨텍스트(숫자/문자열/LIKE) × 표현변형(원형//**/·대소문자)
         signals_bool = self._boolean_scan(target, base_val, base_text, cookies)
         if signals_bool:
             signals["boolean-based"] = signals_bool
 
-        # 3) 시간 기반 (best-effort)
+        # 3) 시간 기반 — 타이밍은 노이즈가 커서 단일 측정은 못 믿는다. 지연 후보가 뜨면
+        #    반드시 재확인한다(아래 _confirm_time_based): 반복 재현 + SLEEP(0) 대조군 차등.
+        #    일회성 스파이크·엔드포인트 자체 지연(리다이렉트 추적 등) FP 를 제거(0 FP 보존).
         if self.try_time_based:
             try:
-                for tmpl in _TIME_PAYLOADS:
-                    payload = tmpl.format(v=base_val)
-                    _, dt = self._probe(target, payload, cookies)
-                    if dt >= _TIME_THRESHOLD and dt - base_dt >= _TIME_THRESHOLD - 0.5:
-                        signals["time-based"] = {"delay_s": round(dt, 2),
-                                                 "payload": payload}
+                for tmpl in _TIME_TEMPLATES:
+                    conf = self._confirm_time_based(target, base_val, base_dt, tmpl, cookies)
+                    if conf:
+                        signals["time-based"] = conf
                         break
             except Exception:  # noqa: BLE001
                 pass
@@ -221,6 +231,10 @@ class SQLiDetector(Detector):
             adaptive = self._adaptive_retry(target, base_val, base_resp, base_errs, cookies)
             if adaptive:
                 signals.update(adaptive)
+            elif reacted_probe is not None:
+                # 변이로도 확정 못 함 — 하지만 '반응'은 있었다. 조용히 버리지 않고
+                # near-miss 로 격리해 LLM 트리아지/사람 검토로 넘긴다(FN 축소, 확정 아님).
+                return [self._near_miss(target, method, base_val, reacted_probe)]
             else:
                 return []
 
@@ -250,6 +264,74 @@ class SQLiDetector(Detector):
                 ],
             )
         ]
+
+    def _confirm_time_based(self, target: InjectionTarget, base_val: str,
+                            base_dt: float, tmpl: str, cookies: dict) -> dict | None:
+        """지연 후보를 재확인해 time-based 를 확정한다(단일 측정 FP 제거).
+
+        타이밍은 네트워크·부하로 한 번쯤 튄다. 그래서 한 번의 지연으로 확정하지 않고:
+          ① SLEEP(n) 주입이 지연되나(기준 대비) → ② 같은 SLEEP(n) 을 '다시' 쏴 재현되나
+             (일회성 스파이크면 여기서 탈락) → ③ 대조군 SLEEP(0) 과의 '차등'이 충분한가
+             (엔드포인트 자체가 느린 경우 — 리다이렉트 추적 등 — 여기서 탈락).
+        셋 다 만족해야 확정. 측정을 여러 번 교차하는 것뿐, 여전히 100% 결정론이다.
+        """
+        margin = _TIME_THRESHOLD - 0.5                        # 지연 '있음' 여유(초)
+
+        def _delayed(dt: float) -> bool:                     # 기준 대비 유의 지연?
+            return dt >= _TIME_THRESHOLD and dt - base_dt >= margin
+
+        payload = tmpl.format(v=base_val, s=_SLEEP_SECS)
+        _, dt1 = self._probe(target, payload, cookies)
+        if not _delayed(dt1):
+            return None
+        # ② 재현: 같은 SLEEP 를 다시 — 일회성 스파이크면 재현 안 돼 탈락
+        _, dt2 = self._probe(target, payload, cookies)
+        if not _delayed(dt2):
+            self._log(f"        (time-based 후보 {round(dt1,2)}s 재현 실패 "
+                      f"{round(dt2,2)}s → 스파이크 FP 기각)")
+            return None
+        # ③ 대조군 SLEEP(0): 주입 지연이 SLEEP 때문인지 확인(엔드포인트 자체 지연 배제).
+        #    SLEEP(n) 이 SLEEP(0) 보다 margin 이상 느려야 '실제로 재운' 것.
+        _, dt0 = self._probe(target, tmpl.format(v=base_val, s=0), cookies)
+        if (min(dt1, dt2) - dt0) < margin:
+            self._log(f"        (time-based 대조군 SLEEP(0)={round(dt0,2)}s 와 "
+                      f"차등 부족 → 엔드포인트 자체 지연 FP 기각)")
+            return None
+        return {"delay_s": round(dt1, 2), "confirm_s": round(dt2, 2),
+                "control_s": round(dt0, 2), "payload": payload,
+                "verified": "반복 재현 + SLEEP(0) 대조군 차등"}
+
+    def _near_miss(self, target: InjectionTarget, method: str, base_val: str,
+                   reacted: dict) -> Finding:
+        """반응했으나 확정 못 한 입력점을 near-miss Finding 으로 만든다(확정 아님).
+
+        signal=SIGNAL_NEAR_MISS, 낮은 신뢰도. 오케스트레이터가 report.near_misses 로
+        격리하므로 확정 집합(0 FP)에는 절대 섞이지 않는다. LLM 트리아지가 '검토 필요'로
+        승격 가능(사유만 — 확정 권한 없음).
+        """
+        return Finding(
+            vuln_type=VULN_SQLI,
+            location={"url": target.url, "method": method, "param": target.param,
+                      "kind": target.kind, "body_template": target.body_template},
+            signal=SIGNAL_NEAR_MISS,
+            confidence=0.3,
+            evidence=Evidence(
+                request=f"{method} {target.url} [{target.param}] probe={reacted.get('probe')!r}",
+                response_excerpt=str(reacted.get("snippet", ""))[:160],
+                detail={"near_miss": {
+                    "why": "따옴표/구조 프로브에 반응(상태변화 또는 에러성)했으나 SQL 오류 "
+                           "시그니처·불리언 차등 미확인 → 확정 게이트 미통과",
+                    "probe": reacted.get("probe"),
+                    "status": reacted.get("status"),
+                    "base_status": reacted.get("base_status"),
+                    "kind": target.kind}},
+            ),
+            repro_steps=[
+                f"프로브 주입: {target.param}={base_val}{reacted.get('probe','')}",
+                f"관찰: 상태 {reacted.get('base_status')}→{reacted.get('status')} / 에러성 응답",
+                "확정 실패 사유: SQL 오류 시그니처 미검출(결정론 게이트 미통과)",
+            ],
+        )
 
     # --- 특정 페이로드 재시도 (검색 기반 재시도 루프용) --------------------
 

@@ -33,8 +33,10 @@ class ReportGenerator:
         candidates: list[Any],          # list[PoCCandidate]
         target: str = "",
         extra_headers_by_url: dict[str, dict[str, str]] | None = None,
+        near_misses: list[Any] | None = None,   # 게이트가 버린 미확정 반응(전건 노출)
     ) -> str:
         extra_headers_by_url = extra_headers_by_url or {}
+        near_misses = near_misses or []
         verified = [c for c in candidates if c.finding.verified]
         # ④ 확정 finding 위에서 수정가이드·그룹핑·요약(배치 1콜). 실패/불가 시 정적 폴백.
         adv: dict = {}
@@ -191,6 +193,43 @@ class ReportGenerator:
             if f.preconditions:
                 lines.append(f"**사전 조건**: {f.preconditions}")
                 lines.append("")
+
+        # 미확정 반응 티어 (near-miss) — 확정과 '명확히 분리'. 0 FP 티어가 아니다.
+        # 설계 원칙: 게이트가 버린 반응은 '전부' 노출한다(LLM 이 숨기지 못함 → 실제 FN 묻힘
+        # 방지). LLM 트리아지는 '검토 권장/잡음' 라벨·우선순위만 매긴다(self-consistency 다수결로
+        # 안정화). 사람이 직접 검증해야 하며 자동 확정이 아님을 분명히 한다(FN 축소 보조 티어).
+        if near_misses:
+            def _wr(nm: Any) -> bool:
+                return bool(((nm.evidence.detail or {}) if nm.evidence else {}).get(
+                    "triage", {}).get("worth_review"))
+            ordered = sorted(near_misses, key=lambda nm: (not _wr(nm)))   # 검토권장 먼저
+            n_review = sum(1 for nm in near_misses if _wr(nm))
+            lines.append(f"## 미확정 반응 (near-miss {len(near_misses)}건 · "
+                         f"LLM 검토권장 {n_review}건 · **전부 미확정**)")
+            lines.append("")
+            lines.append("> ⚠️ 아래는 **확정 취약점이 아니다.** 결정론 게이트(0 FP)가 확정하지 "
+                         "못한 *near-miss*(반응은 있었으나 시그니처 미달)를 **하나도 숨기지 않고 "
+                         "전부** 싣는다. LLM 트리아지(다수결)가 '🔎검토권장/·잡음' 라벨과 순위만 "
+                         "매긴다(가시성은 못 막음). **사람이 직접 검증**해야 하며 자동 취약 판정이 "
+                         "아니다. (놓친 취약점=FN 을 줄이기 위한 보조 티어)")
+            lines.append("")
+            lines.append("| # | 판단 | 투표 | 추정 유형 | 위치 | 반응 | 사유 |")
+            lines.append("|---|------|------|-----------|------|------|------|")
+            for j, nm in enumerate(ordered, 1):
+                loc = nm.location or {}
+                detail = (getattr(nm.evidence, "detail", {}) or {}) if nm.evidence else {}
+                nmd = detail.get("near_miss", {})
+                tri = detail.get("triage", {})
+                wr = bool(tri.get("worth_review"))
+                label = "🔎검토권장" if wr else "·잡음"
+                votes = tri.get("votes", "") or "-"
+                where = f"{loc.get('method','')} {loc.get('url','')} ({loc.get('param','')})"
+                reaction = f"{nmd.get('base_status','?')}→{nmd.get('status','?')}"
+                guess = tri.get("guess") or _VULN_KO.get(nm.vuln_type, nm.vuln_type)
+                reason = (tri.get("reason") or "").replace("|", "/")
+                lines.append(f"| N{j} | {label} | {votes} | {guess} | {where} | "
+                             f"{reaction} | {reason} |")
+            lines.append("")
 
         lines.append("---")
         lines.append("> 본 보고서는 자동 생성되었으며, 모든 테스트는 허용된 환경에서만 수행되었습니다.")

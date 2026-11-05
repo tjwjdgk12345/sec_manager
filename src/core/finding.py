@@ -15,6 +15,12 @@ VULN_XSS = "xss"
 VULN_SQLI = "sqli"
 VULN_IDOR = "idor"
 
+# near-miss 신호 — 탐지기가 '반응은 감지했으나 결정론 게이트(0 FP)의 확정 시그니처에는
+# 못 미친' 경우. 확정 finding 이 아니다. 오케스트레이터가 report.findings 가 아니라
+# report.near_misses 로 격리하고, LLM 트리아지(선택)가 '검토 필요'로 승격할 수 있다.
+# (FN 을 줄이기 위한 별도 티어 — 확정 권한은 여전히 결정론, 0 FP 보존.)
+SIGNAL_NEAR_MISS = "near-miss"
+
 
 @dataclass
 class Evidence:

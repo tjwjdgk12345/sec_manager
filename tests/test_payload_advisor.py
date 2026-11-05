@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.agent.payload_advisor import LLMPayloadAdvisor  # noqa: E402
+from src.core.finding import SIGNAL_NEAR_MISS  # noqa: E402
 from src.detectors.base import InjectionTarget  # noqa: E402
 from src.detectors.sqli import SQLiDetector  # noqa: E402
 
@@ -83,9 +84,13 @@ def test_adaptive_confirms_via_mutation():
     assert out[0].evidence.detail["signals"]["error-based"].get("via") == "llm-mutated"
 
 
-def test_no_advisor_no_finding():
-    # advisor 없으면 표준 미확정 → 그대로 미탐(기존 동작 불변)
-    assert _FakeSQLi(try_time_based=False).run(None, _target()) == []
+def test_no_advisor_no_confirmed_but_near_miss():
+    # advisor 없으면 표준 미확정 → '확정' finding 은 없다(0 FP 불변). 단, 과거엔 조용히 버리던
+    # '반응(500)'을 이제 near-miss 로 포획한다(FN 티어로 넘기기 위함 — 확정 아님).
+    out = _FakeSQLi(try_time_based=False).run(None, _target())
+    assert len(out) == 1 and out[0].signal == SIGNAL_NEAR_MISS, out
+    assert out[0].confidence < 0.5                          # 확정 아님(낮은 신뢰)
+    assert out[0].evidence.detail.get("near_miss")          # near-miss 사유 기록됨
 
 
 def test_no_reaction_skips_advisor():

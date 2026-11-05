@@ -27,8 +27,10 @@ def _esc(s: Any) -> str:
 
 def generate_html(candidates: list[Any], target: str,
                   stages: list[dict] | None = None,
-                  title: str = "웹취약점 AI Agent — 실측 리포트") -> str:
+                  title: str = "웹취약점 AI Agent — 실측 리포트",
+                  near_misses: list[Any] | None = None) -> str:
     stages = stages or []
+    near_misses = near_misses or []
     verified = sum(1 for c in candidates if c.finding.verified)
 
     # 파이프라인 단계 칩
@@ -113,10 +115,45 @@ def generate_html(candidates: list[Any], target: str,
             f'</div>'
         )
 
+    # 미확정 반응(near-miss) — 전건 노출(LLM 이 숨기지 못함). 다수결 라벨·순위만.
+    nm_html = ""
+    if near_misses:
+        def _wr(nm: Any) -> bool:
+            return bool(((nm.evidence.detail or {}) if nm.evidence else {}).get(
+                "triage", {}).get("worth_review"))
+        ordered = sorted(near_misses, key=lambda nm: (not _wr(nm)))
+        n_rev = sum(1 for nm in near_misses if _wr(nm))
+        rows = []
+        for j, nm in enumerate(ordered, 1):
+            loc = nm.location or {}
+            detail = (getattr(nm.evidence, "detail", {}) or {}) if nm.evidence else {}
+            nmd = detail.get("near_miss", {})
+            tri = detail.get("triage", {})
+            wr = bool(tri.get("worth_review"))
+            label = ('<span class="nm-y">🔎 검토권장</span>' if wr
+                     else '<span class="nm-n">· 잡음</span>')
+            votes = _esc(tri.get("votes", "") or "-")
+            guess = _esc(tri.get("guess") or _VULN_KO.get(nm.vuln_type, nm.vuln_type))
+            where = f'{_esc(loc.get("method",""))} {_esc(loc.get("url",""))} ({_esc(loc.get("param",""))})'
+            reaction = f'{_esc(nmd.get("base_status","?"))}→{_esc(nmd.get("status","?"))}'
+            reason = _esc(tri.get("reason", ""))
+            rows.append(f'<tr><td>N{j}</td><td>{label}</td><td>{votes}</td>'
+                        f'<td>{guess}</td><td><code>{where}</code></td>'
+                        f'<td>{reaction}</td><td>{reason}</td></tr>')
+        nm_html = (
+            f'<h2 style="font-size:15px;color:var(--mut)">미확정 반응 '
+            f'(near-miss {len(near_misses)}건 · 검토권장 {n_rev}건 · 전부 미확정)</h2>'
+            '<div class="nm-note">⚠️ 확정 취약점이 아님. 게이트(0 FP)가 확정 못한 반응을 '
+            '<b>하나도 숨기지 않고 전부</b> 노출. LLM 트리아지(다수결)는 검토권장/잡음 라벨·순위만 '
+            '매김(가시성 비게이트). 사람이 직접 검증 대상.</div>'
+            '<table class="nm-tbl"><thead><tr><th>#</th><th>판단</th><th>투표</th>'
+            '<th>추정</th><th>위치</th><th>반응</th><th>사유</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
+
     return _TEMPLATE.format(
         title=_esc(title), target=_esc(target), today=date.today().isoformat(),
         total=len(candidates), verified=verified,
-        stages=stage_html, cards="".join(cards),
+        stages=stage_html, cards="".join(cards), near_misses=nm_html,
     )
 
 
@@ -148,6 +185,16 @@ h1{{font-size:22px;margin:0 0 4px}}
 .counts{{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0 26px}}
 .pill{{background:var(--card);border:1px solid var(--line);border-radius:10px;
 padding:10px 14px}}
+.nm-note{{color:var(--mut);font-size:13px;background:var(--card);border:1px solid var(--line);
+border-left:3px solid var(--med);border-radius:8px;padding:10px 12px;margin:6px 0 12px}}
+.nm-tbl{{width:100%;border-collapse:collapse;font-size:13px;background:var(--card);
+border:1px solid var(--line);border-radius:8px;overflow:hidden}}
+.nm-tbl th,.nm-tbl td{{text-align:left;padding:7px 9px;border-bottom:1px solid var(--line);
+vertical-align:top}}
+.nm-tbl th{{color:var(--mut);font-weight:600;background:rgba(127,127,127,.06)}}
+.nm-tbl code{{font-size:12px}}
+.nm-y{{color:var(--med);font-weight:700;white-space:nowrap}}
+.nm-n{{color:var(--mut);white-space:nowrap}}
 .pill b{{font-size:20px;color:var(--hi)}}
 .flow{{display:flex;align-items:stretch;gap:6px;flex-wrap:wrap;margin:0 0 30px}}
 .stage{{background:var(--card);border:1px solid var(--line);border-radius:10px;
@@ -191,8 +238,9 @@ padding-top:14px}}
 </div>
 <h2 style="font-size:15px;color:var(--mut)">파이프라인</h2>
 <div class="flow">{stages}</div>
-<h2 style="font-size:15px;color:var(--mut)">발견</h2>
+<h2 style="font-size:15px;color:var(--mut)">발견 (확정 · 0 FP)</h2>
 {cards}
+{near_misses}
 <div class="foot">자동 생성 · 모든 테스트는 인가된 환경에서만 수행됨. 완성형 PoC 는 실제 응답으로
 검증된 실측 결과입니다.</div>
 </div></body></html>"""

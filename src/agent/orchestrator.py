@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..core.finding import VULN_SQLI, Finding
+from ..core.finding import SIGNAL_NEAR_MISS, VULN_SQLI, Finding
 from ..detectors.base import Detector, target_from_input_point
 
 if TYPE_CHECKING:
@@ -39,6 +39,10 @@ class ScanReport:
     # 라우팅 효율 측정용: 각 finding 이 '몇 번째 스캔'에 발견됐는지(= 우선순위 품질).
     # LLM 라우터 vs 결정론 순서를 '실 취약점 선점 속도'로 A/B 비교할 수 있게 한다.
     order_trace: list[dict[str, Any]] = field(default_factory=list)
+    # near-miss: 탐지기가 '반응은 감지했으나 확정 게이트 미통과'한 입력점(확정 아님).
+    # 확정 집합(findings)과 격리된 별도 티어. LLM 트리아지(선택)가 '검토 필요'로 승격 →
+    # FN(놓친 취약점)을 줄이는 방향. 0 FP 는 findings 쪽이 결정론 전용이라 그대로 보존.
+    near_misses: list[Finding] = field(default_factory=list)
 
     def vulnerable(self) -> list[Finding]:
         return [f for f in self.findings if f.confidence >= 0.5]
@@ -49,11 +53,13 @@ class ScanReport:
                 "findings": len(self.findings),
                 "vulnerable": len(self.vulnerable()),
                 "scans_run": self.scans_run,
+                "near_misses": len(self.near_misses),
                 "skipped": len(self.skipped),
                 "stopped_reason": self.stopped_reason,
                 "elapsed_s": round(self.elapsed_s, 2),
             },
             "findings": [f.to_dict() for f in self.findings],
+            "near_misses": [f.to_dict() for f in self.near_misses],
             "skipped": self.skipped,
         }
 
@@ -190,7 +196,12 @@ class ScanOrchestrator:
                     continue
                 found = self.detectors[vt].run(session, target)
                 for f in found:
-                    if f.signal != "error":
+                    if f.signal == SIGNAL_NEAR_MISS:
+                        # 확정 아님 — 별도 티어로 격리(findings 에 안 넣음 → 0 FP 보존)
+                        report.near_misses.append(f)
+                        self._log(f"        ~ near-miss: {f.location.get('url','')} "
+                                  f"param={ip.param} (반응했으나 확정 미달)")
+                    elif f.signal != "error":
                         report.findings.append(f)
                         report.order_trace.append(
                             {"at_scan": report.scans_run, "vuln": f.vuln_type,
@@ -207,6 +218,11 @@ class ScanOrchestrator:
 
         report.elapsed_s = time.monotonic() - start
         report.findings = _dedup(report.findings)
+        # 확정된 입력점은 near-miss 에서 제거(같은 곳이 확정됐으면 near-miss 아님), 중복도 정리
+        _confirmed = {(f.location.get("url"), f.location.get("param")) for f in report.findings}
+        report.near_misses = [
+            nm for nm in _dedup(report.near_misses)
+            if (nm.location.get("url"), nm.location.get("param")) not in _confirmed]
         return report
 
     def _budget_hit(self, report: ScanReport, start: float) -> bool:

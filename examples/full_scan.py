@@ -82,8 +82,9 @@ def main() -> None:
                     help="LLM 적응형 페이로드 변이(표준 막힘+반응 시, 결정론 게이트가 확정)")
     ap.add_argument("--llm-report", action="store_true",
                     help="LLM 리포트 자문(확정 finding 위 문맥 수정가이드·근본원인 그룹핑)")
-    ap.add_argument("--llm-verdict", action="store_true",
-                    help="LLM 판정 교차검토(확정건의 FP 의심만 플래그·강등; 확정은 결정론 유지)")
+    ap.add_argument("--llm-triage", action="store_true",
+                    help="LLM FN 트리아지(게이트가 버린 near-miss 를 검토해 '검토 필요'로 승격; "
+                         "확정은 결정론 전용 유지, 0 FP 보존)")
     ap.add_argument("--combined", action="store_true",
                     help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
                     "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
@@ -260,16 +261,26 @@ def main() -> None:
                 f.verified, f.verify_note = True, "탐지 신호 재현(실행/오류) 확인"
             print(f"    ✅ {f.vuln_type}/{f.signal} — {f.verify_note}")
 
-        # 5b) 판정층 LLM 교차검토(선택) — 결정론 확정건의 FP 의심만 플래그(확정 권한은 결정론)
-        if args.llm_verdict:
-            from src.agent.verdict_advisor import LLMVerdictAdvisor, apply_reviews
-            adv = LLMVerdictAdvisor(verbose=True)
-            try:
-                reviews = adv.review([c.finding for c in rep.candidates])
-                n = apply_reviews(rep.candidates, reviews)
-                print(f"    ⚠️ LLM 판정검토: {n}건 FP 의심 플래그(확정은 유지, 신뢰도 강등)")
-            except Exception as exc:  # noqa: BLE001
-                print(f"    (판정검토 건너뜀: {str(exc)[:80]})")
+        # 5b) FN 트리아지(선택) — 게이트가 '확정 못 하고 버린' near-miss 를 LLM 이 검토해
+        #     '검토 필요'로 승격한다. 확정 집합(rep.candidates)엔 손대지 않음 → 0 FP 보존.
+        #     (이전 '확정건 재의심' 판정층의 반대 방향 — FN 을 줄이는 쪽.)
+        # near-miss 는 전부 리포트에 노출(LLM 이 숨기지 못함). 트리아지는 다수결 라벨만.
+        report_near_misses: list = []
+        if args.llm_triage:
+            if report.near_misses:
+                from src.agent.triage_advisor import (LLMTriageAdvisor, apply_triage,
+                                                      review_needed)
+                adv = LLMTriageAdvisor(verbose=True)
+                try:
+                    tri = adv.triage(report.near_misses)          # self-consistency 다수결
+                    n = apply_triage(report.near_misses, tri)
+                    print(f"    🔎 LLM 트리아지(다수결): near-miss {len(report.near_misses)}건 "
+                          f"전부 노출, {n}건 '검토권장'(확정 아님 — 사람 검증 대상)")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"    (트리아지 건너뜀, near-miss 는 라벨없이 전건 노출: {str(exc)[:60]})")
+                report_near_misses = report.near_misses            # 라벨 유무와 무관히 전건
+            else:
+                print("    🔎 LLM 트리아지: near-miss 없음(검토할 미확정 반응 없음)")
 
         # 6) 리포트(MD)
         _hr("[6/7] 리포트 (Markdown)")
@@ -279,14 +290,16 @@ def main() -> None:
         if args.llm_report:
             from src.agent.report_advisor import LLMReportAdvisor
             report_advisor = LLMReportAdvisor(verbose=True)
-        md = ReportGenerator(advisor=report_advisor).generate(rep.candidates, target=base)
+        md = ReportGenerator(advisor=report_advisor).generate(
+            rep.candidates, target=base, near_misses=report_near_misses)
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(md, encoding="utf-8")
         print(f"    저장: {args.out} ({len(md)} bytes)")
 
         # 7) 리포트(HTML 시각)
         _hr("[7/7] 리포트 (HTML 시각)")
-        htmlr = generate_html(rep.candidates, target=base, stages=stages)
+        htmlr = generate_html(rep.candidates, target=base, stages=stages,
+                              near_misses=report_near_misses)
         Path(args.html).write_text(htmlr, encoding="utf-8")
         print(f"    저장: {args.html} ({len(htmlr)} bytes)")
         _lap("triage+검증+리포트")
