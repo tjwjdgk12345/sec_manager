@@ -82,6 +82,8 @@ def main() -> None:
                     help="LLM 적응형 페이로드 변이(표준 막힘+반응 시, 결정론 게이트가 확정)")
     ap.add_argument("--llm-report", action="store_true",
                     help="LLM 리포트 자문(확정 finding 위 문맥 수정가이드·근본원인 그룹핑)")
+    ap.add_argument("--llm-verdict", action="store_true",
+                    help="LLM 판정 교차검토(확정건의 FP 의심만 플래그·강등; 확정은 결정론 유지)")
     ap.add_argument("--combined", action="store_true",
                     help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
                     "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
@@ -257,6 +259,17 @@ def main() -> None:
             else:
                 f.verified, f.verify_note = True, "탐지 신호 재현(실행/오류) 확인"
             print(f"    ✅ {f.vuln_type}/{f.signal} — {f.verify_note}")
+
+        # 5b) 판정층 LLM 교차검토(선택) — 결정론 확정건의 FP 의심만 플래그(확정 권한은 결정론)
+        if args.llm_verdict:
+            from src.agent.verdict_advisor import LLMVerdictAdvisor, apply_reviews
+            adv = LLMVerdictAdvisor(verbose=True)
+            try:
+                reviews = adv.review([c.finding for c in rep.candidates])
+                n = apply_reviews(rep.candidates, reviews)
+                print(f"    ⚠️ LLM 판정검토: {n}건 FP 의심 플래그(확정은 유지, 신뢰도 강등)")
+            except Exception as exc:  # noqa: BLE001
+                print(f"    (판정검토 건너뜀: {str(exc)[:80]})")
 
         # 6) 리포트(MD)
         _hr("[6/7] 리포트 (Markdown)")
