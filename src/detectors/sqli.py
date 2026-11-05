@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import time
 from difflib import SequenceMatcher
+from typing import Any
 
 import requests
 
@@ -46,16 +47,26 @@ _TIME_PAYLOADS = [
 _TIME_THRESHOLD = 2.5  # 초
 
 
+def _looks_erroring(text: str) -> bool:
+    """응답이 '에러성'으로 보이나(①의 재시도 가치 판단 보조 — 확정 아님)."""
+    t = (text or "").lower()
+    return any(k in t for k in ("error", "exception", "syntax", "unexpected", "stack", "traceback"))
+
+
 class SQLiDetector(Detector):
     vuln_type = VULN_SQLI
 
     def __init__(self, timeout: float = 10.0, try_time_based: bool = True,
-                 delay: float = 0.0) -> None:
+                 delay: float = 0.0, payload_advisor: Any = None) -> None:
         self.timeout = timeout
         self.try_time_based = try_time_based
         # 요청 간 간격(초) — 연약한/공유 대상(Juice Shop 등)을 과부하로 죽이지 않도록.
         # 지연은 경과시간 측정 밖에서 적용해 시간 기반 탐지에 영향 없음.
         self.delay = delay
+        # ① 적응형 페이로드 변이(LLMPayloadAdvisor, 선택). 표준 페이로드가 '반응은 있는데
+        # 미확정'일 때만 호출해 대안 페이로드를 받는다. 확정은 결정론 게이트(_error_hits)가
+        # 그대로 하므로 LLM 이 오탐을 못 만든다(0 FP 보존).
+        self.payload_advisor = payload_advisor
 
     # --- HTTP 헬퍼 ---------------------------------------------------------
 
@@ -117,6 +128,46 @@ class SQLiDetector(Detector):
             time.sleep(self.delay)
         return r, dt
 
+    def _adaptive_retry(self, target: InjectionTarget, base_val: str,
+                        base_resp: Any, base_errs: set, cookies: dict) -> dict:
+        """① 표준 미확정 시, '따옴표에 반응했는가'를 보고 LLM 변이로 재시도.
+
+        LLM 은 페이로드만 제안하고, 확정은 _error_hits(SQL 오류 시그니처)가 한다 →
+        변이가 실제 SQL 오류를 새로 유발할 때만 신호(0 FP 보존). 반응(상태변화/에러성)이
+        없으면 호출조차 안 해 비용·오탐을 막는다(바운드).
+        """
+        adv = self.payload_advisor
+        if adv is None:
+            return {}
+        try:
+            if not adv.available():
+                return {}
+        except Exception:  # noqa: BLE001
+            return {}
+        try:
+            r, _ = self._probe(target, base_val + "'", cookies)
+        except Exception:  # noqa: BLE001
+            return {}
+        reacted = (r.status_code != base_resp.status_code) or _looks_erroring(r.text)
+        if not reacted:
+            return {}
+        try:
+            payloads = adv.mutate({"base_status": base_resp.status_code,
+                                   "probe_status": r.status_code,
+                                   "snippet": (r.text or "")[:200]})
+        except Exception:  # noqa: BLE001
+            return {}
+        for p in (payloads or [])[:6]:
+            try:
+                rr, _ = self._probe(target, base_val + p, cookies)
+            except Exception:  # noqa: BLE001
+                continue
+            new = self._error_hits(rr.text) - base_errs
+            if new:
+                return {"error-based": {"errors": sorted(new), "probe": p,
+                                        "via": "llm-mutated"}}
+        return {}
+
     # --- 탐지 --------------------------------------------------------------
 
     def run(self, session, target: InjectionTarget) -> list[Finding]:
@@ -166,7 +217,12 @@ class SQLiDetector(Detector):
                 pass
 
         if not signals:
-            return []
+            # ① 적응형: 표준이 '반응은 있으나 미확정'이면 LLM 변이로 재시도(확정은 게이트)
+            adaptive = self._adaptive_retry(target, base_val, base_resp, base_errs, cookies)
+            if adaptive:
+                signals.update(adaptive)
+            else:
+                return []
 
         # 신호 우선순위로 대표 신호/신뢰도 결정
         order = [("error-based", 0.9), ("boolean-based", 0.8), ("time-based", 0.85)]

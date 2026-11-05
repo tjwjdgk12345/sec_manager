@@ -78,6 +78,8 @@ def main() -> None:
                     help="LLM 표면 자문(死엔드포인트 → 쓰기 입력점 승격, 결정론이 확정)")
     ap.add_argument("--llm-nav", action="store_true",
                     help="LLM 내비 자문(콘텐츠 폼 라우트 방문+제출 → 숨은 쓰기 노출)")
+    ap.add_argument("--llm-payload", action="store_true",
+                    help="LLM 적응형 페이로드 변이(표준 막힘+반응 시, 결정론 게이트가 확정)")
     ap.add_argument("--combined", action="store_true",
                     help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
                     "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
@@ -133,6 +135,10 @@ def main() -> None:
     if args.llm_nav:
         from src.recon.nav_advisor import LLMNavAdvisor
         nav_advisor = LLMNavAdvisor(verbose=True)
+    payload_advisor = None
+    if args.llm_payload:
+        from src.agent.payload_advisor import LLMPayloadAdvisor
+        payload_advisor = LLMPayloadAdvisor(verbose=True)
 
     try:
         # 1) 정찰
@@ -214,7 +220,8 @@ def main() -> None:
         mode = "결합(B→게이트→A)" if combined else "결정론"
         _hr(f"[3/7] 오케스트레이션 [{mode}] — 탐지(XSS/SQLi) + IDOR + 저장형XSS/본문IDOR + 완성형")
         orch = ScanOrchestrator(
-            detectors={"xss": XSSDetector(), "sqli": SQLiDetector(delay=args.delay)},
+            detectors={"xss": XSSDetector(),
+                       "sqli": SQLiDetector(delay=args.delay, payload_advisor=payload_advisor)},
             budget=Budget(time_limit_s=600, max_scans=200), router=router,
             idor_detector=IDORDetector() if len(auth) >= 2 else None,
             auth_contexts=auth, run_exploit=args.exploit, delay=args.delay, verbose=True,
