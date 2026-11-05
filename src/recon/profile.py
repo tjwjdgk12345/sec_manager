@@ -373,6 +373,7 @@ class ReconRunner:
         form_advisor: Any = None,
         analyze_js: bool = True,
         probe_spa_search: bool = False,
+        surface_advisor: Any = None,
         verbose: bool = True,
     ) -> None:
         self.headless = headless
@@ -392,6 +393,9 @@ class ReconRunner:
         # SPA 검색 하베스터: 검색창에 양성 마커를 제출해 '검색해야 생기는' 해시 라우트
         # (#/search?q=)를 자율 발견 → DOM XSS 공격면. 능동 크롤과 같은 인가 수준에서만 켠다.
         self.probe_spa_search = probe_spa_search
+        # LLM 표면 자문(LLMSurfaceAdvisor). 있으면 정규식이 남긴 死엔드포인트를 REST 의미로
+        # 쓰기 입력점(json_body)으로 승격 제안 → 결정론 탐지기/게이트가 확정(과대제안 안전).
+        self.surface_advisor = surface_advisor
         self.verbose = verbose
 
     def run(self, target_url: str) -> WebProfile:
@@ -459,7 +463,18 @@ class ReconRunner:
             js_texts = None
             if self.analyze_js:
                 js_texts = self._fetch_js(session, network, scope)
-        return build_web_profile(target_url, crawl, network, js_texts=js_texts)
+        profile = build_web_profile(target_url, crawl, network, js_texts=js_texts)
+        # LLM 표면 자문: 死엔드포인트를 쓰기 입력점으로 승격(과대제안 — 게이트가 확정)
+        if self.surface_advisor is not None:
+            try:
+                extra = self.surface_advisor.propose(profile, target_url)
+                if extra:
+                    profile.input_points.extend(extra)
+                    if self.verbose:
+                        print(f"[표면자문] LLM 쓰기 입력점 +{len(extra)}")
+            except Exception:  # noqa: BLE001 - 자문 실패가 정찰을 막지 않도록
+                pass
+        return profile
 
     @staticmethod
     def _add_spa_routes(crawl: CrawlResult, routes: list[str]) -> None:
