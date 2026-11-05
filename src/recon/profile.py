@@ -374,6 +374,7 @@ class ReconRunner:
         analyze_js: bool = True,
         probe_spa_search: bool = False,
         surface_advisor: Any = None,
+        nav_advisor: Any = None,
         verbose: bool = True,
     ) -> None:
         self.headless = headless
@@ -396,6 +397,9 @@ class ReconRunner:
         # LLM 표면 자문(LLMSurfaceAdvisor). 있으면 정규식이 남긴 死엔드포인트를 REST 의미로
         # 쓰기 입력점(json_body)으로 승격 제안 → 결정론 탐지기/게이트가 확정(과대제안 안전).
         self.surface_advisor = surface_advisor
+        # LLM 내비 자문(LLMNavAdvisor). 있으면 '콘텐츠 폼이 있을 법한 라우트'를 제안받아
+        # 크롤 후 방문+폼 제출 → 숨은 쓰기 API 노출(SPA 라우트 미도달 보완). 제출/판정은 결정론.
+        self.nav_advisor = nav_advisor
         self.verbose = verbose
 
     def run(self, target_url: str) -> WebProfile:
@@ -459,6 +463,9 @@ class ReconRunner:
             # 하베스터가 발견한 SPA 검색 라우트를 합성 페이지로 추가 →
             # build_web_profile step2 가 라우트를 보존한 query 입력 지점으로 올린다.
             self._add_spa_routes(crawl, spa_routes)
+            # LLM 내비 자문: 제안 라우트를 방문+폼 제출해 숨은 쓰기 API 유발(네트워크 스냅샷 전)
+            if self.nav_advisor is not None:
+                self._nav_visit(session, collector, exerciser, crawl, target_url)
             network = collector.snapshot()
             js_texts = None
             if self.analyze_js:
@@ -475,6 +482,35 @@ class ReconRunner:
             except Exception:  # noqa: BLE001 - 자문 실패가 정찰을 막지 않도록
                 pass
         return profile
+
+    def _nav_visit(self, session: Any, collector: Any, exerciser: Any,
+                   crawl: CrawlResult, target_url: str) -> None:
+        """LLM 이 제안한 '콘텐츠 폼 라우트'를 방문해 폼을 제출(숨은 쓰기 API 유발) 후 재수집.
+
+        LLM 은 '어디를 방문할지'만 정하고, 실제 제출은 FormExerciser 의 안전 게이트가 한다.
+        방문한 라우트는 합성 페이지로 추가(조회 뷰 후보)하고 네트워크를 다시 수집한다.
+        """
+        import time
+        try:
+            routes = self.nav_advisor.propose(list(crawl.pages.keys()), target_url)
+        except Exception:  # noqa: BLE001
+            routes = []
+        for url in routes:
+            try:
+                session.driver.get(url)
+                time.sleep(0.6)   # SPA 렌더 안착
+            except Exception:  # noqa: BLE001
+                continue
+            if exerciser is not None:
+                try:
+                    exerciser.exercise_current_page(session.driver, url)
+                except Exception:  # noqa: BLE001
+                    pass
+            collector.collect()
+            if url not in crawl.pages:
+                crawl.pages[url] = PageProfile(url=url, final_url=url, title="", depth=1)
+            if self.verbose:
+                print(f"[내비자문] 방문+제출: {url}")
 
     @staticmethod
     def _add_spa_routes(crawl: CrawlResult, routes: list[str]) -> None:

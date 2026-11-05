@@ -76,6 +76,8 @@ def main() -> None:
     ap.add_argument("--llm-route", action="store_true", help="LLM 스캔 라우터")
     ap.add_argument("--llm-surface", action="store_true",
                     help="LLM 표면 자문(死엔드포인트 → 쓰기 입력점 승격, 결정론이 확정)")
+    ap.add_argument("--llm-nav", action="store_true",
+                    help="LLM 내비 자문(콘텐츠 폼 라우트 방문+제출 → 숨은 쓰기 노출)")
     ap.add_argument("--combined", action="store_true",
                     help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
                     "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
@@ -127,6 +129,10 @@ def main() -> None:
     if args.llm_surface:
         from src.recon.surface_advisor import LLMSurfaceAdvisor
         surface_advisor = LLMSurfaceAdvisor(verbose=True)
+    nav_advisor = None
+    if args.llm_nav:
+        from src.recon.nav_advisor import LLMNavAdvisor
+        nav_advisor = LLMNavAdvisor(verbose=True)
 
     try:
         # 1) 정찰
@@ -138,6 +144,7 @@ def main() -> None:
             exercise_forms=args.exercise_forms or args.llm_crawl,
             form_advisor=advisor,
             surface_advisor=surface_advisor,
+            nav_advisor=nav_advisor,
             # SPA + 능동 크롤일 때만 검색 하베스터 ON(검색 라우트 자율 발견 → DOM XSS)
             probe_spa_search=args.spa and (args.exercise_forms or args.llm_crawl),
             verbose=False,
