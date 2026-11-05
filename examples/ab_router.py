@@ -114,14 +114,19 @@ def main() -> None:
     b = _summary("(B) LLM 라우터", rep_llm)
 
     print("\n================ A/B 결론 ================")
-    print(f"  확정 취약점 수:  결정론 {a['n']}  vs  LLM {b['n']}  (같아야 정상 — 판정 게이트 동일)")
+    d = b["n"] - a["n"]
+    note = ("동일" if d == 0 else
+            (f"LLM +{d}건 — 힌트 밖 탐지기까지 돌려 FN 회복 가능(게이트가 확정하나, 엣지 FP 아닌지 검증 요망)"
+             if d > 0 else f"LLM {d}건 누락 — 점검"))
+    print(f"  확정 취약점 수:  결정론 {a['n']}  vs  LLM {b['n']}  → {note}")
     print(f"  빡빡예산(첫 K스캔 내 선점):")
     for k in (3, 5, 10):
         mark = "LLM 우위" if b["wk"][k] > a["wk"][k] else ("결정론 우위" if a["wk"][k] > b["wk"][k] else "동률")
         print(f"     K={k:<2}:  결정론 {a['wk'][k]}  vs  LLM {b['wk'][k]}   → {mark}")
     print(f"  전부 선점까지:  결정론 {a['all']}  vs  LLM {b['all']}스캔  (작을수록 좋음)")
     print("  해석: '빡빡한 예산에서 실 취약점을 먼저 선점'하는 게 라우터 핵심 가치(표면이 크고")
-    print("        dead 가 많을수록 LLM 우선순위 이득↑). 최종 findings·0 FP 는 양쪽 동일(판정=결정론).")
+    print("        dead 가 많을수록 LLM 우선순위 이득↑). 0 FP 는 양쪽 동일(판정=결정론). findings 수는")
+    print("        LLM 이 힌트 밖 탐지기까지 돌려 더 많을 수 있음(FN 회복) — 추가건은 검증 권장.")
 
 
 if __name__ == "__main__":

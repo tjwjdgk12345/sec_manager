@@ -36,12 +36,16 @@ _SYSTEM = (
 
 class LLMScanRouter:
     def __init__(self, client: Any = None, model: str = "qwen2.5:7b",
-                 verbose: bool = False) -> None:
+                 verbose: bool = False, max_llm_points: int = 40) -> None:
         if client is None:
             from ..llm.client import OllamaClient
             client = OllamaClient(model=model)
         self.client = client
         self.verbose = verbose          # True 면 LLM 의 판단 과정을 출력
+        # LLM 에 한 번에 줄 입력점 상한(프롬프트 바운딩). 죽은 빈-param 엔드포인트까지
+        # 통째로 주면 7b 컨텍스트(4096) 천장·CPU offload 로 느려지고 잘릴 수 있어, '스캔
+        # 가능한 점'만 상한까지 보낸다. 나머지는 결정론 꼬리로 붙여 커버리지는 유지.
+        self.max_llm_points = max_llm_points
 
     def _log(self, *a: Any) -> None:
         if self.verbose:
@@ -66,21 +70,29 @@ class LLMScanRouter:
             self._log("[라우터] LLM 사용 불가 → 결정론(hint) 순서로 폴백")
             return deterministic
 
-        self._log(f"[라우터] LLM 에 {len(input_points)}개 입력 지점 라우팅 요청...")
-        advice = self._ask(input_points, detector_names)
+        # 바운딩: '스캔 가능한 점'(등록 탐지기 hint 보유)만 상한까지 LLM 에 보낸다. 죽은
+        # 빈-param 엔드포인트는 오케스트레이터가 어차피 스킵하므로 라우팅 대상이 아니다.
+        scannable = [ip for ip in input_points if _hint_detectors(ip, detector_names)]
+        llm_points = scannable[:self.max_llm_points]
+        if not llm_points:
+            return deterministic
+
+        self._log(f"[라우터] 입력 {len(input_points)}개 중 스캔가능 {len(scannable)}개 "
+                  f"→ LLM 에 {len(llm_points)}개 라우팅 요청(상한 {self.max_llm_points})")
+        advice = self._ask(llm_points, detector_names)
         if advice is None:
             self._log("[라우터] LLM 응답 파싱 실패 → 결정론(hint) 순서로 폴백")
             return deterministic
 
         self._log("[라우터] LLM 판단(우선순위 순):")
         ordered: list[tuple[Any, list[str]]] = []
-        used: set[int] = set()
+        used: set[int] = set()          # llm_points 인덱스
         for rank, entry in enumerate(advice, 1):
             idx = entry.get("index")
-            if not isinstance(idx, int) or idx < 0 or idx >= len(input_points) or idx in used:
+            if not isinstance(idx, int) or idx < 0 or idx >= len(llm_points) or idx in used:
                 self._log(f"    - (무시) 잘못된/중복 index={idx}")
                 continue
-            ip = input_points[idx]
+            ip = llm_points[idx]
             proposed = entry.get("detectors") or []
             dets = [d for d in proposed if d in detector_names]
             dropped = [d for d in proposed if d not in detector_names]
@@ -97,16 +109,18 @@ class LLMScanRouter:
                       f"→ {dets}{via}"
                       + (f"  ❌거부:{dropped}" if dropped else "")
                       + (f"  (이유: {reason})" if reason else ""))
-        # LLM 이 누락한 지점은 뒤에 덧붙임 (커버리지 손실 방지)
+        # 커버리지: 바운딩으로 뺀 꼬리 + LLM 이 누락한 점을 모두 뒤에 덧붙임(손실 방지).
+        ordered_ids = {id(ip) for ip, _ in ordered}
         appended = []
-        for i, ip in enumerate(input_points):
-            if i not in used:
-                dets = _hint_detectors(ip, detector_names)
-                if dets:
-                    ordered.append((ip, dets))
-                    appended.append(ip.location)
+        for ip in input_points:
+            if id(ip) in ordered_ids:
+                continue
+            dets = _hint_detectors(ip, detector_names)
+            if dets:
+                ordered.append((ip, dets))
+                appended.append(ip.location)
         if appended:
-            self._log(f"[라우터] LLM 이 누락한 {len(appended)}개는 커버리지 위해 뒤에 추가: {appended}")
+            self._log(f"[라우터] 커버리지 위해 뒤에 추가: {len(appended)}개")
         return ordered or deterministic
 
     def _ask(self, input_points: list[Any], detector_names: list[str]) -> list[dict] | None:

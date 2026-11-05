@@ -93,6 +93,28 @@ def test_router_context_includes_rich_signal():
     assert "body_fields=" in c.seen and "password" in c.seen, c.seen
 
 
+def test_bounding_excludes_dead_points_from_llm():
+    # 죽은 빈-param 엔드포인트(hint 없음)는 LLM 프롬프트에서 제외(오케스트레이터가 어차피 스킵)
+    c = _CapturingClient()
+    pts = [InputPoint(kind="api_param", method="GET", location="/dead", param="",
+                      vuln_hint=[]),
+           InputPoint(kind="query", method="GET", location="/live", param="q",
+                      vuln_hint=["sqli"])]
+    LLMScanRouter(client=c).plan(pts, ["sqli"])
+    assert "/live" in c.seen and "/dead" not in c.seen, c.seen
+
+
+def test_bounding_caps_but_keeps_coverage():
+    # 상한을 넘는 스캔가능 점: LLM 에는 상한만, 나머지는 결정론 꼬리로 붙어 커버리지 유지
+    c = _CapturingClient()  # chat → '{"plan":[]}' (LLM 이 아무 것도 정렬 안 함)
+    pts = [InputPoint(kind="query", method="GET", location=f"/p{i}", param="q",
+                      vuln_hint=["sqli"]) for i in range(10)]
+    plan = LLMScanRouter(client=c, max_llm_points=3).plan(pts, ["sqli"])
+    assert "/p0" in c.seen and "/p2" in c.seen and "/p9" not in c.seen, c.seen  # 프롬프트는 3개만
+    locs = {ip.location for ip, _ in plan}
+    assert locs == {f"/p{i}" for i in range(10)}, locs       # 그래도 10개 전부 스캔(커버리지)
+
+
 def test_order_trace_records_scan_index():
     # order_trace: 각 finding 이 '몇 번째 스캔'에 발견됐는지(라우팅 효율 측정 기반)
     from src.core.finding import Evidence, Finding
