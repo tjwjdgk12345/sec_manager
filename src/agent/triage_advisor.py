@@ -107,13 +107,14 @@ class LLMTriageAdvisor:
             loc = f.location or {}
             ev = f.evidence
             nm = (getattr(ev, "detail", {}) or {}).get("near_miss", {})
-            excerpt = (getattr(ev, "response_excerpt", "") or "")[:160]
+            # 정제된 핵심 한 줄(summary) 우선 — raw 본문은 7b 가 신호를 묻힌다.
+            core = nm.get("summary") or (getattr(ev, "response_excerpt", "") or "")
             lines.append(
                 f"  [{i}] {getattr(f, 'vuln_type', '?')} "
                 f"{loc.get('method', '')} {loc.get('url', '')} param={loc.get('param', '')}\n"
                 f"       반응: 상태 {nm.get('base_status')}→{nm.get('status')} "
                 f"probe={nm.get('probe')!r}\n"
-                f"       응답발췌: {excerpt}")
+                f"       응답(핵심): {str(core)[:160]}")
         try:
             result = self.client.chat(
                 [{"role": "system", "content": _SYSTEM},

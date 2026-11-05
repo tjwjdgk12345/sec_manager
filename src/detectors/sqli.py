@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from difflib import SequenceMatcher
 from typing import Any
@@ -53,6 +54,37 @@ def _looks_erroring(text: str) -> bool:
     """응답이 '에러성'으로 보이나(①의 재시도 가치 판단 보조 — 확정 아님)."""
     t = (text or "").lower()
     return any(k in t for k in ("error", "exception", "syntax", "unexpected", "stack", "traceback"))
+
+
+def _summarize_response(text: str) -> str:
+    """near-miss 응답에서 LLM 트리아지가 판단하기 좋은 '핵심 한 줄'을 뽑는다(증거 정제).
+
+    7b 에 raw HTML/본문을 통째로 주면 핵심 신호('UnauthorizedError' 등)가 묻혀 오판한다.
+    우선순위: ① JSON 의 message/error 필드 ② HTML <title> ③ 태그 제거·공백 압축한 선두 텍스트.
+    예) '{\"message\":\"Unsupported protocol version\"}' → 'Unsupported protocol version',
+        '<title>UnauthorizedError: ...</title>' → 'UnauthorizedError: ...'.
+    """
+    import json as _json
+    t = (text or "").strip()
+    if not t:
+        return ""
+    m = re.search(r"\{.*\}", t, re.DOTALL)
+    if m:
+        try:
+            obj = _json.loads(m.group(0))
+            if isinstance(obj, dict):
+                for k in ("message", "error", "msg", "detail", "title", "reason"):
+                    v = obj.get(k)
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()[:160]
+        except (ValueError, TypeError):
+            pass
+    mt = re.search(r"<title[^>]*>(.*?)</title>", t, re.IGNORECASE | re.DOTALL)
+    if mt and mt.group(1).strip():
+        return re.sub(r"\s+", " ", mt.group(1)).strip()[:160]
+    plain = re.sub(r"<[^>]+>", " ", t)
+    plain = re.sub(r"\s+", " ", plain).strip()
+    return plain[:160]
 
 
 class SQLiDetector(Detector):
@@ -200,13 +232,15 @@ class SQLiDetector(Detector):
             if new_errs:
                 signals["error-based"] = {"errors": sorted(new_errs), "probe": probe}
                 break
-            # SQL 시그니처(확정)엔 못 미쳤지만 상태변화/에러성 응답이면 near-miss 후보로 기억.
-            # (버리지 않고 FN 티어로 넘기기 위함 — 확정 아님.)
+            # SQL 시그니처(확정)엔 못 미쳤지만 '실제 반응'이면 near-miss 후보로 기억.
+            # 반응 = 상태변화 OR 'base 엔 없던' 에러성(error-based 가 NEW 오류만 보듯 차등).
+            # base 도 똑같이 에러성이면(예: 인증 401 페이지) 반응이 아니다 → 가짜 near-miss 제거.
             if reacted_probe is None and (
-                r.status_code != base_resp.status_code or _looks_erroring(r.text)):
+                r.status_code != base_resp.status_code or
+                (_looks_erroring(r.text) and not _looks_erroring(base_text))):
                 reacted_probe = {"probe": probe, "status": r.status_code,
                                  "base_status": base_resp.status_code,
-                                 "snippet": (r.text or "")[:200]}
+                                 "snippet": (r.text or "")[:600]}
 
         # 2) 불리언 기반 — 컨텍스트(숫자/문자열/LIKE) × 표현변형(원형//**/·대소문자)
         signals_bool = self._boolean_scan(target, base_val, base_text, cookies)
@@ -317,13 +351,16 @@ class SQLiDetector(Detector):
             confidence=0.3,
             evidence=Evidence(
                 request=f"{method} {target.url} [{target.param}] probe={reacted.get('probe')!r}",
-                response_excerpt=str(reacted.get("snippet", ""))[:160],
+                # 증거 정제: raw 본문 대신 핵심 한 줄(JSON message/HTML title/압축 텍스트).
+                response_excerpt=_summarize_response(reacted.get("snippet", "")) or
+                                 str(reacted.get("snippet", ""))[:160],
                 detail={"near_miss": {
                     "why": "따옴표/구조 프로브에 반응(상태변화 또는 에러성)했으나 SQL 오류 "
                            "시그니처·불리언 차등 미확인 → 확정 게이트 미통과",
                     "probe": reacted.get("probe"),
                     "status": reacted.get("status"),
                     "base_status": reacted.get("base_status"),
+                    "summary": _summarize_response(reacted.get("snippet", "")),
                     "kind": target.kind}},
             ),
             repro_steps=[

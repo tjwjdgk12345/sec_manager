@@ -93,6 +93,32 @@ def test_no_advisor_no_confirmed_but_near_miss():
     assert out[0].evidence.detail.get("near_miss")          # near-miss 사유 기록됨
 
 
+class _BaseErroringSQLi(_FakeSQLi):
+    """base 도 probe 도 동일한 에러 페이지(인증 401 등), 상태변화 없음 → 반응 아님."""
+    def _probe(self, target, value, cookies):
+        return _Resp(401, "UnauthorizedError: No Authorization header was found"), 0.0
+
+
+def test_no_near_miss_when_base_already_erroring():
+    # base 가 이미 에러성이고 probe 도 같으면(상태 무변화) 반응이 아님 → 가짜 near-miss 제거
+    out = _BaseErroringSQLi(try_time_based=False).run(None, _target())
+    assert out == [], f"base 도 에러성인데 near-miss 로 잡힘: {out}"
+
+
+class _NewErrorSQLi(_FakeSQLi):
+    """base clean(200), probe 는 상태 그대로나 'base 엔 없던' 새 에러성 → 반응(near-miss)."""
+    def _probe(self, target, value, cookies):
+        if value.endswith("'"):
+            return _Resp(200, "Unexpected error in request handler"), 0.0
+        return _Resp(200, "ok clean result"), 0.0
+
+
+def test_near_miss_on_new_error_text_same_status():
+    # 상태는 200으로 같아도 base 에 없던 에러성이 새로 뜨면 near-miss(차등)
+    out = _NewErrorSQLi(try_time_based=False).run(None, _target())
+    assert len(out) == 1 and out[0].signal == SIGNAL_NEAR_MISS, out
+
+
 def test_no_reaction_skips_advisor():
     # 따옴표에 '반응' 없으면 advisor 호출 안 함(비용·오탐 방지)
     called = {"n": 0}

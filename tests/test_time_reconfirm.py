@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.detectors.base import InjectionTarget  # noqa: E402
-from src.detectors.sqli import SQLiDetector  # noqa: E402
+from src.detectors.sqli import SQLiDetector, _summarize_response  # noqa: E402
 
 
 class _Resp:
@@ -97,6 +97,22 @@ def test_redirect_style_fp_rejected():
         return 0.05
     out = _TimedSQLi(dt).run(None, _tgt())
     assert out == [], f"/redirect 류 스파이크 FP: {out}"
+
+
+def test_summarize_response_extracts_core_signal():
+    # 증거 정제: 7b 가 핵심 신호를 바로 보게. (실측된 3가지 near-miss 응답 형태)
+    # ① JSON message
+    assert _summarize_response('{"code":5,"message":"Unsupported protocol version"}') \
+        == "Unsupported protocol version"
+    # ② HTML <title> (인증 오류가 태그 속에 묻힌 실제 케이스)
+    html = ('<html><head><meta charset="utf-8">'
+            '<title>UnauthorizedError: No Authorization header was found</title>'
+            '<style>* {margin:0}</style></head><body>...</body></html>')
+    assert _summarize_response(html) == "UnauthorizedError: No Authorization header was found"
+    # ③ 평문/태그제거
+    assert _summarize_response("Not Found") == "Not Found"
+    assert "borderline" in _summarize_response("<p>  borderline   text </p>")
+    assert _summarize_response("") == ""
 
 
 def main() -> int:
