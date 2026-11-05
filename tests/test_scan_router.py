@@ -68,6 +68,49 @@ def test_missing_index_appended_for_coverage():
     assert plan[1][1] == ["sqli"]                                # /a 는 hint 기반
 
 
+class _CapturingClient:
+    """chat() 에 들어온 메시지를 저장 — 라우팅 프롬프트에 어떤 신호가 실리는지 검증용."""
+    def __init__(self) -> None:
+        self.seen = ""
+
+    def is_available(self) -> bool:
+        return True
+
+    def chat(self, messages):
+        self.seen = "\n".join(m.get("content", "") for m in messages)
+        return type("R", (), {"content": '{"plan":[]}'})()
+
+
+def test_router_context_includes_rich_signal():
+    # 라우터는 단순 kind/param 을 넘어 method/관찰값/본문필드를 LLM 에 줘야(상황 인지)
+    c = _CapturingClient()
+    pts = [InputPoint(kind="json_body", method="POST", location="/login", param="email",
+                      vuln_hint=["sqli"], example_value="a@b.com",
+                      body_example={"email": "a@b.com", "password": "pw"})]
+    LLMScanRouter(client=c).plan(pts, ["sqli"])
+    assert "method=POST" in c.seen, c.seen
+    assert "observed=" in c.seen and "a@b.com" in c.seen, c.seen
+    assert "body_fields=" in c.seen and "password" in c.seen, c.seen
+
+
+def test_order_trace_records_scan_index():
+    # order_trace: 각 finding 이 '몇 번째 스캔'에 발견됐는지(라우팅 효율 측정 기반)
+    from src.core.finding import Evidence, Finding
+
+    class _Det:
+        vuln_type = VULN_SQLI
+        def run(self, session, target):
+            return [Finding(vuln_type=VULN_SQLI, location={"url": target.url, "param": "q"},
+                            signal="error-based", confidence=0.9, evidence=Evidence())]
+
+    orch = ScanOrchestrator(detectors={"sqli": _Det()}, budget=Budget(max_scans=5), verbose=False)
+    profile = type("P", (), {"input_points": _points()})()
+    rep = orch.run(session=None, profile=profile, base_url="http://x")
+    assert rep.order_trace, "order_trace 가 비어있음"
+    assert all("at_scan" in t and "vuln" in t for t in rep.order_trace)
+    assert rep.order_trace[0]["at_scan"] >= 1
+
+
 # --- 오케스트레이터가 계획 순서를 따르는지 (예산 내 우선순위 실행) ----------
 
 class _RecordingDetector:

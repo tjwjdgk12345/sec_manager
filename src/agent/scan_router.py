@@ -24,7 +24,13 @@ _SYSTEM = (
     "예산 안에서 취약 가능성이 높은 순서로 **스캔 우선순위**와 각 지점에 돌릴 **탐지기**를 "
     "정한다. 사용 가능한 탐지기 중에서만 고른다. 반드시 아래 JSON 하나만 출력:\n"
     '{"plan": [{"index": <입력지점 번호>, "detectors": ["sqli"], "reason": "<짧은 이유>"}, ...]}\n'
-    "우선순위가 높은 것부터 배열 앞에 둔다. 가능성이 낮으면 뒤로 미루되 임의로 빼지 마라."
+    "우선순위가 높은 것부터 배열 앞에 둔다. 가능성이 낮으면 뒤로 미루되 임의로 빼지 마라.\n"
+    "판단 힌트(참고용, 절대규칙 아님): \n"
+    "- 인증/자격 필드(email, password, user, login, token, auth)는 SQLi 인증우회 가능성 높음.\n"
+    "- 검색/필터 param(q, query, search, name, keyword, filter)은 SQLi·XSS 반영 가능성 높음.\n"
+    "- 객체 id/참조(id, *_id, path_id, basket, order, user)는 IDOR 가능성 높음.\n"
+    "- observed 값이 숫자면 숫자컨텍스트 주입, 문자열이면 문자열/LIKE 컨텍스트로 가늠.\n"
+    "- param 이 비었거나(순수 엔드포인트), 정적자원/추적성 경로로 보이면 우선순위를 뒤로."
 )
 
 
@@ -104,12 +110,9 @@ class LLMScanRouter:
         return ordered or deterministic
 
     def _ask(self, input_points: list[Any], detector_names: list[str]) -> list[dict] | None:
-        lines = []
-        for i, ip in enumerate(input_points):
-            lines.append(f"  [{i}] kind={ip.kind} {ip.location} param={ip.param} "
-                         f"hint={ip.vuln_hint}")
         user = ("사용 가능한 탐지기: " + ", ".join(detector_names) + "\n"
-                "입력 지점:\n" + "\n".join(lines) + "\n스캔 계획을 JSON 으로 내라.")
+                "입력 지점:\n" + _format_points(input_points) +
+                "\n스캔 계획을 JSON 으로 내라.")
         try:
             result = self.client.chat(
                 [{"role": "system", "content": _SYSTEM},
@@ -121,6 +124,33 @@ class LLMScanRouter:
         if not data or not isinstance(data.get("plan"), list):
             return None
         return data["plan"]
+
+
+def _format_points(input_points: list[Any]) -> str:
+    """입력 지점을 LLM 라우팅용으로 요약 — 단순 kind/param 을 넘어 '상황 신호'를 싣는다.
+
+    method/관찰값(example_value)/본문 필드/출처(source)를 함께 줘서, LLM 이 '이 param 이
+    숫자 id 라 IDOR·숫자SQLi', '검색 q 라 LIKE SQLi·XSS' 처럼 상황 인지로 우선순위를
+    매기게 한다. (라우팅=탐색 전략. 판정은 여전히 결정론 게이트 몫.)
+    """
+    lines = []
+    for i, ip in enumerate(input_points):
+        extras = []
+        if getattr(ip, "method", None) and ip.method != "GET":
+            extras.append(f"method={ip.method}")
+        ev = getattr(ip, "example_value", None)
+        if ev not in (None, ""):
+            extras.append(f"observed={str(ev)[:40]!r}")
+        be = getattr(ip, "body_example", None)
+        if be:
+            extras.append(f"body_fields={list(be)[:6]}")
+        src = getattr(ip, "source", "")
+        if src:
+            extras.append(f"src={src[:40]}")
+        tail = ("  " + " ".join(extras)) if extras else ""
+        lines.append(f"  [{i}] kind={ip.kind} {ip.location} param={ip.param or '(none)'} "
+                     f"hint={ip.vuln_hint}{tail}")
+    return "\n".join(lines)
 
 
 def _hint_detectors(ip: Any, detector_names: list[str]) -> list[str]:

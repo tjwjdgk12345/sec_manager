@@ -36,6 +36,9 @@ class ScanReport:
     skipped: list[dict[str, Any]] = field(default_factory=list)  # 건너뛴 대상+사유
     stopped_reason: str = "completed"   # completed | time_limit | scan_limit
     elapsed_s: float = 0.0
+    # 라우팅 효율 측정용: 각 finding 이 '몇 번째 스캔'에 발견됐는지(= 우선순위 품질).
+    # LLM 라우터 vs 결정론 순서를 '실 취약점 선점 속도'로 A/B 비교할 수 있게 한다.
+    order_trace: list[dict[str, Any]] = field(default_factory=list)
 
     def vulnerable(self) -> list[Finding]:
         return [f for f in self.findings if f.confidence >= 0.5]
@@ -189,6 +192,10 @@ class ScanOrchestrator:
                 for f in found:
                     if f.signal != "error":
                         report.findings.append(f)
+                        report.order_trace.append(
+                            {"at_scan": report.scans_run, "vuln": f.vuln_type,
+                             "signal": f.signal, "param": ip.param,
+                             "where": f.location.get("url", ip.location)})
                         self._maybe_exploit(f, session)
                         self._log(f"        → {f.summary_line()}")
 
