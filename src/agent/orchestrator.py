@@ -75,7 +75,6 @@ class ScanOrchestrator:
         run_exploit: bool = False,
         delay: float = 0.0,
         verbose: bool = True,
-        combined: Any = None,
         stored_xss_detector: Any = None,
         body_idor_detector: Any = None,
         stored_xss_targets: list[Any] | None = None,
@@ -92,9 +91,6 @@ class ScanOrchestrator:
         실행이던 IDOR 를 통합한 것.
         run_exploit: 확인된 SQLi finding 에 완성형 UNION 익스플로잇을 실측해 붙인다.
         delay: 요청 간 간격(젠틀 모드, 익스플로잇에 전달).
-        combined: CombinedScanner(선택). 주어지면 per-target 을 B(스킬 에이전트+검증
-        게이트)→A(기법 레지스트리) 결합 경로로 돌린다(모든 타깃이 LLM 조사+결정론 확정+
-        완성형). 없으면 기존 결정론 전용 경로(빠름). 7B 가 느리므로 '결합 모드'는 선택.
         """
         self.detectors = detectors
         self.budget = budget or Budget()
@@ -104,7 +100,6 @@ class ScanOrchestrator:
         self.run_exploit = run_exploit
         self.delay = delay
         self.verbose = verbose
-        self.combined = combined
         self.stored_xss_detector = stored_xss_detector
         self.body_idor_detector = body_idor_detector
         self.stored_xss_targets = stored_xss_targets or []
@@ -191,9 +186,6 @@ class ScanOrchestrator:
                     f"[스캔] {vt} ← [{ip.kind}] {ip.location} param={ip.param}"
                 )
                 report.scans_run += 1
-                if self.combined is not None:
-                    self._scan_combined(vt, target, session, report)
-                    continue
                 found = self.detectors[vt].run(session, target)
                 for f in found:
                     if f.signal == SIGNAL_NEAR_MISS:
@@ -312,30 +304,9 @@ class ScanOrchestrator:
             except Exception:  # noqa: BLE001 - 타깃 로그인 실패가 스캔을 막지 않도록
                 pass
 
-    def _scan_combined(self, vt: str, target: Any, session: Any,
-                       report: ScanReport) -> None:
-        """결합 모드: B(스킬 에이전트+게이트)→A(완성형). confirmed 지점만 완성형 승격."""
-        from ..skillagent.agent import build_task
-        try:
-            res = self.combined.scan(vt, target, build_task(vt, target),
-                                     session=session, delay=self.delay)
-        except ValueError as exc:  # 예: 지원 안 되는 스킬 / xss 세션 필요
-            report.skipped.append({"input": getattr(target, "url", ""),
-                                   "param": getattr(target, "param", ""),
-                                   "reason": str(exc)[:120]})
-            return
-        if res.finding is not None:
-            report.findings.append(res.finding)
-            tag = res.verdict + (f"→{res.technique}" if res.exploited else "")
-            self._log(f"        → [{tag}] {res.finding.summary_line()}")
-
     def _run_idor(self, ip: Any, base_url: str, report: ScanReport,
                   session: Any = None) -> None:
-        """path_id 입력 지점 + 두 인증 컨텍스트로 IDORTarget 을 구성해 IDOR 검사.
-
-        결합 모드(self.combined)면 scan_idor(B 조사 + 결정론 교차확인 + 완성형)로,
-        아니면 결정론 IDORDetector 직접.
-        """
+        """path_id 입력 지점 + 두 인증 컨텍스트로 IDORTarget 을 구성해 IDOR 검사."""
         from ..detectors.idor import IDORTarget
         a, b = self.auth_contexts[0], self.auth_contexts[1]
         url_template = base_url.rstrip("/") + ip.location  # 예: .../rest/basket/{id}
@@ -348,14 +319,6 @@ class ScanOrchestrator:
         )
         self._log(f"[스캔] idor ← [path_id] {ip.location} (A={a.owned_id}, B={b.owned_id})")
         report.scans_run += 1
-        if self.combined is not None:
-            task = f"공격자(A) 자격으로 피해자(B) 객체(id={b.owned_id}) 교차 접근 가능한지 조사"
-            res = self.combined.scan_idor(target, task, session=session, delay=self.delay)
-            if res.finding is not None:
-                report.findings.append(res.finding)
-                tag = res.verdict + (f"→{res.technique}" if res.exploited else "")
-                self._log(f"        → [{tag}] {res.finding.summary_line()}")
-            return
         found = self.idor_detector.run(None, target)
         for f in found:
             if f.signal != "error":

@@ -6,8 +6,8 @@
 예:
   # 로컬 테스트 서버 (자체 포함)
   python examples/full_scan.py --exploit
-  # 결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 레지스트리)로 (LLM, 느림)
-  python examples/full_scan.py --combined
+  # 하이브리드 멀티에이전트 모드 (LLM 운전 + 결정론 측정, 느림)
+  python examples/full_scan.py --guided
   # 실제 Juice Shop (젠틀) — IDOR 는 테스트 계정 2개 필요
   python examples/full_scan.py --url http://localhost:3000 --spa --headless \\
       --exercise-forms --exploit --delay 0.3 \\
@@ -91,10 +91,7 @@ def main() -> None:
                     "측정 신호 기준(0 FP). v1: SQLi(query/json_body).")
     ap.add_argument("--guided-max", type=int, default=12,
                     help="하이브리드 모드에서 전문가를 돌릴 입력점 상한(실 주입면 우선, 비용 보호)")
-    ap.add_argument("--combined", action="store_true",
-                    help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
-                    "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
-    ap.add_argument("--model", default="qwen2.5:7b", help="결합 모드 LLM 모델")
+    ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
     ap.add_argument("--body-idor", action="store_true",
@@ -203,13 +200,6 @@ def main() -> None:
             from src.agent.scan_router import LLMScanRouter
             router = LLMScanRouter(verbose=True)
         stages.append({"name": "라우팅", "detail": "LLM 라우터" if router else "vuln_hint 결정론"})
-        combined = None
-        if args.combined:
-            from src.combined.pipeline import CombinedScanner
-            from src.skillagent.agent import SkillAgent
-            combined = CombinedScanner(
-                agent=SkillAgent(model=args.model, max_steps=6, time_limit_s=120),
-                client=None, verbose=True)
         # 쓰기 표면 단계 대상 구성(저장형 XSS · 본문 IDOR) — recon 자동 + spec
         stored_det = body_det = None
         stored_targets: list = []
@@ -247,15 +237,13 @@ def main() -> None:
                            "detail": f"확정 {len(g_find)}, 검토 {len(g_near)}, 안전 {cres.safe}"})
             _lap("하이브리드 멀티에이전트")
         else:
-            mode = "결합(B→게이트→A)" if combined else "결정론"
-            _hr(f"[3/7] 오케스트레이션 [{mode}] — 탐지(XSS/SQLi) + IDOR + 저장형XSS/본문IDOR + 완성형")
+            _hr("[3/7] 오케스트레이션 [결정론] — 탐지(XSS/SQLi) + IDOR + 저장형XSS/본문IDOR + 완성형")
             orch = ScanOrchestrator(
                 detectors={"xss": XSSDetector(),
                            "sqli": SQLiDetector(delay=args.delay, payload_advisor=payload_advisor)},
                 budget=Budget(time_limit_s=600, max_scans=200), router=router,
                 idor_detector=IDORDetector() if len(auth) >= 2 else None,
                 auth_contexts=auth, run_exploit=args.exploit, delay=args.delay, verbose=True,
-                combined=combined,
                 stored_xss_detector=stored_det, body_idor_detector=body_det,
                 stored_xss_targets=stored_targets, body_idor_targets=body_targets,
                 login_as=[e.strip() for e in args.login_as.split(",")] if args.login_as else None,

@@ -17,13 +17,9 @@ Thumbs.db
 .idea/
 .vscode/
 
-# 생성되는 사이트 프로파일 (예제 산출물)
-reports/*.json
+# 생성되는 스캔 산출물 (리포트·프로파일 — full_scan 이 자동 생성)
+reports/
 
 # 멘토 코드 저장소에 올리지 않는 내부 문서 (로컬/보고서 저장소에만 유지)
 docs/demo-guide.md
 PROJECT_PLAN.md
-reports/report.md
-
-# Gemini API 키 (절대 커밋 금지)
-.gemini_key

@@ -6,24 +6,37 @@
 > 취약점 판단 기준은 [docs/vuln-scenarios.md](docs/vuln-scenarios.md) 참고.
 > **모든 자동 요청/브라우저 조작·로그인·폼 제출은 인가된 테스트 사이트에만 수행한다.**
 
+## 핵심 설계 — "LLM 은 탐색·판단, 결정론은 측정·확정"
+- **결정론(백본)**: 정찰·탐지·재측정·확정·리포트의 뼈대. 기계적 루프 관리와 "확정"은 전부 결정론.
+- **LLM(초점 판정)**: 어떤 입력점을 공략할지·다음 프로브·멈출 시점을 단발(single-shot) 판단.
+- **0 오탐 불변**: '확정(CONFIRMED)'은 **실측 신호**가 있을 때만 — 기준엔 없던 db_error,
+  재현된 SLEEP, 브라우저에서 실제 실행(executed), 교차 접근 성공. LLM 은 신호를 상상할 수 없다.
+  LLM 이 취약을 주장해도 신호가 없으면 확정이 아니라 **near-miss(검토 필요)** 로 격리한다.
+
 ## 파이프라인 개요
 ```
 정찰(recon) ──► 탐지(detect) ──► 통합/우선순위(triage) ──► 검증(verify) ──► 보고서(report)
    │                │                                          │
-   │                ├─ XSS(반사형/저장형) · SQLi · IDOR         └─ 재현 실패 시 검색/휴리스틱
-   │                │                                             으로 대체 페이로드 재시도
+   │                ├─ XSS(반사형/저장형) · SQLi · IDOR         └─ 재현 실패 시 near-miss 로
+   │                │                                             격리(확정 아님, 0 FP 보존)
    ├─ PageExplorer(링크/폼/입력)
    ├─ NetworkCollector(CDP: API 경로·JSON 본문 파라미터)
    ├─ 능동 크롤(FormExerciser): 로그인/검색 폼을 테스트값으로 제출해 숨은 POST API 발견
-   └─ 입력 지점 9종: query · form · api_param · json_body · path_id ·
-                      header · cookie · file_upload · websocket
+   └─ 입력 지점 10종: query · form · api_param · json_body · form_body ·
+                      path_id · header · cookie · file_upload · websocket
 ```
+
+### 두 가지 스캔 모드
+- **결정론 스캔(기본)**: 정찰→탐지기(XSS/SQLi/IDOR)→완성형 익스플로잇→검증→리포트. 빠름.
+  LLM 조언층(opt-in)으로 표면 발견·내비·페이로드 변이·리포트 자문을 덧댈 수 있다(확정은 결정론 유지).
+- **하이브리드 멀티에이전트(`--guided`)**: 입력점을 전문가 에이전트(GuidedAgent)로 돌린다.
+  LLM 이 운전(프로브 선택·판정), 결정론이 떠받침(중복 차단·최소 증거·예산·측정/재측정).
+  전문가끼리 교차공유(예: SQLi UNION 덤프로 얻은 이메일 → 타깃 로그인 우회). 느리지만 설계 충실.
 
 ## 요구 사항
 - Windows 네이티브, Python 3.11+
 - Google Chrome (ChromeDriver는 Selenium Manager가 자동 관리)
-- (선택) 로컬 LLM [Ollama](https://ollama.com) — 능동 크롤 LLM 조언층 / 멀티에이전트용
-- (선택) Gemini API 키 — 검색 기반 PoC/재시도용 (env `GEMINI_API_KEY` 또는 루트 `.gemini_key`, **커밋 금지**)
+- (선택) 로컬 LLM [Ollama](https://ollama.com) + `qwen2.5:7b` — LLM 조언층 / 하이브리드 멀티에이전트용
 
 ## 설치
 ```bash
@@ -36,91 +49,126 @@ pip install -r requirements.txt
 ollama pull qwen2.5:7b      # 도구 호출(tool calling) 지원 모델
 ```
 
+## 통합 스캔 (한 명령 — `examples/full_scan.py`)
+정찰→(LLM 라우팅)→탐지→IDOR→완성형 익스플로잇→통합→검증→리포트(Markdown+HTML)를 한 흐름으로.
+```bash
+# 로컬 테스트 서버 (자체 포함) — 결정론 스캔 + 완성형 익스플로잇
+.venv\Scripts\python examples\full_scan.py --exploit
+
+# 하이브리드 멀티에이전트(LLM 운전 + 결정론 측정) — Ollama 필요, 느림
+.venv\Scripts\python examples\full_scan.py --guided
+
+# 실제 OWASP Juice Shop (localhost:3000, 젠틀) — IDOR 는 테스트 계정 2개 필요
+.venv\Scripts\python examples\full_scan.py --url http://localhost:3000 --spa --headless ^
+    --exercise-forms --exploit ^
+    --accounts "<EMAIL1>:<PW1>,<EMAIL2>:<PW2>" --idor-paths "/rest/basket/{id}"
+```
+주요 플래그: `--guided`(하이브리드) · `--exploit`(완성형 UNION 익스플로잇 실측 부착) ·
+`--exercise-forms`(능동 크롤) · `--llm-route`/`--llm-report`/`--llm-triage`(LLM 조언층) ·
+`--accounts`/`--idor-paths`(IDOR) · `--spa`(해시 라우팅) · `--delay`(젠틀).
+
 ## 테스트 (가장 빠른 검증 — 준비물 없이 오프라인)
 각 테스트는 로컬 취약/안전 서버(`examples/vuln_test_server.py`)를 자동으로 띄워
 **실제 탐지까지 수행**하고, 취약은 탐지·안전은 오탐 없음을 검사한다.
 ```bash
 .venv\Scripts\python tests\test_pipeline.py        # 정찰→탐지→통합→검증→보고서 (4)
-.venv\Scripts\python tests\test_form_exerciser.py  # 능동 크롤 하이브리드 안전 결정 (8)
-.venv\Scripts\python tests\test_idor_auto.py       # 자동 로그인→토큰→IDOR 자동 (3)
-.venv\Scripts\python tests\test_stored_xss.py      # 저장형 XSS 쓰기→조회 실행 (2)
-.venv\Scripts\python tests\test_remediation.py     # 검색/휴리스틱 재시도 복구 (4)
+.venv\Scripts\python tests\test_form_exerciser.py  # 능동 크롤 하이브리드 안전 결정 (14)
+.venv\Scripts\python tests\test_idor_auto.py       # 자동 로그인→토큰→IDOR 자동 (4)
+.venv\Scripts\python tests\test_guided_sqli.py     # 하이브리드 전문가(SQLi) 0 FP (7)
+.venv\Scripts\python tests\test_cross_share.py     # 전문가 교차공유 체인 (3)
+.venv\Scripts\python tests\test_time_reconfirm.py  # time-based 재확인(스파이크 오판 차단) (5)
 ```
-pytest 가 있으면: `.venv\Scripts\python -m pytest tests/`
+전체 스위트(32개 파일)는 `for %f in (tests\test_*.py) do .venv\Scripts\python %f` 또는
+pytest 가 있으면 `.venv\Scripts\python -m pytest tests/`.
 
-## 데모 (탐지 과정 보기 — 로컬 서버 자동 기동)
+## 개별 데모 (탐지 과정 보기 — 로컬 서버 자동 기동)
 ```bash
-# 정찰→탐지기 자동 선택(XSS+SQLi)→스캔→리포트
-.venv\Scripts\python examples\scan_orchestrator_demo.py --headless
-#   --exercise-forms : 능동 크롤(로그인/검색 폼 제출로 숨은 POST API 발견)
-#   --llm-crawl      : 능동 크롤에 LLM 조언층(제출 판단=LLM, 파괴적 액션 거부=결정론)
-
-.venv\Scripts\python examples\idor_auto_demo.py          # 자동 로그인→토큰 추출→IDOR 자동 검사
-.venv\Scripts\python examples\stored_xss_demo.py --headless  # 저장형 XSS (쓰기→조회 실행)
-.venv\Scripts\python examples\remediation_demo.py        # 재현 실패→검색/휴리스틱 재시도 복구
-.venv\Scripts\python examples\exploit_demo.py            # 근거 있는 UNION 익스플로잇(테이블 실측 추출)
-#   exploit_demo --url <대상> --delay 0.3 : 외부 대상(Juice Shop 등) 젠틀하게 겨냥
-.venv\Scripts\python examples\verify_report_demo.py --headless  # 탐지→검증→Markdown 보고서
-
-# 개별 탐지기
-.venv\Scripts\python examples\xss_detect_demo.py --headless
-.venv\Scripts\python examples\sqli_detect_demo.py
-.venv\Scripts\python examples\idor_detect_demo.py
-
-# (선택) Gemini PoC — 키 필요
-.venv\Scripts\python examples\llm_poc_demo.py
-# (선택) 멀티에이전트 전문가(실험) — Ollama 필요
-.venv\Scripts\python examples\multiagent_demo.py
+.venv\Scripts\python examples\scan_orchestrator_demo.py --headless  # 정찰→탐지기 자동선택→스캔→리포트
+.venv\Scripts\python examples\idor_auto_demo.py                     # 자동 로그인→토큰→IDOR
+.venv\Scripts\python examples\stored_xss_demo.py --headless         # 저장형 XSS(쓰기→조회 실행)
+.venv\Scripts\python examples\exploit_demo.py                       # 근거 있는 UNION 익스플로잇(실측 추출)
+.venv\Scripts\python examples\verify_report_demo.py --headless      # 탐지→검증→Markdown 보고서
+.venv\Scripts\python examples\multiagent_demo.py                    # 멀티에이전트 전문가(Ollama 필요)
+# 개별 탐지기: xss_detect_demo.py · sqli_detect_demo.py · idor_detect_demo.py
 ```
 
-## 실제 대상 (OWASP Juice Shop, localhost:3000 기동 상태)
-```bash
-# GET 공격면(검색 SQLi 등) — SPA 해시 라우팅 크롤
-.venv\Scripts\python examples\scan_orchestrator_demo.py --url http://localhost:3000 --spa --headless
+## OWASP Juice Shop (v20.3.0) 실측 커버리지
+우리 스코프(SQLi·XSS·IDOR)에서 Juice Shop 공식 챌린지는 **20개**(SQLi 7 · XSS 9 · IDOR 4).
+이를 소스 코드의 **실제 취약 sink(근본 결함)** 로 접어 보면 — 아래는 v20.3.0 소스 + 라이브 실측
+교차확인 결과다. "챌린지로 판단"은 Juice Shop 코드의 `vuln-code-snippet` 주석이 sink↔챌린지를
+명시하기 때문.
 
-# 로그인 SQLi(JSON 본문) 자동 발견까지 — 능동 크롤 LLM 조언층
-.venv\Scripts\python examples\scan_orchestrator_demo.py --url "http://localhost:3000/#/login" --spa --headless --llm-crawl
-```
-IDOR(예: `/rest/basket/{id}`)은 테스트 계정 2개로 `src/recon/auth.py`의 로그인→토큰 추출을
-거쳐 자동 구성한다(계정은 사용자가 제공).
+| 클래스 | 근본 sink (코드 위치) | 매핑 챌린지(key) | 실제 실행? | 우리 |
+|---|---|---|---|---|
+| SQLi | `routes/login.ts` 생SQL(email) | loginAdmin · loginBender · loginJim · ephemeralAccountant | 실행됨 | ✅ 3/4 |
+| SQLi | `routes/search.ts` 생SQL(q) | dbSchema · unionSqlInjection · christmasSpecial | 실행됨 | ✅ 2/3 |
+| XSS | `search-result.component.ts:146` bypassST(쿼리파라미터) | localXss(DOM) · xssBonus | **실행됨**(클라이언트 전용, 서버 새니타이즈 없음) | ✅ |
+| XSS | `models/product.ts` description 세터 | restfulXss | ❌ **실행 안 됨** — solveIf 는 날것 매직스트링, 저장 전 `sanitizeSecure`(라이브 실측: iframe/img/svg→제거) | ✅ 거부=정답(0FP) |
+| XSS | `routes/saveLoginIp.ts` lastLoginIp | httpHeaderXss | ❌ **실행 안 됨** — 동일 패턴(solveIf 날것 매직 + 저장 전 `sanitizeSecure`) | ✅ 거부=정답(0FP) |
+| XSS | `routes/trackOrder.ts` orderId | reflectedXss | ❌ **실행 안 됨** — solveIf 날것 매직, 렌더 이스케이프 | ✅ 거부=정답(0FP) |
+| XSS | feedback comment `sanitizeSecure` | Server/Client-side XSS Protection | ⚠️ 진짜지만 **새니타이저 우회 + 캡차** (고난도) | ❌ |
+| IDOR | `routes/basket.ts:18` 소유자 검사 없음 | basketAccess(View Basket) | 접근됨 | ✅ |
+| IDOR | `routes/updateProductReviews.ts:16` 본문 author | forgedReview | 접근됨 | ✅ |
+| IDOR | `routes/basketItems.ts:42` 첫/끝 BasketId 우회 | basketManipulate | 접근됨(중복 파라미터) | ❌ |
+| IDOR | feedback POST 본문 UserId | forgedFeedback | 게이트(캡차) | ❌ |
+
+**정확한 숫자** (핵심: "실행/접근되는 진짜 취약점"만 분모에 넣는다 — 0 오탐 규율)
+- restful·header·reflected XSS 는 v20.3.0 에선 **실제 실행되는 취약점이 아니다.** 서버가 저장 전
+  `sanitizeSecure`(재귀 sanitize-html)로 페이로드를 제거하고, "챌린지 배지"만 날것 매직스트링
+  제출로 켜진다(라이브 교차확인: 상품 description 에 iframe/img/svg → 빈 문자열로 저장). 우리
+  executed 오라클이 이를 **확정 거부하는 것이 정확한 0-FP 동작**(reflected 거부와 동일 이유).
+- 그래서 **쉽게 도달 가능한 "진짜" 근본 결함 ≈ 6개**: SQLi 2(login·search) · XSS 1(DOM) ·
+  IDOR 3(basket read·review forge·basket manipulate).
+- **우리가 실증한 것 = 5개**: login SQLi · search SQLi · DOM XSS · 바스켓 IDOR · Forged Review.
+  (챌린지 단위로는 9개: loginAdmin/Bender/Jim · dbSchema · unionSqlInjection · localXss · xssBonus ·
+  basketAccess · forgedReview — 전부 오탐 0.)
+- **쉬운 미탐 = 1개뿐**: Manipulate Basket(중복 BasketId 파라미터 오염 쓰기 IDOR). XSS 쪽 "미탐"은
+  대부분 **애초에 실행 안 되는 배지**(위 참고)라 우리 거부가 맞고, 유일한 진짜 XSS 미탐(Server-side
+  XSS Protection)은 **sanitizeSecure 우회 + 캡차**라 설계상 고난도.
+- **게이트/범위 밖(제외)**: Forged Feedback(캡차), persisted/Client-side XSS(새니타이저 우회·검증 우회),
+  CSP/Video XSS(특수·체이닝), NoSQL·SSTi·Admin·CSRF·SSRF 등.
 
 ## 디렉터리 구조
 ```
 src/
-  llm/client.py        LLM 추상화(OllamaClient) + 도구 호출
-  llm/gemini.py        Gemini 클라이언트(+Google Search 그라운딩) — PoC/재시도용
-  agent/loop.py        LLM 도구 호출 루프(호출·시간 상한, --trace)
-  agent/orchestrator.py 스캔 오케스트레이터(vuln_hint로 탐지기 선택 + budget)
-  agents/              멀티에이전트 전문가(실험): XSS/SQLi/IDOR 전문가 + supervisor
-  browser/session.py   Selenium 세션: 접속/로그인/쿠키, CDP 로그 활성화
-  browser/explorer.py  PageExplorer: 동일 호스트 링크/폼/입력 탐색(중복방지·깊이제어)
-  browser/network.py   NetworkCollector: CDP 로그→API 경로/쿼리·JSON 본문 파라미터
-  recon/profile.py     WebProfile 결합 + InputPoint(공격 표면 5종) + ReconRunner
+  llm/client.py          LLM 추상화(OllamaClient, qwen) + 도구 호출
+  agent/loop.py          LLM 도구 호출 루프(호출·시간 상한, --trace)
+  agent/orchestrator.py  스캔 오케스트레이터(vuln_hint로 탐지기 선택 + budget + near-miss 격리)
+  agent/scan_router.py   LLM 스캔 라우터(우선순위 제안, 결정론 게이트가 유효성 보장) — opt-in
+  agent/surface·nav·payload·report_advisor, triage_advisor
+                         LLM 조언층(표면 발견·내비·페이로드 변이·리포트·FN 트리아지) — 전부 opt-in
+  agents/guided.py       GuidedAgent: 범용 하이브리드 드라이버(결정론 루프 + 초점 LLM 판정)
+  agents/guided_specs.py vuln 별 스펙(sqli/xss/idor: 측정 액션 + 확정 신호 + 가드)
+  agents/guided_runner.py full_scan 배선(profile→전문가→Finding) + 교차공유(cross_share)
+  agents/coordinator.py  멀티에이전트 코디네이터(입력점→전문가 라우팅 + 티어 집계 + SharedState)
+  agents/experts.py, expert_tools.py, supervisor.py  전문가 프롬프트·도구·슈퍼바이저(실험)
+  browser/session.py     Selenium 세션: 접속/로그인/쿠키, CDP 로그 활성화
+  browser/explorer.py    PageExplorer: 동일 호스트 링크/폼/입력 탐색(중복방지·깊이제어)
+  browser/network.py     NetworkCollector: CDP 로그→API 경로/쿼리·JSON 본문 파라미터
+  recon/profile.py       WebProfile 결합 + InputPoint(공격 표면 10종) + ReconRunner
   recon/form_exercise.py 능동 크롤 FormExerciser(로그인/검색 폼 제출, 결정론 안전 게이트)
   recon/form_advisor.py  능동 크롤 LLM 조언층(제안, 파괴적 액션은 결정론이 거부)
-  recon/auth.py        AuthHarness: 테스트 계정 로그인→토큰/소유 id 추출→IDOR 자동 구성
-  core/finding.py      Finding/Evidence — 탐지·검증 공유 결과 스키마
-  core/triage.py       결과 통합·중복제거 + PoC 우선순위화
-  core/urls.py         fragment-aware URL 헬퍼(SPA 해시 라우트 쿼리)
-  detectors/base.py    Detector 인터페이스 + InjectionTarget(query/form/json_body)
-  detectors/xss.py     반사형 XSS(DOM 파싱/스크립트 실행 판정)
-  detectors/stored_xss.py 저장형 XSS(쓰기 저장→별도 조회 페이지 실행 확인)
-  detectors/sqli.py    SQLi(오류/불리언/시간 + 조건 다양화·우회, JSON 본문 주입)
-  detectors/idor.py    IDOR(두 계정 교차 접근 비교, 쿠키/베어러 헤더)
-  verify/verifier.py   Verifier — 공격 재현해 성공 확정
-  verify/remediation.py 검색/휴리스틱 재시도(재현 실패 시 대체 페이로드로 재실행)
-  verify/exploit.py    근거 있는 익스플로잇 빌더(UNION 컬럼수/테이블 실측 추출,
-                       컨텍스트 자동탐색, json_body, 블라인드 불리언 추출, delay)
-  verify/poc.py        결정적 PoC 구성·실행(PoCRetriever/Generator/Runner)
-  verify/llm_poc.py    Gemini 기반 풍부한 PoC 초안(증거 기반, 사람 검토용)
-  verify/report.py     ReportGenerator — Markdown 보고서 자동생성
-examples/              실행 데모 + 로컬 취약 테스트 서버(vuln_test_server.py)
-tests/                 통합/단위 테스트(로컬 서버 자동 기동)
-docs/                  취약점 시나리오·판단 기준
+  recon/js_analyzer.py   JS 번들 정적 분석(트리거 없이 공격 표면 확장)
+  recon/write_surface.py, object_write.py, spa_search.py  쓰기 표면·객체 쓰기·SPA 검색 하베스터
+  recon/auth.py          AuthHarness: 테스트 계정 로그인→토큰/소유 id 추출→IDOR 자동 구성
+  core/finding.py        Finding/Evidence — 탐지·검증 공유 결과 스키마(near-miss 신호 포함)
+  core/triage.py         결과 통합·중복제거 + PoC 우선순위화
+  core/urls.py           fragment-aware URL 헬퍼(SPA 해시 라우트 쿼리)
+  detectors/xss.py, xss_oracle.py, stored_xss.py  반사·저장형 XSS + 실행 오라클(executed 확정)
+  detectors/sqli.py, sqli_payloads.py  SQLi(오류/불리언/time-based 재확인, 조건 다양화·우회, 10종 입력)
+  detectors/idor.py, body_idor.py  IDOR(두 계정 교차 접근) + 본문 소유자-필드 IDOR
+  verify/exploit.py      근거 있는 익스플로잇 빌더(UNION 컬럼수/테이블 실측 추출, 블라인드, 교차공유)
+  verify/verifier.py     Verifier — 공격 재현해 성공 확정
+  verify/poc.py          결정적 PoC 구성·실행(PoCRetriever/Generator/Runner)
+  verify/report.py, html_report.py  Markdown + 시각 HTML 보고서 자동생성
+examples/                실행 데모 + 통합 드라이버(full_scan.py) + 로컬 취약 서버(vuln_test_server.py)
+tests/                   통합/단위 테스트(로컬 서버 자동 기동) — 32개 파일
+docs/                    취약점 시나리오·판단 기준
 ```
 
 ## 안전 원칙
 - 모든 능동 동작(브라우저 조작·로그인·폼 제출·주입)은 **인가된 테스트 대상에만**.
 - 능동 크롤은 **로그인/검색 등 비파괴 폼만** 제출하고, 결제/삭제/주문 등 파괴적 액션은
   결정론 게이트가 **무조건 거부**한다(LLM 판단보다 우선).
-- PoC/재시도는 탐지 때와 동일한 비파괴 페이로드만 사용하며, Gemini 생성물은 사람 검토용 초안이다.
+- PoC/재시도는 탐지 때와 동일한 비파괴 페이로드만 사용한다.
+- '확정'은 실측 신호가 있을 때만 — LLM 은 취약을 **주장**할 수 있어도 **확정**할 수 없다(0 오탐 보존).

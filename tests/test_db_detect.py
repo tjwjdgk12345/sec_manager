@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.core.finding import VULN_SQLI, Evidence, Finding  # noqa: E402
-from src.verify.llm_poc import detect_db_engine  # noqa: E402
+from src.verify.exploit import detect_db_engine  # noqa: E402
 
 
 def _finding(errors):
