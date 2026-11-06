@@ -158,7 +158,8 @@ def _similar(a: str, b: str) -> bool:
     return SequenceMatcher(None, a[:2000], b[:2000]).ratio() >= 0.9
 
 
-def idor_spec(access_fn: AccessFn, attacker_token: Any, victim_token: Any) -> VulnSpec:
+def idor_spec(access_fn: AccessFn, attacker_token: Any, victim_token: Any,
+              object_hint: str = "") -> VulnSpec:
     def access(d: dict) -> dict:
         url = str(d.get("url", ""))
         a = access_fn(url, attacker_token)
@@ -186,7 +187,9 @@ def idor_spec(access_fn: AccessFn, attacker_token: Any, victim_token: Any) -> Vu
                 lines.append(f"  url={o.get('url')!r}: attacker={o.get('attacker_status')} "
                              f"victim={o.get('victim_status')} same_as_victim={o.get('same_as_victim')} "
                              f"public={o.get('public')}{flag}")
-        return "관측(아직 없음 — access 로 시작)" if not lines else "관측:\n" + "\n".join(lines)
+        head = f"대상 객체(피해자 소유 추정): {object_hint}\n" if object_hint else ""
+        return head + ("관측(아직 없음 — access 로 시작)" if not lines
+                       else "관측:\n" + "\n".join(lines))
 
     return VulnSpec("idor", _IDOR_SYS, {"access": access}, _signal_scan, min_ev, fmt,
                     {"access": "url"})

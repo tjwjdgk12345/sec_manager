@@ -234,9 +234,10 @@ def main() -> None:
             from src.agents.guided_runner import run_guided
             from src.llm.client import OllamaClient
             _hr("[3/7] 오케스트레이션 [하이브리드 멀티에이전트] — LLM 운전 + 결정론 측정/가드")
-            g_find, g_near, cres = run_guided(
-                profile, origin, OllamaClient(model=args.model),
-                max_targets=args.guided_max, verbose=True)
+            with BrowserSession(headless=args.headless) as session:   # XSS 전문가용
+                g_find, g_near, cres = run_guided(
+                    profile, origin, OllamaClient(model=args.model),
+                    session=session, auth=auth, max_targets=args.guided_max, verbose=True)
             report = ScanReport(findings=g_find, near_misses=g_near)
             print(f"    하이브리드: 확정 {len(g_find)}, 검토 {len(g_near)}, 안전 {cres.safe}")
             stages.append({"name": "하이브리드 에이전트",
