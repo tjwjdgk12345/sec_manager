@@ -17,6 +17,18 @@ from .guided import GuidedAgent, GuidedResult, VulnSpec
 
 
 @dataclass
+class SharedState:
+    """전문가 간 교차공유 상태 — 한 전문가의 발견을 다른 전문가가 쓴다(오케스트레이터 중재).
+
+    예: SQLi 전문가가 덤프한 이메일/자격증명을 로그인·IDOR 전문가가 소비. 측정으로 얻은
+    사실만 담는다(상상 아님).
+    """
+    emails: set = field(default_factory=set)        # SQLi 덤프 등에서 발견한 사용자 이메일
+    credentials: list = field(default_factory=list)  # (email, secret) 쌍(해시일 수 있음)
+    notes: list = field(default_factory=list)        # 교차공유 로그(리포트/감사용)
+
+
+@dataclass
 class GuidedTarget:
     """전문가에 배정할 대상 — vuln 종류 + 표시 라벨 + (측정이 배선된) spec + 메타(입력점 등)."""
     vuln: str
@@ -30,6 +42,7 @@ class CoordResult:
     confirmed: list = field(default_factory=list)   # [(GuidedTarget, GuidedResult)]
     review: list = field(default_factory=list)      # [(GuidedTarget, GuidedResult)] NEAR_MISS
     safe: int = 0
+    shared: Any = None                              # 교차공유 SharedState(run_guided 가 채움)
 
     def summary(self) -> dict:
         return {"confirmed": len(self.confirmed), "review": len(self.review),

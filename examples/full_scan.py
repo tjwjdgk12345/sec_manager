@@ -240,6 +240,9 @@ def main() -> None:
                     session=session, auth=auth, max_targets=args.guided_max, verbose=True)
             report = ScanReport(findings=g_find, near_misses=g_near)
             print(f"    하이브리드: 확정 {len(g_find)}, 검토 {len(g_near)}, 안전 {cres.safe}")
+            if getattr(cres, "shared", None) and cres.shared.notes:
+                for _n in cres.shared.notes:
+                    print(f"    [교차공유] {_n}")
             stages.append({"name": "하이브리드 에이전트",
                            "detail": f"확정 {len(g_find)}, 검토 {len(g_near)}, 안전 {cres.safe}"})
             _lap("하이브리드 멀티에이전트")

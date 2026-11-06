@@ -21,7 +21,7 @@ from ..core.finding import (SIGNAL_NEAR_MISS, VULN_IDOR, VULN_SQLI, VULN_XSS,
 from ..core.urls import get_query_param, set_query_param
 from ..detectors.base import target_from_input_point
 from ..detectors.sqli import _summarize_response
-from .coordinator import GuidedCoordinator, build_targets
+from .coordinator import GuidedCoordinator, SharedState, build_targets
 from .expert_tools import _observe, _sqli_request, _xss_observe
 from .guided_specs import idor_spec, sqli_spec, xss_spec
 
@@ -109,7 +109,7 @@ _KIND_PRIORITY = {"query": 0, "json_body": 0, "form_body": 1, "api_param": 2,
 
 def run_guided(profile: Any, base_url: str, client: Any, session: Any = None,
                auth: list | None = None, max_steps: int = 6, max_targets: int = 12,
-               verbose: bool = False) -> tuple[list, list, Any]:
+               share: bool = True, verbose: bool = False) -> tuple[list, list, Any]:
     """프로파일 입력점 → 하이브리드 전문가 조사 → (확정 findings, near-miss findings, CoordResult).
 
     멀티스텝 에이전트는 비싸므로 max_targets 로 상한(실 주입면=query/json_body 우선 배정).
@@ -124,7 +124,68 @@ def run_guided(profile: Any, base_url: str, client: Any, session: Any = None,
     res = GuidedCoordinator(client, max_steps=max_steps, verbose=verbose).run(targets)
     findings = [_to_finding(t, r, base_url) for t, r in res.confirmed]
     near = [_to_near_miss(t, r, base_url) for t, r in res.review]
+    # 교차공유: SQLi 전문가 발견(이메일/자격증명) → 로그인 전문가가 소비(그 유저로 로그인 확정)
+    res.shared = SharedState()
+    if share:
+        try:
+            cross_share(findings, res.shared, session=session, verbose=verbose)
+        except Exception as exc:  # noqa: BLE001
+            if verbose:
+                print(f"[교차공유] 건너뜀: {str(exc)[:80]}")
     return findings, near, res
+
+
+def _default_dump(f: Finding, session: Any) -> dict:
+    """확정 SQLi 에서 자격증명/이메일 추출(UNION 덤프 → 이메일 수확)."""
+    from ..verify.exploit import attach_exploit, harvest_emails
+    try:
+        attach_exploit(f, session=session)
+    except Exception:  # noqa: BLE001
+        pass
+    ge = (f.evidence.detail or {}).get("grounded_exploit", {}) or {}
+    sample = str(ge.get("sample", "")) + " " + str(ge.get("extracted", ""))
+    return {"emails": harvest_emails(sample)}
+
+
+def cross_share(findings: list, shared: SharedState, session: Any = None,
+                dump_fn: Any = None, login_fn: Any = None, verbose: bool = False) -> SharedState:
+    """교차공유: 확정 SQLi 가 발견한 이메일/자격증명을 → 로그인 SQLi 전문가가 소비.
+
+    1) 확정 SQLi 에서 이메일 추출(dump_fn) → shared.emails.
+    2) 로그인 SQLi(json_body)에 그 이메일로 타깃 로그인우회 시도(login_fn) → '그 유저로 로그인' 확정.
+    dump_fn/login_fn 은 테스트용 주입 가능(기본은 실제 exploit 함수).
+    """
+    if not findings:
+        return shared
+    if dump_fn is None:
+        dump_fn = lambda f: _default_dump(f, session)  # noqa: E731
+    if login_fn is None:
+        from ..verify.exploit import attach_targeted_auth_bypass
+        login_fn = lambda f, emails: attach_targeted_auth_bypass(f, emails)  # noqa: E731
+
+    sqli = [f for f in findings if f.vuln_type == VULN_SQLI]
+    for f in sqli:                                   # 1) 추출
+        try:
+            shared.emails |= set(dump_fn(f).get("emails", []))
+        except Exception:  # noqa: BLE001
+            pass
+    if shared.emails:
+        if verbose:
+            print(f"[교차공유] SQLi 가 발견한 이메일 {len(shared.emails)}개 → 다른 전문가에 공유")
+        gained = []
+        for f in sqli:                               # 2) 소비(로그인 SQLi 에 타깃 로그인)
+            if (f.location or {}).get("kind") == "json_body":
+                try:
+                    hits = login_fn(f, sorted(shared.emails))
+                except Exception:  # noqa: BLE001
+                    hits = None
+                if hits:
+                    gained += [e for e, _ in hits]
+        if gained:
+            shared.notes.append(f"교차공유: SQLi 덤프 이메일로 로그인 확정 {sorted(set(gained))}")
+            if verbose:
+                print(f"[교차공유] 그 유저로 로그인 확정: {sorted(set(gained))}")
+    return shared
 
 
 def _loc(target: Any, base_url: str) -> dict:
