@@ -136,10 +136,14 @@ def run_guided(profile: Any, base_url: str, client: Any, session: Any = None,
 
 
 def _default_dump(f: Finding, session: Any) -> dict:
-    """확정 SQLi 에서 자격증명/이메일 추출(UNION 덤프 → 이메일 수확)."""
+    """확정 SQLi 에서 자격증명/이메일 추출(UNION 덤프 → 이메일 수확).
+
+    SQLi UNION 덤프는 순수 HTTP(requests) 라 session=None 으로 호출한다 — 브라우저 세션을
+    넘기면 덤프가 비는 문제(실측). session 인자는 호환용으로만 둔다.
+    """
     from ..verify.exploit import attach_exploit, harvest_emails
     try:
-        attach_exploit(f, session=session)
+        attach_exploit(f, session=None)
     except Exception:  # noqa: BLE001
         pass
     ge = (f.evidence.detail or {}).get("grounded_exploit", {}) or {}
@@ -164,11 +168,20 @@ def cross_share(findings: list, shared: SharedState, session: Any = None,
         login_fn = lambda f, emails: attach_targeted_auth_bypass(f, emails)  # noqa: E731
 
     sqli = [f for f in findings if f.vuln_type == VULN_SQLI]
+    if verbose:
+        print(f"[교차공유] 확정 SQLi {len(sqli)}건에서 자격증명/이메일 추출 시도...")
     for f in sqli:                                   # 1) 추출
         try:
-            shared.emails |= set(dump_fn(f).get("emails", []))
-        except Exception:  # noqa: BLE001
-            pass
+            got = set(dump_fn(f).get("emails", []))
+        except Exception as exc:  # noqa: BLE001
+            got = set()
+            if verbose:
+                print(f"[교차공유]   덤프 실패({(f.location or {}).get('url','')}): {str(exc)[:60]}")
+        if verbose and got:
+            print(f"[교차공유]   {(f.location or {}).get('param','')} → 이메일 {sorted(got)}")
+        shared.emails |= got
+    if verbose and not shared.emails:
+        print("[교차공유] 추출된 이메일 없음(덤프가 비었거나 UNION 미반영)")
     if shared.emails:
         if verbose:
             print(f"[교차공유] SQLi 가 발견한 이메일 {len(shared.emails)}개 → 다른 전문가에 공유")
@@ -198,15 +211,23 @@ def _loc(target: Any, base_url: str) -> dict:
 
 def _to_finding(target: Any, r: Any, base_url: str) -> Finding:
     meas = (r.evidence or {}).get("measurements", [])
+    # 신호를 낸 측정(db_error 등)을 증거에 실어 detect_db_engine/완성형 덤프(교차공유)가 작동하게.
+    sig_m = next((m for m in meas if isinstance(m, dict)
+                  and (m.get("signal") or m.get("db_error"))), None) or {}
+    db_err = sig_m.get("db_error")
+    excerpt = (sig_m.get("summary") or r.llm_reason or "")[:200]
+    detail: dict = {"hybrid_agent": True, "llm_reason": r.llm_reason,
+                    "steps": r.steps, "measurements": meas[-3:]}
+    if r.signal and db_err:                         # detect_db_engine 이 엔진을 알게(덤프 전제)
+        detail["signals"] = {r.signal: {"errors": [db_err]}}
     f = Finding(
         vuln_type=_VULN_CONST.get(target.vuln, target.vuln),
         location=_loc(target, base_url),
         signal=r.signal, confidence=0.9,
         evidence=Evidence(
             request=f"하이브리드 에이전트({target.vuln}) — {r.steps}스텝",
-            response_excerpt=(r.llm_reason or "")[:160],
-            detail={"hybrid_agent": True, "llm_reason": r.llm_reason,
-                    "steps": r.steps, "measurements": meas[-3:]}),
+            response_excerpt=excerpt,
+            detail=detail),
         repro_steps=[f"에이전트가 측정 도구로 조사 후 {r.signal} 신호 확정"],
     )
     f.verified = True
