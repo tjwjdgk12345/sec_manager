@@ -142,13 +142,19 @@ def _default_dump(f: Finding, session: Any) -> dict:
     넘기면 덤프가 비는 문제(실측). session 인자는 호환용으로만 둔다.
     """
     from ..verify.exploit import attach_exploit, harvest_emails
-    try:
-        attach_exploit(f, session=None)
-    except Exception:  # noqa: BLE001
-        pass
-    ge = (f.evidence.detail or {}).get("grounded_exploit", {}) or {}
-    sample = str(ge.get("sample", "")) + " " + str(ge.get("extracted", ""))
-    return {"emails": harvest_emails(sample)}
+    # 공유 주스숍은 부하 중 UNION 덤프가 간헐적으로 빈다 → 샘플 비면 몇 번 재시도(플래키 완화).
+    emails: list = []
+    for _ in range(3):
+        try:
+            attach_exploit(f, session=None)
+        except Exception:  # noqa: BLE001
+            pass
+        ge = (f.evidence.detail or {}).get("grounded_exploit", {}) or {}
+        sample = str(ge.get("sample", "")) + " " + str(ge.get("extracted", ""))
+        emails = harvest_emails(sample)
+        if emails:
+            break
+    return {"emails": emails}
 
 
 def cross_share(findings: list, shared: SharedState, session: Any = None,
