@@ -74,7 +74,7 @@ def test_coordinator_aggregates_tiers():
                          {"action": "conclude", "vulnerable": False, "reason": "z"}])
     res = GuidedCoordinator(client).run(targets)
     assert res.summary() == {"confirmed": 1, "review": 1, "safe": 1}, res.summary()
-    assert res.confirmed[0][0] == "a" and res.review[0][0] == "b"
+    assert res.confirmed[0][0].label == "a" and res.review[0][0].label == "b"
 
 
 def main() -> int:

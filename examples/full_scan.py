@@ -85,6 +85,12 @@ def main() -> None:
     ap.add_argument("--llm-triage", action="store_true",
                     help="LLM FN 트리아지(게이트가 버린 near-miss 를 검토해 '검토 필요'로 승격; "
                          "확정은 결정론 전용 유지, 0 FP 보존)")
+    ap.add_argument("--guided", action="store_true",
+                    help="하이브리드 멀티에이전트 모드: 입력점을 전문가(GuidedAgent)로 — LLM 이 "
+                    "운전(프로브 선택·판정), 결정론이 떠받침(중복·최소증거·예산·측정). 확정은 "
+                    "측정 신호 기준(0 FP). v1: SQLi(query/json_body).")
+    ap.add_argument("--guided-max", type=int, default=12,
+                    help="하이브리드 모드에서 전문가를 돌릴 입력점 상한(실 주입면 우선, 비용 보호)")
     ap.add_argument("--combined", action="store_true",
                     help="결합 모드: per-target 을 B(스킬 에이전트+검증 게이트)→A(기법 "
                     "레지스트리) 로 돌린다(LLM 조사+결정론 확정+완성형). 느림(7B).")
@@ -222,23 +228,38 @@ def main() -> None:
                 body_targets = build_body_idor_targets(profile, origin, auth, specs=bi_specs)
             print(f"    쓰기표면 대상: 저장형XSS {len(stored_targets)}, 본문IDOR {len(body_targets)}")
 
-        mode = "결합(B→게이트→A)" if combined else "결정론"
-        _hr(f"[3/7] 오케스트레이션 [{mode}] — 탐지(XSS/SQLi) + IDOR + 저장형XSS/본문IDOR + 완성형")
-        orch = ScanOrchestrator(
-            detectors={"xss": XSSDetector(),
-                       "sqli": SQLiDetector(delay=args.delay, payload_advisor=payload_advisor)},
-            budget=Budget(time_limit_s=600, max_scans=200), router=router,
-            idor_detector=IDORDetector() if len(auth) >= 2 else None,
-            auth_contexts=auth, run_exploit=args.exploit, delay=args.delay, verbose=True,
-            combined=combined,
-            stored_xss_detector=stored_det, body_idor_detector=body_det,
-            stored_xss_targets=stored_targets, body_idor_targets=body_targets,
-            login_as=[e.strip() for e in args.login_as.split(",")] if args.login_as else None,
-        )
-        with BrowserSession(headless=args.headless) as session:
-            report = orch.run(session, profile, origin)
-        _lap("탐지+IDOR+완성형(orchestration)")
-        stages.append({"name": "탐지+IDOR", "detail": f"findings {len(report.findings)}, scans {report.scans_run}"})
+        if args.guided:
+            # 하이브리드 멀티에이전트: LLM 운전(프로브·판정) + 결정론 측정/가드. 확정=측정 신호(0 FP).
+            from src.agent.orchestrator import ScanReport
+            from src.agents.guided_runner import run_guided
+            from src.llm.client import OllamaClient
+            _hr("[3/7] 오케스트레이션 [하이브리드 멀티에이전트] — LLM 운전 + 결정론 측정/가드")
+            g_find, g_near, cres = run_guided(
+                profile, origin, OllamaClient(model=args.model),
+                max_targets=args.guided_max, verbose=True)
+            report = ScanReport(findings=g_find, near_misses=g_near)
+            print(f"    하이브리드: 확정 {len(g_find)}, 검토 {len(g_near)}, 안전 {cres.safe}")
+            stages.append({"name": "하이브리드 에이전트",
+                           "detail": f"확정 {len(g_find)}, 검토 {len(g_near)}, 안전 {cres.safe}"})
+            _lap("하이브리드 멀티에이전트")
+        else:
+            mode = "결합(B→게이트→A)" if combined else "결정론"
+            _hr(f"[3/7] 오케스트레이션 [{mode}] — 탐지(XSS/SQLi) + IDOR + 저장형XSS/본문IDOR + 완성형")
+            orch = ScanOrchestrator(
+                detectors={"xss": XSSDetector(),
+                           "sqli": SQLiDetector(delay=args.delay, payload_advisor=payload_advisor)},
+                budget=Budget(time_limit_s=600, max_scans=200), router=router,
+                idor_detector=IDORDetector() if len(auth) >= 2 else None,
+                auth_contexts=auth, run_exploit=args.exploit, delay=args.delay, verbose=True,
+                combined=combined,
+                stored_xss_detector=stored_det, body_idor_detector=body_det,
+                stored_xss_targets=stored_targets, body_idor_targets=body_targets,
+                login_as=[e.strip() for e in args.login_as.split(",")] if args.login_as else None,
+            )
+            with BrowserSession(headless=args.headless) as session:
+                report = orch.run(session, profile, origin)
+            _lap("탐지+IDOR+완성형(orchestration)")
+            stages.append({"name": "탐지+IDOR", "detail": f"findings {len(report.findings)}, scans {report.scans_run}"})
         stages.append({"name": "익스플로잇",
                        "detail": "완성형 부착" if args.exploit else "생략"})
 

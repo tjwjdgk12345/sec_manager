@@ -18,16 +18,17 @@ from .guided import GuidedAgent, GuidedResult, VulnSpec
 
 @dataclass
 class GuidedTarget:
-    """전문가에 배정할 대상 — vuln 종류 + 표시 라벨 + (측정이 배선된) spec."""
+    """전문가에 배정할 대상 — vuln 종류 + 표시 라벨 + (측정이 배선된) spec + 메타(입력점 등)."""
     vuln: str
     label: str
     spec: VulnSpec
+    meta: Any = None                                # 리포트용 입력점/위치 등(호출측이 채움)
 
 
 @dataclass
 class CoordResult:
-    confirmed: list = field(default_factory=list)   # [(label, GuidedResult)]
-    review: list = field(default_factory=list)      # [(label, GuidedResult)] NEAR_MISS
+    confirmed: list = field(default_factory=list)   # [(GuidedTarget, GuidedResult)]
+    review: list = field(default_factory=list)      # [(GuidedTarget, GuidedResult)] NEAR_MISS
     safe: int = 0
 
     def summary(self) -> dict:
@@ -64,10 +65,10 @@ class GuidedCoordinator:
                 self._log(f"       (전문가 오류, 스킵: {str(exc)[:80]})")
                 continue
             if r.verdict == "CONFIRMED":
-                out.confirmed.append((t.label, r))
+                out.confirmed.append((t, r))
                 self._log(f"       → CONFIRMED [{r.signal}] (LLM주장={r.llm_vulnerable})")
             elif r.verdict == "NEAR_MISS":
-                out.review.append((t.label, r))
+                out.review.append((t, r))
                 self._log(f"       → NEAR_MISS (LLM 취약주장, 측정신호 없음 → 검토)")
             else:
                 out.safe += 1
@@ -95,5 +96,5 @@ def build_targets(input_points: list[Any],
             if spec is None:
                 continue
             label = f"{vuln}:{getattr(ip, 'location', '')}[{getattr(ip, 'param', '')}]"
-            targets.append(GuidedTarget(vuln, label, spec))
+            targets.append(GuidedTarget(vuln, label, spec, meta=ip))
     return targets
