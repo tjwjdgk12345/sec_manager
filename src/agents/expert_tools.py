@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
 from ..agent.tools import ToolRegistry
-from ..detectors.sqli import _DB_ERRORS
+from ..detectors.sqli import _DB_ERRORS, _summarize_response
 
 
 def _url_with_param(url: str, param: str, value: str) -> str:
@@ -52,7 +52,10 @@ def _observe(r, value: str) -> dict[str, Any]:
     hit = next((s for s in _DB_ERRORS if s in low), None)
     return {
         "value": value, "status": r.status_code, "length": len(r.text),
-        "db_error": hit, "body_excerpt": r.text[:120].replace("\n", " "),
+        "db_error": hit,
+        # 정제된 핵심 한 줄 — 에이전트가 raw 본문 대신 신호를 바로 보게(판정 품질↑).
+        "summary": _summarize_response(r.text),
+        "body_excerpt": r.text[:120].replace("\n", " "),
     }
 
 
