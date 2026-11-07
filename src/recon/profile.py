@@ -418,6 +418,8 @@ class ReconRunner:
                          if self.exercise_forms else None)
             spa_routes: list[str] = []  # 하베스터가 발견한 검색 라우트(합성 페이지로 승격)
             spa_seen: set[tuple] = set()  # (프래그먼트 라우트, 파라미터) — 같은 뷰 중복 방지
+            search_backends: set = set()  # (path, param) — 마커로 인과 상관된 검색 백엔드 XHR
+            search_markers: set = set()   # 제출한 검색 마커들(최종 스냅샷 재상관용)
 
             def _after_visit(profile: Any) -> None:
                 # 각 페이지 방문 직후 네트워크 로그를 수집해 크롤과 동기화
@@ -432,11 +434,14 @@ class ReconRunner:
                 # SPA 검색 하베스터: 검색창에 양성 마커 제출 → 생긴 해시 라우트를 수집
                 if self.probe_spa_search and not profile.error:
                     try:
+                        import uuid as _uuid
                         from urllib.parse import urlsplit
 
                         from .spa_search import harvest_search_routes
                         from ..core.urls import query_pairs
-                        for r in harvest_search_routes(session.driver, scope):
+                        marker = "sq" + _uuid.uuid4().hex[:8]
+                        search_markers.add(marker)
+                        for r in harvest_search_routes(session.driver, scope, marker=marker):
                             # 같은 SPA 뷰(프래그먼트 라우트 + 파라미터 집합)는 경로가 달라도
                             # 한 번만 — 중복 라우트 표현을 제거(리포트 품질·부하 절감).
                             route = urlsplit(r).fragment.split("?", 1)[0]
@@ -447,6 +452,17 @@ class ReconRunner:
                             spa_routes.append(r)
                             if self.verbose:
                                 print(f"[SPA검색] 라우트 발견: {r}")
+                        # 백엔드 상관: 검색이 유발한 XHR 을 신선할 때(페이지 이탈 전) 수집하고,
+                        # 제출한 마커가 쿼리 '값'으로 담긴 GET 요청을 '검색 백엔드'로 인과 확정한다.
+                        # (클라이언트 라우트만이 아니라 검색이 때리는 서버 주입면을 타이밍·분류 운에
+                        #  기대지 않고 발견 — 범용: 값을 백엔드로 보내는 어떤 SPA 검색이든.)
+                        # snapshot() 이 내부에서 collect()(버퍼 드레인) 후 레코드를 돌려준다.
+                        for req in collector.snapshot().requests:
+                            if (req.method or "GET").upper() != "GET":
+                                continue
+                            for k, v in query_pairs(req.url):
+                                if v == marker:
+                                    search_backends.add((req.path, k))
                     except Exception:  # noqa: BLE001 - 하베스터 실패가 크롤을 막지 않도록
                         pass
 
@@ -471,6 +487,30 @@ class ReconRunner:
             if self.analyze_js:
                 js_texts = self._fetch_js(session, network, scope)
         profile = build_web_profile(target_url, crawl, network, js_texts=js_texts)
+        # SPA 검색 백엔드(마커로 인과 확정): 검색이 때리는 서버 엔드포인트를 query 공격면으로
+        # 확정 등록한다. api_param(GET)은 target_from_input_point 가 쿼리 주입으로 매핑하므로
+        # SQLi/XSS/IDOR 탐지기가 바로 구동된다. 이미 있으면 건너뜀(중복 방지).
+        # 최종 누적 스냅샷 재상관: 신선 스냅샷이 놓친(느리게 잡힌) 검색 백엔드까지 마커로 회수.
+        if search_markers:
+            from ..core.urls import query_pairs as _qp
+            for req in network.requests:
+                if (req.method or "GET").upper() != "GET":
+                    continue
+                for _k, _v in _qp(req.url):
+                    if _v in search_markers:
+                        search_backends.add((req.path, _k))
+        if search_backends:
+            existing = {p.key() for p in profile.input_points}
+            for path, param in sorted(search_backends):
+                ip = InputPoint(kind="api_param", method="GET", location=path, param=param,
+                                source="spa-search-xhr", vuln_hint=["sqli", "idor", "xss"])
+                if ip.key() not in existing:
+                    profile.input_points.append(ip)
+                    existing.add(ip.key())
+                    if self.verbose:
+                        print(f"[SPA검색-백엔드] query 공격면 신규 등록(상관 발견): GET {path} param={param}")
+                elif self.verbose:
+                    print(f"[SPA검색-백엔드] 백엔드 인과 확정(이미 수집됨): GET {path} param={param}")
         # LLM 표면 자문: 死엔드포인트를 쓰기 입력점으로 승격(과대제안 — 게이트가 확정)
         if self.surface_advisor is not None:
             try:

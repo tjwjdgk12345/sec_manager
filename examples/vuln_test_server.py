@@ -382,7 +382,10 @@ class Handler(BaseHTTPRequestHandler):
                 "window.addEventListener('hashchange',render);"
                 "var box=document.getElementById('q');"
                 "box.addEventListener('keydown',function(e){"
-                "if(e.key==='Enter'){location.hash='/search?q='+encodeURIComponent(box.value);}});"
+                "if(e.key==='Enter'){var v=encodeURIComponent(box.value);"
+                # 클라이언트 라우트(DOM XSS) + 백엔드 검색 XHR(GET /search) 둘 다 — 실제 SPA 검색
+                # (Juice Shop 류)과 동일. 검색 하베스터의 '백엔드 마커 상관' 검증용.
+                "location.hash='/search?q='+v;fetch('/search?q='+v);}});"
                 "render();"
                 "</script></body></html>"
             )
