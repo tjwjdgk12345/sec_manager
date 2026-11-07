@@ -38,6 +38,7 @@ from src.detectors.sqli import SQLiDetector  # noqa: E402
 from src.detectors.xss import XSSDetector  # noqa: E402
 from src.recon.auth import login_http  # noqa: E402
 from src.recon.profile import ReconRunner  # noqa: E402
+from src.report.run_export import build_run_export, write_run_export  # noqa: E402
 from src.verify.html_report import generate_html  # noqa: E402
 from src.verify.report import ReportGenerator  # noqa: E402
 
@@ -64,6 +65,33 @@ def _load_write_specs(path):
     sx = [_mk(StoredXSSSpec, d) for d in data.get("stored_xss", [])]
     bi = [_mk(BodyIDORSpec, d) for d in data.get("body_idor", [])]
     return sx, bi
+
+
+def _scan_write_surface_http(body_det, body_targets, pp_det, pp_targets, verbose=False):
+    """결정론 쓰기표면(본문 IDOR·파라미터오염 IDOR) HTTP 탐지기를 돌려 확정 findings 반환.
+
+    guided(LLM 운전) 는 sqli/xss/idor 전문가만 다루므로, 쓰기표면 측정은 LLM 운전 밖의
+    결정론으로 별도 합류시킨다. 오케스트레이터와 동일 게이트(f.signal != 'error' = 실측
+    확정만). 세션 불필요(requests 기반). 탐지기/대상이 없으면 빈 목록.
+    """
+    out = []
+    for label, det, targets in (("body-idor", body_det, body_targets),
+                                ("param-pollution-idor", pp_det, pp_targets)):
+        if det is None:
+            continue
+        for t in targets:
+            if verbose:
+                print(f"    [쓰기표면/{label}] {getattr(t, 'write_url', '')}")
+            try:
+                found = det.run(None, t)
+            except Exception:  # noqa: BLE001 - 탐지 실패가 전체를 막지 않도록
+                found = []
+            for f in found:
+                if f.signal != "error":              # 0 FP: 실측 확정만(error=프로브 실패)
+                    out.append(f)
+                    if verbose:
+                        print(f"        → {f.summary_line()}")
+    return out
 
 
 def main() -> None:
@@ -109,6 +137,8 @@ def main() -> None:
     ap.add_argument("--login-path", default="/rest/user/login", help="로그인 엔드포인트")
     ap.add_argument("--out", default="reports/full_report.md")
     ap.add_argument("--html", default="reports/full_report.html")
+    ap.add_argument("--json", dest="json_out", default="reports/full_report.json",
+                    help="대쉬보드용 구조화 run-export JSON 경로")
     ap.add_argument("--port", type=int, default=8799)
     args = ap.parse_args()
 
@@ -237,6 +267,12 @@ def main() -> None:
                     session=session, auth=auth, max_targets=args.guided_max, verbose=True)
             report = ScanReport(findings=g_find, near_misses=g_near)
             print(f"    하이브리드: 확정 {len(g_find)}, 검토 {len(g_near)}, 안전 {cres.safe}")
+            # 결정론 쓰기표면(본문 IDOR·파라미터오염 IDOR) 합류 — LLM 운전 밖의 결정론 측정.
+            # guided 전문가(sqli/xss/idor)가 안 다루는 쓰기 공격면을 같은 0 FP 게이트로 확정.
+            ws = _scan_write_surface_http(body_det, body_targets, pp_det, pp_targets, verbose=True)
+            if ws:
+                report.findings.extend(ws)
+                print(f"    결정론 쓰기표면 합류: +{len(ws)}건")
             if getattr(cres, "shared", None) and cres.shared.notes:
                 for _n in cres.shared.notes:
                     print(f"    [교차공유] {_n}")
@@ -323,6 +359,15 @@ def main() -> None:
                               near_misses=report_near_misses)
         Path(args.html).write_text(htmlr, encoding="utf-8")
         print(f"    저장: {args.html} ({len(htmlr)} bytes)")
+
+        # 7b) 구조화 run-export JSON (대쉬보드 데이터 계약)
+        export = build_run_export(
+            rep.candidates, target=base, near_misses=report.near_misses,
+            elapsed_s=sum(s for _n, s in timings), scans_run=getattr(report, "scans_run", 0),
+            stages=stages, timings=timings,
+            mode="guided" if args.guided else "deterministic")
+        jp = write_run_export(args.json_out, export)
+        print(f"    저장: {jp} (run-export, 확정 {export['summary']['confirmed']}건)")
 
         # 안전밸브: near-miss 전건(잡음 포함)을 JSON 사이드카로 보존 — 리포트는 7b 게이팅으로
         # 깨끗하되, 7b 가 실제 FN 을 '잡음' 처리해도 전체는 감사 가능하게 남긴다.
