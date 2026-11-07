@@ -223,3 +223,76 @@ def build_stored_xss_targets(profile: Any, base_url: str,
             if n >= max_auto:
                 break
     return out
+
+
+# ---------------- 파라미터 오염(HPP) 쓰기 IDOR (Manipulate Basket 류) ----------------
+
+def _resource_keyword(owner_field: str) -> str:
+    """소유-참조 필드명 → 자원 키워드. 예: BasketId→basket, UserId→user."""
+    k = owner_field or ""
+    if k.lower().endswith("id") and len(k) > 2:
+        k = k[:-2]
+    return k.strip("_").lower()
+
+
+def _match_field(body: dict) -> str | None:
+    """리드백에서 '추가된 레코드'를 표시할 본문 필드 — product/*Id/첫 숫자 순 선호."""
+    keys = [k for k in body if isinstance(k, str)]
+    for k in keys:
+        if "product" in k.lower():
+            return k
+    for k in keys:
+        if k.lower().endswith("id"):
+            return k
+    for k in keys:
+        v = body[k]
+        if isinstance(v, (int, float)) or (isinstance(v, str) and v.isdigit()):
+            return k
+    return None
+
+
+def build_param_pollution_targets(profile: Any, base_url: str,
+                                  auth_contexts: list[Any] | None,
+                                  max_targets: int = 3) -> list:
+    """소유-참조 필드를 가진 json_body POST + 그 자원의 조회(/x/{id}) + 2계정(A/B) →
+    ParamPollutionIDORTarget. '검사=첫값/사용=끝값' 서버에서 중복 파라미터로 피해자
+    객체에 쓰는 HPP IDOR(Manipulate Basket). 확정은 탐지기의 리드백 차등 게이트(0-FP).
+
+    조회 엔드포인트를 못 찾으면(리드백 불가) 만들지 않는다. autonomous 발화는 recon 이
+    그 쓰기 엔드포인트를 표면화했을 때만(안 보이면 표면 발견 갭 — 탐지기 자체는 무관).
+    """
+    from ..detectors.param_pollution_idor import ParamPollutionIDORTarget
+    auth = auth_contexts or []
+    if len(auth) < 2:
+        return []
+    a, b = auth[0], auth[1]
+    if str(a.owned_id) == str(b.owned_id) or not a.owned_id or not b.owned_id:
+        return []
+    read_tpls = [ip.location for ip in getattr(profile, "input_points", []) or []
+                 if ip.kind == "path_id" and re.match(r"^(.*)/\{id\}$", ip.location or "")]
+    out: list = []
+    seen: set = set()
+    for ip in getattr(profile, "input_points", []) or []:
+        if ip.kind != "json_body" or (ip.method or "POST").upper() != "POST":
+            continue
+        if not _is_owner_field(ip.param or "") or ip.location in seen:
+            continue
+        kw = _resource_keyword(ip.param)
+        verify_tpl = next((t for t in read_tpls if kw and kw in t.lower()), None)
+        if not verify_tpl:
+            continue   # 리드백 조회 없음 → 0-FP 확정 불가 → 스킵
+        seen.add(ip.location)
+        body = {k: v for k, v in dict(ip.body_example or {}).items() if k != ip.param}
+        if not body and kw == "basket":      # 바스켓 쓰기 기본 필드(관측 본문 없을 때)
+            body = {"ProductId": 1, "quantity": 1}
+        out.append(ParamPollutionIDORTarget(
+            write_url=_abs(base_url, ip.location), pollute_param=ip.param,
+            attacker_value=str(a.owned_id), victim_value=str(b.owned_id),
+            body_fields=body, attacker_headers=dict(a.headers or {}),
+            verify_url=_abs(base_url, verify_tpl.replace("{id}", str(b.owned_id))),
+            verify_headers=dict(b.headers or {}),
+            match_value_field=_match_field(body) or "ProductId", item_id_field="id",
+            delete_url_template=_abs(base_url, ip.location) + "/{id}"))
+        if len(out) >= max_targets:
+            break
+    return out

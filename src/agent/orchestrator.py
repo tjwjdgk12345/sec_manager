@@ -79,6 +79,8 @@ class ScanOrchestrator:
         body_idor_detector: Any = None,
         stored_xss_targets: list[Any] | None = None,
         body_idor_targets: list[Any] | None = None,
+        param_pollution_detector: Any = None,
+        param_pollution_targets: list[Any] | None = None,
         login_as: list[str] | None = None,
     ) -> None:
         """detectors: vuln_type -> Detector (예: {"xss": XSSDetector()}).
@@ -104,6 +106,8 @@ class ScanOrchestrator:
         self.body_idor_detector = body_idor_detector
         self.stored_xss_targets = stored_xss_targets or []
         self.body_idor_targets = body_idor_targets or []
+        self.param_pollution_detector = param_pollution_detector
+        self.param_pollution_targets = param_pollution_targets or []
         self.login_as = login_as or []
 
     def _idor_ready(self) -> bool:
@@ -258,6 +262,22 @@ class ScanOrchestrator:
             report.scans_run += 1
             try:
                 found = self.body_idor_detector.run(None, t) if self.body_idor_detector else []
+            except Exception:  # noqa: BLE001
+                found = []
+            for f in found:
+                if f.signal != "error":
+                    report.findings.append(f)
+                    self._log(f"        → {f.summary_line()}")
+
+        # 파라미터 오염(HPP) 쓰기 IDOR (requests 기반; 2계정 기반 대상 — Manipulate Basket 류)
+        for t in self.param_pollution_targets:
+            if self._budget_hit(report, start):
+                return
+            self._log(f"[스캔] param-pollution-idor ← {getattr(t, 'write_url', '')} "
+                      f"param={getattr(t, 'pollute_param', '')}")
+            report.scans_run += 1
+            try:
+                found = self.param_pollution_detector.run(None, t) if self.param_pollution_detector else []
             except Exception:  # noqa: BLE001
                 found = []
             for f in found:

@@ -200,10 +200,11 @@ def main() -> None:
             from src.agent.scan_router import LLMScanRouter
             router = LLMScanRouter(verbose=True)
         stages.append({"name": "라우팅", "detail": "LLM 라우터" if router else "vuln_hint 결정론"})
-        # 쓰기 표면 단계 대상 구성(저장형 XSS · 본문 IDOR) — recon 자동 + spec
-        stored_det = body_det = None
+        # 쓰기 표면 단계 대상 구성(저장형 XSS · 본문 IDOR · 파라미터오염 IDOR) — recon 자동 + spec
+        stored_det = body_det = pp_det = None
         stored_targets: list = []
         body_targets: list = []
+        pp_targets: list = []
         if args.stored_xss or args.body_idor:
             from src.recon.write_surface import (build_body_idor_targets,
                                                  build_stored_xss_targets)
@@ -216,7 +217,13 @@ def main() -> None:
                 from src.detectors.body_idor import BodyIDORDetector
                 body_det = BodyIDORDetector(timeout=10.0)
                 body_targets = build_body_idor_targets(profile, origin, auth, specs=bi_specs)
-            print(f"    쓰기표면 대상: 저장형XSS {len(stored_targets)}, 본문IDOR {len(body_targets)}")
+                # 파라미터 오염(HPP) 쓰기 IDOR — Manipulate Basket 류(2계정 필요)
+                from src.detectors.param_pollution_idor import ParamPollutionIDORDetector
+                from src.recon.write_surface import build_param_pollution_targets
+                pp_det = ParamPollutionIDORDetector(timeout=10.0)
+                pp_targets = build_param_pollution_targets(profile, origin, auth)
+            print(f"    쓰기표면 대상: 저장형XSS {len(stored_targets)}, 본문IDOR {len(body_targets)}, "
+                  f"파라미터오염IDOR {len(pp_targets)}")
 
         if args.guided:
             # 하이브리드 멀티에이전트: LLM 운전(프로브·판정) + 결정론 측정/가드. 확정=측정 신호(0 FP).
@@ -246,6 +253,7 @@ def main() -> None:
                 auth_contexts=auth, run_exploit=args.exploit, delay=args.delay, verbose=True,
                 stored_xss_detector=stored_det, body_idor_detector=body_det,
                 stored_xss_targets=stored_targets, body_idor_targets=body_targets,
+                param_pollution_detector=pp_det, param_pollution_targets=pp_targets,
                 login_as=[e.strip() for e in args.login_as.split(",")] if args.login_as else None,
             )
             with BrowserSession(headless=args.headless) as session:
