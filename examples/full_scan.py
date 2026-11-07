@@ -3,15 +3,16 @@
 정찰(능동 크롤) → (LLM 라우팅) → 탐지(XSS/SQLi) → IDOR(계정) → 완성형 익스플로잇
 → 통합/우선순위화 → 검증 → 리포트(Markdown + HTML) 를 하나의 흐름으로 수행한다.
 
+기본이 LLM 하이브리드 멀티에이전트 전체 스캔(guided·LLM 층·본문IDOR·완성형 모두 기본 ON,
+로컬 qwen(Ollama) 필요). 각 기능은 --no-<flag> 로 끈다.
 예:
   # 로컬 테스트 서버 (자체 포함)
-  python examples/full_scan.py --exploit
-  # 하이브리드 멀티에이전트 모드 (LLM 운전 + 결정론 측정, 느림)
-  python examples/full_scan.py --guided
-  # 실제 Juice Shop (젠틀) — IDOR 는 테스트 계정 2개 필요
+  python examples/full_scan.py
+  # 실제 Juice Shop — IDOR 는 테스트 계정 2개 필요
   python examples/full_scan.py --url http://localhost:3000 --spa --headless \\
-      --exercise-forms --exploit --delay 0.3 \\
       --accounts "<EMAIL1>:<PW1>,<EMAIL2>:<PW2>" --idor-paths "/rest/basket/{id}"
+  # 순수 결정론(단일 오케스트레이터)로 비교하려면
+  python examples/full_scan.py --no-guided
 """
 
 from __future__ import annotations
@@ -99,36 +100,40 @@ def main() -> None:
     ap.add_argument("--url", help="대상 URL (미지정 시 로컬 테스트 서버)")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--spa", action="store_true", help="SPA 해시 라우팅 크롤")
-    ap.add_argument("--exercise-forms", action="store_true", help="능동 크롤(폼 제출)")
-    ap.add_argument("--llm-crawl", action="store_true", help="능동 크롤 LLM 조언층")
-    ap.add_argument("--llm-route", action="store_true", help="LLM 스캔 라우터")
-    ap.add_argument("--llm-surface", action="store_true",
-                    help="LLM 표면 자문(死엔드포인트 → 쓰기 입력점 승격, 결정론이 확정)")
-    ap.add_argument("--llm-nav", action="store_true",
-                    help="LLM 내비 자문(콘텐츠 폼 라우트 방문+제출 → 숨은 쓰기 노출)")
-    ap.add_argument("--llm-payload", action="store_true",
-                    help="LLM 적응형 페이로드 변이(표준 막힘+반응 시, 결정론 게이트가 확정)")
-    ap.add_argument("--llm-report", action="store_true",
-                    help="LLM 리포트 자문(확정 finding 위 문맥 수정가이드·근본원인 그룹핑)")
-    ap.add_argument("--llm-triage", action="store_true",
-                    help="LLM FN 트리아지(게이트가 버린 near-miss 를 검토해 '검토 필요'로 승격; "
-                         "확정은 결정론 전용 유지, 0 FP 보존)")
-    ap.add_argument("--guided", action="store_true",
-                    help="하이브리드 멀티에이전트 모드: 입력점을 전문가(GuidedAgent)로 — LLM 이 "
-                    "운전(프로브 선택·판정), 결정론이 떠받침(중복·최소증거·예산·측정). 확정은 "
-                    "측정 신호 기준(0 FP). v1: SQLi(query/json_body).")
+    _OnOff = argparse.BooleanOptionalAction  # 기본 ON, --no-<flag> 로 끔
+    ap.add_argument("--exercise-forms", action=_OnOff, default=True,
+                    help="능동 크롤(폼 제출) [기본 ON]")
+    ap.add_argument("--llm-crawl", action=_OnOff, default=True,
+                    help="능동 크롤 LLM 조언층 [기본 ON]")
+    ap.add_argument("--llm-route", action=_OnOff, default=True,
+                    help="LLM 스캔 라우터 [기본 ON; guided 에선 no-op, deterministic 에선 리콜 주의]")
+    ap.add_argument("--llm-surface", action=_OnOff, default=True,
+                    help="LLM 표면 자문(死엔드포인트 → 쓰기 입력점 승격, 결정론이 확정) [기본 ON]")
+    ap.add_argument("--llm-nav", action=_OnOff, default=True,
+                    help="LLM 내비 자문(콘텐츠 폼 라우트 방문+제출 → 숨은 쓰기 노출) [기본 ON]")
+    ap.add_argument("--llm-payload", action=_OnOff, default=True,
+                    help="LLM 적응형 페이로드 변이(표준 막힘+반응 시, 결정론 게이트가 확정) [기본 ON]")
+    ap.add_argument("--llm-report", action=_OnOff, default=True,
+                    help="LLM 리포트 자문(확정 finding 위 문맥 수정가이드·근본원인 그룹핑) [기본 ON]")
+    ap.add_argument("--llm-triage", action=_OnOff, default=True,
+                    help="LLM FN 트리아지(near-miss → '검토 필요' 승격; 확정은 결정론 전용, 0 FP) [기본 ON]")
+    ap.add_argument("--guided", action=_OnOff, default=True,
+                    help="하이브리드 멀티에이전트 모드 [기본 ON — --no-guided 로 단일 결정론 오케스트레이터]: "
+                    "입력점을 전문가(GuidedAgent)로 — LLM 이 운전(프로브 선택·판정), 결정론이 떠받침"
+                    "(중복·최소증거·예산·측정). 확정은 측정 신호 기준(0 FP).")
     ap.add_argument("--guided-max", type=int, default=12,
                     help="하이브리드 모드에서 전문가를 돌릴 입력점 상한(실 주입면 우선, 비용 보호)")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
-    ap.add_argument("--body-idor", action="store_true",
-                    help="본문 소유자-필드/객체참조 IDOR 단계 활성화(2계정 필요). "
-                    "json_body 소유자필드 자동 + spec(Forged Review 등)")
+    ap.add_argument("--body-idor", action=_OnOff, default=True,
+                    help="본문 소유자-필드/객체참조 IDOR 단계(2계정 필요; 계정 없으면 자동 스킵) "
+                    "[기본 ON]. json_body 소유자필드 자동 + spec(Forged Review 등)")
     ap.add_argument("--write-spec", help="저장형 XSS·본문 IDOR 앱별 spec JSON 파일 경로")
     ap.add_argument("--login-as", help="로그인 SQLi 로 '특정 유저로 로그인' 시도할 이메일들"
                     "(쉼표구분), 예: 'bender@juice-sh.op,jim@juice-sh.op'")
-    ap.add_argument("--exploit", action="store_true", help="SQLi 완성형 익스플로잇 부착")
+    ap.add_argument("--exploit", action=_OnOff, default=True,
+                    help="SQLi 완성형 익스플로잇 부착(UNION 추출/인증우회) [기본 ON]")
     ap.add_argument("--delay", type=float, default=0.0, help="요청 간 간격(젠틀)")
     ap.add_argument("--max-pages", type=int, default=15)
     ap.add_argument("--accounts", help="IDOR용 'e1:p1,e2:p2'")
