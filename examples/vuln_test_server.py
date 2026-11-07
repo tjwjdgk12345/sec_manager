@@ -383,9 +383,10 @@ class Handler(BaseHTTPRequestHandler):
                 "var box=document.getElementById('q');"
                 "box.addEventListener('keydown',function(e){"
                 "if(e.key==='Enter'){var v=encodeURIComponent(box.value);"
-                # 클라이언트 라우트(DOM XSS) + 백엔드 검색 XHR(GET /search) 둘 다 — 실제 SPA 검색
-                # (Juice Shop 류)과 동일. 검색 하베스터의 '백엔드 마커 상관' 검증용.
-                "location.hash='/search?q='+v;fetch('/search?q='+v);}});"
+                # 클라이언트 라우트(DOM XSS) + 백엔드 JSON 검색 XHR 둘 다 — 실제 SPA 검색
+                # (Juice Shop /rest/products/search 류)과 동일. 검색 하베스터의 '백엔드 마커 상관'
+                # 검증용(백엔드는 JSON API — SPA 쉘 HTML 이 아니라 is_api 필터를 통과).
+                "location.hash='/search?q='+v;fetch('/api/products/search?q='+v);}});"
                 "render();"
                 "</script></body></html>"
             )
@@ -526,6 +527,23 @@ class Handler(BaseHTTPRequestHandler):
                            status=500)
             finally:
                 conn.close()
+        elif parts.path == "/api/products/search":
+            # JSON 검색 API (Juice Shop /rest/products/search 류) — 반영형, SQLi 취약(LIKE 결합).
+            # SPA 검색창이 때리는 '진짜 백엔드'. 응답이 JSON 이라 is_api 필터를 통과한다.
+            q = parse_qs(parts.query).get("q", [""])[0]
+            conn = _fresh_db()
+            try:
+                cur = conn.execute(
+                    f"SELECT id, name FROM products WHERE name LIKE '%{q}%'"
+                )
+                self._send_json({"status": "success",
+                                 "data": [{"id": r[0], "name": r[1]} for r in cur.fetchall()]})
+            except Exception as exc:  # noqa: BLE001 - 취약 서버: DB 오류 노출
+                self._send_json({"error": f"SQL error: {exc}"}, status=500)
+            finally:
+                conn.close()
+            return
+
         elif parts.path in ("/search", "/filter", "/wafop"):
             q = parse_qs(parts.query).get("q", [""])[0]
             # 순진한 필터: 공백이 들어오면 차단 (표현을 바꾸면 우회됨을 보여주기 위함)

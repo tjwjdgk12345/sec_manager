@@ -458,7 +458,8 @@ class ReconRunner:
                         #  기대지 않고 발견 — 범용: 값을 백엔드로 보내는 어떤 SPA 검색이든.)
                         # snapshot() 이 내부에서 collect()(버퍼 드레인) 후 레코드를 돌려준다.
                         for req in collector.snapshot().requests:
-                            if (req.method or "GET").upper() != "GET":
+                            # JSON API 백엔드만 — HTML(SPA 쉘 index.html 류)은 주입면이 아님.
+                            if (req.method or "GET").upper() != "GET" or not req.is_api:
                                 continue
                             for k, v in query_pairs(req.url):
                                 if v == marker:
@@ -494,8 +495,8 @@ class ReconRunner:
         if search_markers:
             from ..core.urls import query_pairs as _qp
             for req in network.requests:
-                if (req.method or "GET").upper() != "GET":
-                    continue
+                if (req.method or "GET").upper() != "GET" or not req.is_api:
+                    continue                          # JSON API 백엔드만(HTML/SPA 쉘 제외)
                 for _k, _v in _qp(req.url):
                     if _v in search_markers:
                         search_backends.add((req.path, _k))
