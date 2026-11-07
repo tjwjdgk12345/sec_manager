@@ -23,7 +23,9 @@ _SYSTEM = (
     '"1":"..."},"groups":[{"root":"로그인 SQL 문자열결합","members":[1],'
     '"note":"같은 sink"}],"summary":"핵심 2~3문장"}\n'
     "- remediations 키는 항목 번호(문자열). 값은 구체적 한국어 수정안 1~2문장.\n"
-    "- groups 는 근본 원인별 묶음(members = 항목 번호들)."
+    "- groups 는 근본 원인별 묶음(members = 항목 번호들).\n"
+    "- **모든 출력 문자열(remediations 값, groups 의 root·note, summary)은 반드시 한국어로 "
+    "쓴다. 중국어·영어 금지.** JSON 객체 하나만 출력하고 그 외 텍스트 금지."
 )
 
 

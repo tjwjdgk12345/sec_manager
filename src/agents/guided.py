@@ -71,7 +71,13 @@ class GuidedAgent:
         tried: set = set()
         trace: list = []
 
-        for step in range(1, self.max_steps + 1):
+        probes = 0                       # 실제 측정(handler) 횟수 = probe 예산(max_steps)
+        fumbles = 0                      # 포맷오류·중복·최소증거미달 등 비생산 스텝(별도 예산)
+        max_fumbles = self.max_steps     # 7b 가 포맷을 더듬어도 probe 예산을 까먹지 않게 분리
+        step = 0
+
+        while probes < self.max_steps and fumbles <= max_fumbles:
+            step += 1
             d = self._decide(obs, tried)
             trace.append(d)
             self._log(f"[step {step}] {d}")
@@ -83,13 +89,19 @@ class GuidedAgent:
                 if not llm_v and not self.spec.has_min_evidence(tried):
                     obs.append({"note": "최소 증거 미달 — '정상' 결론 거부, 계속 조사하라."})
                     self._log("        가드: 최소증거 미달 → 결론 거부")
+                    fumbles += 1
                     continue
                 return self._finalize(llm_v, str(d.get("reason", "")), step, obs, trace)
 
             handler = self.spec.actions.get(action)
             if handler is None:
+                # 포맷 교정 피드백(예시 포함) — probe 예산 대신 fumble 예산만 소모
+                ex = next(iter(self.spec.actions))
                 opts = list(self.spec.actions) + ["conclude"]
-                obs.append({"note": f"행동은 {opts} 중 하나로."})
+                obs.append({"note": f"유효한 \"action\" 키가 없음. {opts} 중 하나로, "
+                                    f"JSON 객체 하나만 출력. 예: {{\"action\":\"{ex}\", ...}}"})
+                self._log("        가드: 포맷오류 → 교정 요청")
+                fumbles += 1
                 continue
 
             # 중복 차단(반복 방지)
@@ -99,6 +111,7 @@ class GuidedAgent:
                 if key in tried:
                     obs.append({"note": f"{dk}={key!r} 는 이미 시도함. 새 값이나 conclude 하라."})
                     self._log("        가드: 중복 → 재사용")
+                    fumbles += 1
                     continue
                 tried.add(key)
             try:
@@ -107,10 +120,11 @@ class GuidedAgent:
                 o = {"error": str(exc)[:120]}
             obs.append(o)
             self._log(f"        → {o}")
+            probes += 1
 
         # 예산 소진 → 결정론 폴백(무한루프 방지; 측정 신호 있으면 확정 보존)
         self._log("[예산소진] 결정론 폴백")
-        return self._finalize(False, "(예산 소진 — 결정론 폴백)", self.max_steps, obs, trace)
+        return self._finalize(False, "(예산 소진 — 결정론 폴백)", step, obs, trace)
 
     def _finalize(self, llm_v: bool, reason: str, steps: int, obs: list,
                   trace: list) -> GuidedResult:

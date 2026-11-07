@@ -20,20 +20,27 @@ _SQLI_SYS = (
     "JSON 으로 정하라(한 번에 하나). 가능한 행동:\n"
     "- {\"action\":\"probe\",\"value\":\"<주입할 값>\"} : 그 값을 파라미터에 넣어 측정.\n"
     "- {\"action\":\"timing\"} : 시간 기반 점검(드라이버가 SLEEP 재측정+대조군을 알아서 처리).\n"
+    "- {\"action\":\"union\"} : 검색·목록처럼 **응답에 입력/결과가 되비치는** 엔드포인트에서 "
+    "UNION 으로 실제 데이터를 추출해 확정(드라이버가 컬럼수·반영컬럼·추출을 실측).\n"
     "- {\"action\":\"conclude\",\"vulnerable\":true/false,\"reason\":\"<근거>\"} : 판정.\n"
     "지침:\n"
     "- 먼저 기준값 뒤에 ' 를 붙여(예: \"1'\") **기준엔 없던 db_error 가 새로 뜨는지** 보라(SQLi 강신호).\n"
     "- 애매하면 불리언(\"<기준> AND 1=1\" vs \"<기준> AND 1=2\")으로 length 차이를 보라.\n"
+    "- **응답에 주입값/검색결과가 반영되는 엔드포인트인데 db_error 가 안 뜨면 union 을 시도하라** "
+    "— 추출이 실증되면 그걸로 확정이다.\n"
     "- **이미 시도한 값은 다시 고르지 마라**. 진전이 없으면 다른 컨텍스트를 시도하라.\n"
     "- db_error 가 새로 떴으면 conclude(vulnerable=true). 여러 시도에도 신호가 전혀 없으면 "
-    "conclude(vulnerable=false). 반드시 JSON 하나만."
+    "conclude(vulnerable=false).\n"
+    "**출력 규칙(엄수): JSON 객체 하나만 출력한다. 앞뒤에 설명·코드블록(```)·다른 언어 금지. "
+    "reason 등 모든 문자열은 한국어로 쓴다.** 예: {\"action\":\"probe\",\"value\":\"1'\"}"
 )
 _TIME_MS = 2500
 _CTRL_MARGIN_MS = 2000
 
 
-def sqli_spec(measure_fn: MeasureFn, base_value: str = "1") -> VulnSpec:
-    st = {"err": None}
+def sqli_spec(measure_fn: MeasureFn, base_value: str = "1",
+              union_fn: Callable[[Any], dict] | None = None) -> VulnSpec:
+    st: dict = {"err": None, "last_err": None}
 
     def base_fn() -> dict:
         o = dict(measure_fn(base_value))
@@ -47,8 +54,17 @@ def sqli_spec(measure_fn: MeasureFn, base_value: str = "1") -> VulnSpec:
         o = dict(measure_fn(v))
         o["value"] = v
         e = o.get("db_error")
+        if e:
+            st["last_err"] = e                       # 엔진 추정 힌트(union 에 전달)
         if e and e != st["err"]:
             o["signal"] = "error-based"
+        return o
+
+    def union(_d: dict) -> dict:
+        # 결정론 UNION 추출(attach_exploit)을 한 '행동'으로. 실제 추출/반영 실증이 있을 때만
+        # signal 을 달아 확정(0 FP). 엔진은 그간 관측한 db_error 로 추정.
+        o = dict(union_fn(st["last_err"] or st["err"]))   # type: ignore[misc]
+        o["check"] = "union"
         return o
 
     def timing(_d: dict) -> dict:
@@ -74,6 +90,14 @@ def sqli_spec(measure_fn: MeasureFn, base_value: str = "1") -> VulnSpec:
             if o.get("_role") == "base":
                 lines.append(f"기준값 {o.get('value')!r}: status={o.get('status')} "
                              f"length={o.get('length')} db_error={o.get('db_error')!r}")
+            elif o.get("check") == "union":
+                if o.get("confirmed"):
+                    ge = o.get("grounded_exploit", {})
+                    lines.append(f"  UNION 추출 성공 → 확정: 컬럼 {ge.get('columns')} "
+                                 f"반영#{ge.get('reflected_column')} "
+                                 f"추출={str(ge.get('extracted', ''))[:40]!r}")
+                else:
+                    lines.append(f"  UNION 시도 실패: {o.get('note', '')}")
             elif "check" in o:
                 lines.append(f"  timing점검: {o}")
             elif "note" in o:
@@ -85,8 +109,12 @@ def sqli_spec(measure_fn: MeasureFn, base_value: str = "1") -> VulnSpec:
                              f"summary={str(o.get('summary', ''))[:70]!r}")
         return "관측:\n" + "\n".join(lines)
 
-    return VulnSpec("sqli", _SQLI_SYS, {"probe": probe, "timing": timing},
-                    _signal_scan, min_ev, fmt, {"probe": "value"}, base_fn)
+    actions: dict = {"probe": probe, "timing": timing}
+    dedup = {"probe": "value"}
+    if union_fn is not None:                 # 반영형 UNION 확정 행동(배선된 경우만)
+        actions["union"] = union
+        dedup["union"] = "action"            # 1회만(과도한 UNION 요청 방지)
+    return VulnSpec("sqli", _SQLI_SYS, actions, _signal_scan, min_ev, fmt, dedup, base_fn)
 
 
 # ================= XSS =================
@@ -101,7 +129,11 @@ _XSS_SYS = (
     "유도하라. executed=true 면 스크립트 실행 성공 = 취약 확정.\n"
     "- dom_parsed 만 true 면 주입은 됐으나 실행 전 단계 — 다른 prefix 로 컨텍스트를 더 깨라.\n"
     "- **이미 시도한 prefix 는 다시 고르지 마라.** 여러 prefix 에도 executed 가 안 나오면 "
-    "conclude(vulnerable=false). 반드시 JSON 하나만."
+    "conclude(vulnerable=false).\n"
+    "**출력 규칙(엄수): JSON 객체 하나만 출력한다. 반드시 \"action\" 키가 있어야 하고 값은 "
+    "\"probe\" 또는 \"conclude\". 앞뒤에 설명·코드블록(```)·다른 언어 금지. reason 등 모든 "
+    "문자열은 한국어로 쓴다.** 첫 예: {\"action\":\"probe\",\"prefix\":\"\"}  "
+    "다음 예: {\"action\":\"probe\",\"prefix\":\"</title>\"}"
 )
 
 
@@ -140,11 +172,14 @@ _IDOR_SYS = (
     "비인증 토큰으로 각각 요청해 비교(공격자가 피해자 데이터에 닿는지 + 공개데이터 아닌지).\n"
     "- {\"action\":\"conclude\",\"vulnerable\":true/false,\"reason\":\"<근거>\"} : 판정.\n"
     "지침:\n"
-    "- 피해자 소유 객체의 id/경로를 추측해 access 하라(예: /rest/basket/1, /2, ...).\n"
+    "- **먼저 위에 주어진 '대상 객체' URL 을 그대로 access 하라**(그게 피해자 소유 객체다). "
+    "그 뒤 필요하면 끝 숫자 ±1 인접 id 도 시도.\n"
     "- 관측에서 attacker_status=200 & same_as_victim=true & public=false 면 **IDOR 확정**.\n"
     "- public=true(비인증으로도 같은 데이터)면 공개데이터라 IDOR 아님.\n"
     "- **이미 시도한 URL 은 다시 고르지 마라.** 여러 객체에도 교차접근이 없으면 "
-    "conclude(vulnerable=false). 반드시 JSON 하나만."
+    "conclude(vulnerable=false).\n"
+    "**출력 규칙(엄수): JSON 객체 하나만 출력한다. 앞뒤에 설명·코드블록(```)·다른 언어 금지. "
+    "reason 등 모든 문자열은 한국어로 쓴다.** 예: {\"action\":\"access\",\"url\":\"/rest/basket/7\"}"
 )
 
 # access_fn(url, token|None) -> {"status": int, "body": str}

@@ -51,6 +51,30 @@ def _sqli_base_value(target: Any) -> str:
     return str(v) if v not in (None, "") else "1"
 
 
+def _sqli_union(target: Any, session: Any):
+    """결정론 UNION 추출(attach_exploit)을 guided SQLi 전문가의 'union' 행동으로 노출.
+    finding 을 임시 구성해 기존 익스플로잇 엔진을 그대로 재사용 — 0 FP: 실제 추출/반영 실증이
+    있을 때만 grounded_exploit.confirmed. db_error 힌트로 엔진을 추정해 테이블까지 뽑는다."""
+    from ..verify.exploit import attach_exploit
+
+    def union(db_error_hint: Any = None) -> dict:
+        loc = {"url": target.url, "param": target.param,
+               "method": getattr(target, "method", "GET") or "GET", "kind": target.kind,
+               "body_template": getattr(target, "body_template", None)}
+        f = Finding(vuln_type=VULN_SQLI, location=loc, signal="union", confidence=0.9,
+                    evidence=Evidence(response_excerpt=str(db_error_hint or ""),
+                                      detail={"db_error": db_error_hint}))
+        try:
+            attach_exploit(f, session=session)
+        except Exception as exc:  # noqa: BLE001
+            return {"confirmed": False, "note": f"union 실패: {str(exc)[:60]}"}
+        ge = (f.evidence.detail or {}).get("grounded_exploit")
+        if ge and ge.get("confirmed"):
+            return {"confirmed": True, "grounded_exploit": ge, "signal": "union-extract"}
+        return {"confirmed": False, "note": "UNION 반영/추출 실증 실패(반영형 아님)"}
+    return union
+
+
 # ---- XSS 측정(브라우저 세션) ----
 def _xss_probe(session: Any, url: str, param: str):
     def probe(prefix: str) -> dict:
@@ -83,7 +107,8 @@ def _spec_for(vuln: str, ip: Any, base_url: str, session: Any, auth: list):
         t = target_from_input_point(ip, base_url)
         if t is None or t.kind not in ("query", "json_body"):
             return None                      # _sqli_request 가 처리하는 종류만
-        return sqli_spec(_sqli_measure(t), base_value=_sqli_base_value(t))
+        return sqli_spec(_sqli_measure(t), base_value=_sqli_base_value(t),
+                         union_fn=_sqli_union(t, session))
     if vuln == "xss":
         if session is None:
             return None                      # 브라우저 세션 필요
@@ -107,6 +132,26 @@ _KIND_PRIORITY = {"query": 0, "json_body": 0, "form_body": 1, "api_param": 2,
                   "header": 3, "cookie": 3, "path_id": 1}
 
 
+def _balanced_pick(targets: list, k: int) -> list:
+    """유형(sqli/xss/idor) 균형 선발. max_targets 가 작을 때 다수 유형(예: json_body SQLi 12개)이
+    예산을 독식해 다른 유형(XSS·IDOR)을 굶기는 걸 막는다. 각 유형 내부는 이미 우선순위 정렬된
+    상태이므로, 유형별 큐에서 라운드로빈으로 뽑으면 '유형 균형 + 유형 내 우선순위'가 동시 성립.
+    (OT 목표: XSS/SQLi/IDOR 를 각각 다룬다 — 한 유형 독식 방지가 곧 커버리지 보장.)"""
+    from collections import OrderedDict, deque
+    buckets: "OrderedDict[str, deque]" = OrderedDict()
+    for t in targets:                                  # targets 는 우선순위 정렬된 상태로 들어옴
+        buckets.setdefault(getattr(t, "vuln", "?"), deque()).append(t)
+    queues = list(buckets.values())
+    picked: list = []
+    while len(picked) < k and any(queues):
+        for q in queues:
+            if q:
+                picked.append(q.popleft())
+                if len(picked) >= k:
+                    break
+    return picked
+
+
 def run_guided(profile: Any, base_url: str, client: Any, session: Any = None,
                auth: list | None = None, max_steps: int = 6, max_targets: int = 12,
                share: bool = True, verbose: bool = False) -> tuple[list, list, Any]:
@@ -120,7 +165,7 @@ def run_guided(profile: Any, base_url: str, client: Any, session: Any = None,
                             lambda v, ip: _spec_for(v, ip, base_url, session, auth))
     targets.sort(key=lambda t: _KIND_PRIORITY.get(getattr(t.meta, "kind", ""), 5))
     if max_targets and len(targets) > max_targets:
-        targets = targets[:max_targets]
+        targets = _balanced_pick(targets, max_targets)   # 유형 균형(SQLi 독식 방지 → XSS/IDOR 보장)
     res = GuidedCoordinator(client, max_steps=max_steps, verbose=verbose).run(targets)
     findings = [_to_finding(t, r, base_url) for t, r in res.confirmed]
     near = [_to_near_miss(t, r, base_url) for t, r in res.review]
@@ -226,6 +271,9 @@ def _to_finding(target: Any, r: Any, base_url: str) -> Finding:
                     "steps": r.steps, "measurements": meas[-3:]}
     if r.signal and db_err:                         # detect_db_engine 이 엔진을 알게(덤프 전제)
         detail["signals"] = {r.signal: {"errors": [db_err]}}
+    ge_m = next((m for m in meas if isinstance(m, dict) and m.get("grounded_exploit")), None)
+    if ge_m:                                        # UNION 실측 → proof 'UNION 데이터 추출(실측)'
+        detail["grounded_exploit"] = ge_m["grounded_exploit"]
     f = Finding(
         vuln_type=_VULN_CONST.get(target.vuln, target.vuln),
         location=_loc(target, base_url),
