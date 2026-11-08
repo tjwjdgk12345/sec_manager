@@ -53,7 +53,8 @@ def run_agent_scan(profile: Any, base_url: str, client: Any, session: Any = None
                    auth: list | None = None, max_steps: int = 24,
                    safety_sweep: bool = False, max_sweep: int = 40,
                    coverage: bool = True, max_rounds: int = 4, sweep_shadow: bool = True,
-                   llm_poc: bool = True, verbose: bool = True) -> list:
+                   llm_poc: bool = True, poc_fixed: bool = True,
+                   verbose: bool = True) -> list:
     """도구선택 에이전트로 스캔 → 확정 Finding(위치 기준 중복 제거) 목록.
 
     (1) 자유 탐색 → (2) 커버리지 재계획 루프(미검 클러스터를 되먹여 LLM 이 다음 수 선택).
@@ -72,7 +73,7 @@ def run_agent_scan(profile: Any, base_url: str, client: Any, session: Any = None
         except Exception:  # noqa: BLE001
             poc_advisor = None
     reg, findings, tested, clusters = build_scan_toolbox(
-        session, base_url, profile, auth=auth, poc_advisor=poc_advisor)
+        session, base_url, profile, auth=auth, poc_advisor=poc_advisor, poc_fixed=poc_fixed)
     agent = Agent(client, reg, system_prompt=_SYSTEM, max_steps=max_steps,
                   time_limit_s=600, verbose=verbose)
     try:

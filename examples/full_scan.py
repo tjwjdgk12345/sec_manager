@@ -125,6 +125,10 @@ def main() -> None:
                     help="도구선택 에이전트 모드: LLM 이 도구(scan_sqli/scan_xss/check_idor/"
                     "check_body_idor)를 '골라' 쓴다(운전=LLM, 확정=도구 내부 결정론 0 FP). "
                     "에이전트가 안 건드린 고가치 표면은 안전망 스윕이 보강. --guided 보다 우선.")
+    ap.add_argument("--poc-llm-only", action="store_true",
+                    help="[--agent 전용] PoC 생성 시 결정론 고정 스타일을 끄고 LLM 이 제안한 "
+                    "컨텍스트만 사용(확정은 센티넬 오라클 0 FP 유지). 결정론 운전 최소화 평가용 — "
+                    "PoC 완성도는 LLM 추론에 의존(flaky). 탐지·확정은 영향 없음.")
     ap.add_argument("--guided-max", type=int, default=12,
                     help="하이브리드 모드에서 전문가를 돌릴 입력점 상한(실 주입면 우선, 비용 보호)")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
@@ -275,7 +279,8 @@ def main() -> None:
             with BrowserSession(headless=args.headless) as session:   # XSS 도구용
                 a_find = run_agent_scan(
                     profile, origin, OllamaClient(model=args.model),
-                    session=session, auth=auth, max_steps=args.guided_max * 2, verbose=True)
+                    session=session, auth=auth, max_steps=args.guided_max * 2,
+                    poc_fixed=not args.poc_llm_only, verbose=True)
             report = ScanReport(findings=a_find, near_misses=[])
             print(f"    도구선택 에이전트: 확정 {len(a_find)}")
             stages.append({"name": "도구선택 에이전트", "detail": f"확정 {len(a_find)}"})
