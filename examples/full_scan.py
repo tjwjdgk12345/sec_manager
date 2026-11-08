@@ -265,12 +265,13 @@ def main() -> None:
                   f"파라미터오염IDOR {len(pp_targets)}")
 
         if args.agent:
-            # 도구선택 에이전트: LLM 이 도구(scan_sqli/xss, check_idor/body_idor)를 '골라' 쓴다.
-            # 확정은 각 도구 내부 결정론 측정(0 FP). 안전망 스윕이 미검 표면을 보강(리콜 보호).
+            # 도구선택 에이전트: LLM 이 도구(scan_cluster, scan_sqli/xss, check_idor/body_idor)를
+            # '골라' 쓰고, 미검 클러스터를 되먹이는 커버리지 루프로 표면을 덮는다. 확정은 각 도구
+            # 내부 결정론 측정(0 FP). 블라인드 스윕은 잠정 은퇴(기본 미동작, 필요시 재소환).
             from src.agent.orchestrator import ScanReport
             from src.agents.agent_scan import run_agent_scan
             from src.llm.client import OllamaClient
-            _hr("[3/7] 오케스트레이션 [도구선택 에이전트] — LLM 이 도구 선택 + 결정론 확정/안전망")
+            _hr("[3/7] 오케스트레이션 [도구선택 에이전트] — LLM 이 클러스터·도구 선택 + 결정론 확정")
             with BrowserSession(headless=args.headless) as session:   # XSS 도구용
                 a_find = run_agent_scan(
                     profile, origin, OllamaClient(model=args.model),
