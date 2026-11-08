@@ -401,7 +401,20 @@ class SQLiDetector(Detector):
                '1=1' 같은 특정 패턴을 막는 필터는 다른 조건으로 우회된다.
         2단계: 1단계가 다 실패하면, 고전형 쌍에 **표현 변형**(/**/·대소문자·이중인코딩)을
                적용해 공백/따옴표 필터 우회를 시도.
+
+        0단계(안정성 가드): 무해 요청이 재현되는가? 비결정(랜덤/논스/타임스탬프) 엔드포인트는
+            true/false 응답 차등이 주입과 무관하게 생겨 오탐한다. 동일 무해 요청 2회의 유사도가
+            문턱 미만이면 boolean-based 를 기권한다(0 FP 보존; error/time 경로는 그대로 돈다).
+            예: /rest/captcha 는 매 요청 랜덤 → 동일요청 유사도 0.83~0.89 로 노이즈가 문턱급.
         """
+        # 0단계: 비결정 엔드포인트면 기권 — 무해 요청 2회가 안 닮으면 퍼지 오라클을 믿지 않는다.
+        stable_min = 0.95
+        try:
+            recheck, _ = self._probe(target, base_val, cookies)
+        except Exception:  # noqa: BLE001
+            return None
+        if self._similar(base_text, recheck.text) < stable_min:
+            return None
         # 1단계: 조건 다양화 (표현 변형 없음)
         for pair in boolean_pairs(base_val):
             hit = self._try_pair(target, base_text, cookies, pair, "none")
