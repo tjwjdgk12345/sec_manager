@@ -107,6 +107,10 @@ class ReportGenerator:
                 # SQLi 완성형 — 실제 타깃 탐침으로 검증된 UNION 익스플로잇
                 lines.append("**완성형 PoC (실측 검증된 익스플로잇)**")
                 lines.append("")
+                if ge.get("via") == "llm-style":
+                    lines.append("- 생성 경로: **LLM 이 차등 프로브 증거로 비표준 탈출 컨텍스트를 "
+                                 "제안** → 센티넬 오라클(a*b 곱)로 실측 검증(결정론 고정 스타일 실패분). "
+                                 "LLM 은 제안만, 확정은 결정론(0 FP).")
                 lines.append(f"- 주입 컨텍스트: UNION `{ge.get('context')}`, "
                              f"컬럼 {ge.get('columns')}개, 반영 컬럼 #{ge.get('reflected_column')}")
                 if ge.get("extracted"):

@@ -66,7 +66,21 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             raise KeyError(f"등록되지 않은 도구: {name!r}")
-        return tool.fn(**arguments)
+        import time
+        depth = getattr(self, "_t_depth", 0)   # 중첩(scan_cluster→scan_sqli)은 바깥에만 귀속
+        t0 = time.monotonic() if depth == 0 else None
+        self._t_depth = depth + 1
+        try:
+            return tool.fn(**arguments)
+        finally:
+            self._t_depth = depth
+            if t0 is not None:
+                tm = getattr(self, "_timing", None)
+                if tm is None:
+                    tm = self._timing = {}
+                rec = tm.setdefault(name, [0, 0.0])
+                rec[0] += 1
+                rec[1] += time.monotonic() - t0
 
     def merge(self, other: "ToolRegistry") -> "ToolRegistry":
         """다른 레지스트리의 도구들을 이 레지스트리에 합친다 (정찰+탐지 결합 등)."""

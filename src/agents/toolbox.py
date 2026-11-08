@@ -109,7 +109,8 @@ def _cluster_tool(members: list) -> str:
 
 def build_scan_toolbox(session: Any, base_url: str, profile: Any,
                        auth: list | None = None, sink: list | None = None,
-                       run_exploit: bool = True) -> tuple[ToolRegistry, list, set, dict]:
+                       run_exploit: bool = True,
+                       poc_advisor: Any = None) -> tuple[ToolRegistry, list, set, dict]:
     """스캔 도구 레지스트리 + 확정 Finding sink + 테스트한 (도구,대상) 집합 + 클러스터맵을 돌려준다.
 
     sink: 확정된 Finding 이 쌓이는 list(호출측이 스캔 후 수거). 안 주면 새로 만든다.
@@ -278,7 +279,9 @@ def build_scan_toolbox(session: Any, base_url: str, profile: Any,
         if run_exploit:
             try:
                 from ..verify.exploit import attach_exploit
-                attach_exploit(f, session=None)
+                # advisor: 결정론 UNION 이 컨텍스트를 못 깰 때만 LLM 이 비표준 스타일 제안
+                # (확정은 센티넬 오라클 → 0 FP). 없으면 결정론만.
+                attach_exploit(f, session=None, advisor=poc_advisor)
             except Exception:  # noqa: BLE001
                 pass
         findings.append(f)
@@ -329,7 +332,7 @@ def build_scan_toolbox(session: Any, base_url: str, profile: Any,
                              attacker_headers=getattr(a, "headers", {}) or {},
                              victim_headers=getattr(b, "headers", {}) or {})
             try:
-                found = _real(IDORDetector().run(None, tgt))
+                found = _real(IDORDetector(timeout=6).run(None, tgt))
             except Exception as exc:  # noqa: BLE001
                 return {"confirmed": False, "error": str(exc)[:120]}
             if not found:

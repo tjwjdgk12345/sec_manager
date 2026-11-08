@@ -511,6 +511,26 @@ class Handler(BaseHTTPRequestHandler):
                     )
             finally:
                 conn.close()
+
+        elif parts.path == "/paren":
+            # 취약(SQLi) — but id 를 '괄호로 감싼' 비표준 숫자 컨텍스트: WHERE id = ({pid}).
+            # 탐지(에러기반)는 되지만, 결정론 PoC 빌더의 고정 스타일(따옴표/순수숫자)은 괄호를
+            # 못 깨 UNION 재구성 실패 → LLM 이 '0) UNION SELECT ...-- ' 컨텍스트를 제안해야
+            # 완성형이 된다. (검증형 LLM PoC 생성의 효과 측정용 픽스처)
+            pid = parse_qs(parts.query).get("id", ["1"])[0]
+            conn = _fresh_db()
+            try:
+                cur = conn.execute(
+                    f"SELECT id, name FROM products WHERE id = ({pid})"
+                )
+                rows = cur.fetchall()
+                body = "".join(f"<li>{r[0]}: {r[1]}</li>" for r in rows) or "(no product)"
+                self._send(f"<html><body><ul>{body}</ul></body></html>")
+            except Exception as exc:  # noqa: BLE001 - 오류 기반 신호 노출
+                self._send(f"<html><body><p>SQL error: {exc}</p></body></html>",
+                           status=500)
+            finally:
+                conn.close()
         elif parts.path == "/search_paren":
             # 괄호로 감싼 LIKE 컨텍스트 (Juice Shop 검색 유사): 탈출에 ')) 필요
             q = parse_qs(parts.query).get("q", [""])[0]
