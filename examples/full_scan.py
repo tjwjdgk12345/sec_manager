@@ -121,6 +121,10 @@ def main() -> None:
                     help="하이브리드 멀티에이전트 모드 [기본 ON — --no-guided 로 단일 결정론 오케스트레이터]: "
                     "입력점을 전문가(GuidedAgent)로 — LLM 이 운전(프로브 선택·판정), 결정론이 떠받침"
                     "(중복·최소증거·예산·측정). 확정은 측정 신호 기준(0 FP).")
+    ap.add_argument("--agent", action="store_true",
+                    help="도구선택 에이전트 모드: LLM 이 도구(scan_sqli/scan_xss/check_idor/"
+                    "check_body_idor)를 '골라' 쓴다(운전=LLM, 확정=도구 내부 결정론 0 FP). "
+                    "에이전트가 안 건드린 고가치 표면은 안전망 스윕이 보강. --guided 보다 우선.")
     ap.add_argument("--guided-max", type=int, default=12,
                     help="하이브리드 모드에서 전문가를 돌릴 입력점 상한(실 주입면 우선, 비용 보호)")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
@@ -260,7 +264,22 @@ def main() -> None:
             print(f"    쓰기표면 대상: 저장형XSS {len(stored_targets)}, 본문IDOR {len(body_targets)}, "
                   f"파라미터오염IDOR {len(pp_targets)}")
 
-        if args.guided:
+        if args.agent:
+            # 도구선택 에이전트: LLM 이 도구(scan_sqli/xss, check_idor/body_idor)를 '골라' 쓴다.
+            # 확정은 각 도구 내부 결정론 측정(0 FP). 안전망 스윕이 미검 표면을 보강(리콜 보호).
+            from src.agent.orchestrator import ScanReport
+            from src.agents.agent_scan import run_agent_scan
+            from src.llm.client import OllamaClient
+            _hr("[3/7] 오케스트레이션 [도구선택 에이전트] — LLM 이 도구 선택 + 결정론 확정/안전망")
+            with BrowserSession(headless=args.headless) as session:   # XSS 도구용
+                a_find = run_agent_scan(
+                    profile, origin, OllamaClient(model=args.model),
+                    session=session, auth=auth, max_steps=args.guided_max * 2, verbose=True)
+            report = ScanReport(findings=a_find, near_misses=[])
+            print(f"    도구선택 에이전트: 확정 {len(a_find)}")
+            stages.append({"name": "도구선택 에이전트", "detail": f"확정 {len(a_find)}"})
+            _lap("도구선택 에이전트")
+        elif args.guided:
             # 하이브리드 멀티에이전트: LLM 운전(프로브·판정) + 결정론 측정/가드. 확정=측정 신호(0 FP).
             from src.agent.orchestrator import ScanReport
             from src.agents.guided_runner import run_guided
