@@ -122,6 +122,13 @@ class ReportGenerator:
                                  + (f" (컬럼: `{str(ge['table_columns'])[:160]}`)"
                                     if ge.get("table_columns") else ""))
                     lines.append(f"- 추출 표본 `{col}`: `{str(ge['sample'])[:200]}`")
+                # ② 추가 민감 테이블 — LLM 이 선별(고정 키워드가 놓친 롱테일), 센티넬로 실측 확정
+                add = ge.get("additional") or []
+                if add:
+                    lines.append(f"- **추가 민감 테이블 {len(add)}건 (LLM 선별 → 센티넬 실측 확정)**:")
+                    for a in add:
+                        lines.append(f"    - `{a.get('table')}` 표본 "
+                                     f"`{a.get('sampled_column')}`: `{str(a.get('sample'))[:160]}`")
                 lines.append("")
                 lines.append("```bash")
                 lines.append(ge.get("curl", poc.curl))

@@ -46,6 +46,29 @@ _SYSTEM = (
     "- JSON 객체 하나만, 그 외 텍스트 금지. 설명 금지."
 )
 
+# ② 추출 전략 — 무엇을 뽑을지. 테이블/컬럼 선택은 '열거 불가'(앱마다 스키마 어휘가 다름)라
+# 고정 키워드로는 롱테일(결제카드·보안질답·토큰·잔액 등)을 놓친다. LLM 이 실재 이름을 읽고
+# '의심되면 포함'(recall)으로 고르고, 실제 추출·되읽기 확정은 결정론 센티넬 오라클이 한다(0 FP).
+_TBL_SYSTEM = (
+    "너는 침투테스트 보조자다. SQLi 로 DB 의 **테이블 목록**을 실제로 덤프했다. 아래 이름들 중"
+    " **민감 데이터가 들어있을 가능성이 높은 테이블**을 우선순위로 골라라 — 자격증명·결제카드·"
+    "개인정보·보안질문답·세션/토큰·지갑/잔액·주문/배송주소 등.\n"
+    "**너는 정답을 맞출 필요 없다** — 시스템이 고른 테이블을 실제로 덤프해 확인한다. 그러니"
+    " **의심되면 포함**하라(recall 은 너, 검증은 시스템). 단 상품/카테고리/캡차/챌린지처럼"
+    " 민감하지 않은 건 빼라. 이름만으로 판단하고, **입력에 실재하는 이름만** 써라(새 이름 금지).\n"
+    '반드시 JSON 하나만: {"tables":["Users","Cards","SecurityAnswers"]} (우선순위 순, 최대 N개).'
+)
+
+_COL_SYSTEM = (
+    "너는 침투테스트 보조자다. 민감 테이블의 **컬럼 목록**이다. 데이터 유출 PoC 로 **뽑을 가치가"
+    " 가장 큰 컬럼**을 골라라. 이상적으로 **식별자**(이메일/이름)와 **비밀값**(비밀번호/"
+    "카드번호/보안답/토큰/해시/잔액)을 **쌍**으로. 입력에 **실재하는 컬럼명만** 써라.\n"
+    "식별자는 **사람이 읽는 값(이메일>이름)** 을 우선하고, **외래키(UserId 처럼 …Id 로 끝나는"
+    " 숫자 참조)는 쓰지 마라** — 그건 식별자가 아니라 참조다. 비밀값이야말로 핵심이니 꼭 골라라.\n"
+    '반드시 JSON 하나만: {"identifier":"email","secret":"password","extra":["role"]}'
+    " — 해당 없으면 identifier/secret 은 null, extra 는 빈 배열."
+)
+
 
 class LLMPoCAdvisor:
     def __init__(self, client: Any = None, model: str = "qwen2.5:7b",
@@ -139,6 +162,71 @@ class LLMPoCAdvisor:
             ctx = str(s.get("ctx") or "").strip().strip(".").strip() or "llm-derived"
             out.append((ctx[:40], up, op, sf))
         return out
+
+    # --- ② 추출 전략: 무엇을 뽑을지(비열거 — LLM 니치) -----------------------
+    def rank_tables(self, tables: list[str], max_tables: int = 4) -> list[str]:
+        """실제 덤프된 테이블 목록에서 민감 테이블을 우선순위로 고른다(recall 지향).
+
+        확정이 아니라 '어디를 파볼지' 제안 — 실재 이름으로만 필터하고(환각 제거), 각 테이블의
+        실제 추출·되읽기는 호출측 센티넬 오라클이 확정한다(0 FP). 불가/실패 시 빈 목록(결정론 폴백).
+        """
+        real = [t for t in tables if t]
+        if not real or not self.available():
+            return []
+        user = ("덤프된 테이블 목록(실재):\n" + ", ".join(real[:60])
+                + f"\n민감한 것 최대 {max_tables}개를 우선순위로 JSON 제안.")
+        data = self._chat_json(_TBL_SYSTEM, user)
+        if not isinstance(data, dict):
+            return []
+        lower = {t.lower(): t for t in real}       # 실재 이름으로 정규화(환각/대소문자 교정)
+        out: list[str] = []
+        for name in (data.get("tables") or []):
+            if not isinstance(name, str):
+                continue
+            hit = lower.get(name.strip().lower())
+            if hit and hit not in out:
+                out.append(hit)
+            if len(out) >= max_tables:
+                break
+        if self.verbose and out:
+            print(f"[PoC자문] 민감 테이블 후보: {out}")
+        return out
+
+    def rank_columns(self, table: str, columns: list[str]) -> dict | None:
+        """테이블 컬럼에서 뽑을 식별자/비밀 컬럼을 고른다. 실재 컬럼만. 불가 시 None(휴리스틱 폴백).
+
+        반환: {"identifier": col|None, "secret": col|None, "extra": [col,...]}.
+        """
+        real = [c for c in columns if c]
+        if not real or not self.available():
+            return None
+        user = (f"테이블 '{table}' 의 컬럼(실재):\n" + ", ".join(real[:60])
+                + "\n뽑을 식별자/비밀 컬럼을 JSON 제안.")
+        data = self._chat_json(_COL_SYSTEM, user)
+        if not isinstance(data, dict):
+            return None
+        lower = {c.lower(): c for c in real}
+
+        def _norm(v):
+            return lower.get(v.strip().lower()) if isinstance(v, str) else None
+        ident, secret = _norm(data.get("identifier")), _norm(data.get("secret"))
+        extra = [c for c in (_norm(x) for x in (data.get("extra") or [])) if c]
+        if not (ident or secret or extra):
+            return None
+        return {"identifier": ident, "secret": secret, "extra": extra[:4]}
+
+    def _chat_json(self, system: str, user: str, retries: int = 1) -> dict | None:
+        for _ in range(max(1, retries + 1)):
+            try:
+                result = self.client.chat(
+                    [{"role": "system", "content": system},
+                     {"role": "user", "content": user}])
+            except Exception:  # noqa: BLE001
+                return None
+            data = _parse_json(getattr(result, "content", "") or "")
+            if isinstance(data, dict):
+                return data
+        return None
 
 
 def _parse_json(text: str) -> dict | None:
