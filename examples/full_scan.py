@@ -123,16 +123,21 @@ def main() -> None:
                     help="하이브리드 멀티에이전트 모드 [기본 ON — --no-guided 로 단일 결정론 오케스트레이터]: "
                     "입력점을 전문가(GuidedAgent)로 — LLM 이 운전(프로브 선택·판정), 결정론이 떠받침"
                     "(중복·최소증거·예산·측정). 확정은 측정 신호 기준(0 FP).")
-    ap.add_argument("--agent", action="store_true",
-                    help="도구선택 에이전트 모드: LLM 이 도구(scan_sqli/scan_xss/check_idor/"
+    ap.add_argument("--agent", action=_OnOff, default=True,
+                    help="도구선택 에이전트 모드 [기본 ON — --no-agent 로 끄면 --guided 로]: "
+                    "LLM 이 도구(scan_sqli/scan_xss/check_idor/"
                     "check_body_idor)를 '골라' 쓴다(운전=LLM, 확정=도구 내부 결정론 0 FP). "
                     "에이전트가 안 건드린 고가치 표면은 안전망 스윕이 보강. --guided 보다 우선.")
-    ap.add_argument("--poc-llm-only", action="store_true",
+    ap.add_argument("--poc-llm-only", action=_OnOff, default=True,
                     help="[--agent 전용] PoC 생성 시 결정론 고정 스타일을 끄고 LLM 이 제안한 "
-                    "컨텍스트만 사용(확정은 센티넬 오라클 0 FP 유지). 결정론 운전 최소화 평가용 — "
-                    "PoC 완성도는 LLM 추론에 의존(flaky). 탐지·확정은 영향 없음.")
+                    "컨텍스트만 사용(확정은 센티넬 오라클 0 FP 유지) "
+                    "[기본 ON — --no-poc-llm-only 로 결정론 바닥 복구]. "
+                    "결정론 운전 최소화 — PoC 완성도는 LLM 추론에 의존(flaky). 탐지·확정은 영향 없음.")
     ap.add_argument("--guided-max", type=int, default=12,
                     help="하이브리드 모드에서 전문가를 돌릴 입력점 상한(실 주입면 우선, 비용 보호)")
+    ap.add_argument("--agent-rounds", type=int, default=4,
+                    help="[--agent] 커버리지 재계획 라운드 수(미검 클러스터 되먹임). 높이면 "
+                    "검색 등 후순위 클러스터 커버 확률↑(자원↑, 시간↑) [기본 4]")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
@@ -290,6 +295,7 @@ def main() -> None:
                 a_find = run_agent_scan(
                     profile, origin, OllamaClient(model=args.model),
                     session=session, auth=auth, max_steps=args.guided_max * 2,
+                    max_rounds=args.agent_rounds,
                     poc_fixed=not args.poc_llm_only, verbose=True)
             report = ScanReport(findings=a_find, near_misses=[])
             print(f"    도구선택 에이전트: 확정 {len(a_find)}")
