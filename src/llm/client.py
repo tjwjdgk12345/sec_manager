@@ -60,6 +60,10 @@ class OllamaClient:
       3) 서버 실행(설치 시 자동) — 기본 포트 11434
     """
 
+    # 전역 LLM 토큰 집계(모든 인스턴스·자문층 공유). Ollama 응답의
+    # prompt_eval_count/eval_count 를 chat() 마다 누적. 런 시작 시 reset_usage().
+    _usage: dict[str, int] = {"prompt": 0, "completion": 0, "calls": 0}
+
     def __init__(
         self,
         model: str = "qwen2.5:7b",
@@ -92,6 +96,10 @@ class OllamaClient:
         )
         resp.raise_for_status()
         data = resp.json()
+        u = OllamaClient._usage                       # 전역 토큰 집계(모든 자문층 공유)
+        u["prompt"] += int(data.get("prompt_eval_count") or 0)
+        u["completion"] += int(data.get("eval_count") or 0)
+        u["calls"] += 1
         message = data.get("message", {}) or {}
 
         tool_calls: list[ToolCall] = []
@@ -140,6 +148,18 @@ class OllamaClient:
             return any(n == self.model or n.startswith(self.model) for n in names)
         except requests.RequestException:
             return False
+
+    @classmethod
+    def usage(cls) -> dict[str, int]:
+        """전역 LLM 토큰 사용 누계(prompt/completion/total/calls)."""
+        u = dict(cls._usage)
+        u["total"] = u["prompt"] + u["completion"]
+        return u
+
+    @classmethod
+    def reset_usage(cls) -> None:
+        """런 시작 시 토큰 집계 초기화(제자리 갱신)."""
+        cls._usage.update(prompt=0, completion=0, calls=0)
 
 
 def _extract_inline_tool_calls(content: str) -> tuple[list[ToolCall], int]:

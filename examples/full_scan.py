@@ -181,6 +181,9 @@ def main() -> None:
         timings.append((name, now - _clock["t"]))
         _clock["t"] = now
 
+    from src.llm.client import OllamaClient as _Olc   # 전역 LLM 토큰 집계 초기화
+    _Olc.reset_usage()
+
     advisor = None
     if args.llm_crawl:
         from src.recon.form_advisor import LLMFormAdvisor
@@ -437,6 +440,11 @@ def main() -> None:
         pct = (secs / total * 100) if total else 0
         print(f"    {name:<34} {secs:7.1f}s  ({pct:4.1f}%)")
     print(f"    {'합계':<34} {total:7.1f}s")
+    _u = _Olc.usage()
+    if _u["calls"]:
+        print(f"\n── LLM 토큰 사용({args.model}) ──")
+        print(f"    프롬프트 {_u['prompt']:,} + 생성 {_u['completion']:,} "
+              f"= 합계 {_u['total']:,}  ({_u['calls']}회 호출)")
     print(f"\n완료 — 후보 {len(rep.candidates)}건. HTML 열어서 전체 흐름 확인: {args.html}")
 
 
