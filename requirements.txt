@@ -1,2 +1,4 @@
 selenium>=4.20
 requests>=2.31
+# 데스크톱 앱(src/app, run_gui.bat) 네이티브 창용 — 미설치 시 기본 브라우저로 폴백
+pywebview>=5.0

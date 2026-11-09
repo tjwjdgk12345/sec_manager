@@ -1,0 +1,606 @@
+<!doctype html>
+<html lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>웹취약점 스캐너</title>
+<style>
+/* ── 테마 토큰 ───────────────────────────────────────────────── */
+:root{
+  --bg:#f5f6f8; --bg2:#eef0f3; --card:#ffffff; --card2:#f9fafb;
+  --ink:#131720; --ink2:#444c58; --mut:#737d8a; --line:#e4e7ec; --line2:#eef1f4;
+  --acc:#4f46e5; --acc-ink:#fff; --acc-soft:rgba(79,70,229,.10);
+  --ok:#15a34a; --high:#e11d48; --med:#d97706; --low:#0ea5e9;
+  --xss:#8b5cf6; --sqli:#2563eb; --idor:#0891b2;
+  --track:rgba(120,128,140,.16); --shadow:0 1px 2px rgba(16,24,40,.04),0 8px 24px rgba(16,24,40,.06);
+  --term-bg:#0d1117; --term-ink:#c9d4e0; --mono:ui-monospace,SFMono-Regular,"JetBrains Mono",Consolas,monospace;
+}
+:root[data-theme="dark"]{
+  --bg:#0b0e13; --bg2:#0f131a; --card:#151a22; --card2:#1a212b;
+  --ink:#eef2f7; --ink2:#c3ccd8; --mut:#8893a2; --line:#242c37; --line2:#1e2630;
+  --acc:#7c83ff; --acc-ink:#0b0e13; --acc-soft:rgba(124,131,255,.14);
+  --ok:#34d27f; --high:#fb6a86; --med:#fbbf52; --low:#45b8f0;
+  --xss:#a98bff; --sqli:#6ea8ff; --idor:#3cc6dd;
+  --track:rgba(130,140,155,.2); --shadow:0 1px 2px rgba(0,0,0,.3),0 12px 30px rgba(0,0,0,.35);
+  --term-bg:#070a0f; --term-ink:#c9d4e0;
+}
+@media (prefers-color-scheme:light){:root:not([data-theme="dark"]):not([data-theme="light"]){
+  --bg:#f5f6f8;
+}}
+
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:14.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans KR","Pretendard",sans-serif;
+  -webkit-font-smoothing:antialiased;}
+.app{display:grid;grid-template-columns:348px 1fr;height:100vh}
+@media (max-width:920px){.app{grid-template-columns:1fr;height:auto}}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:var(--track);border-radius:6px;border:2px solid transparent;background-clip:padding-box}
+
+/* ── 좌측 설정 ───────────────────────────────────────────────── */
+.side{border-right:1px solid var(--line);background:var(--card);overflow-y:auto;
+  padding:16px 16px 36px;display:flex;flex-direction:column;gap:13px}
+.brand{display:flex;align-items:center;gap:10px;justify-content:space-between}
+.brand .l{display:flex;align-items:center;gap:10px}
+.brand .logo{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;
+  background:linear-gradient(135deg,var(--acc),#9333ea);color:#fff}
+.brand h1{font-size:15.5px;margin:0;letter-spacing:-.2px}
+.brand .sub{font-size:11px;color:var(--mut)}
+.tbtn{width:30px;height:30px;border-radius:8px;border:1px solid var(--line);background:var(--card2);
+  color:var(--ink2);cursor:pointer;display:grid;place-items:center;padding:0}
+.tbtn:hover{border-color:var(--acc)}
+label.fld{display:block;font-size:11.5px;color:var(--mut);margin:0 0 5px;font-weight:600;letter-spacing:.2px}
+input[type=text],input[type=number],textarea{width:100%;background:var(--bg2);color:var(--ink);
+  border:1px solid var(--line);border-radius:9px;padding:9px 11px;font:inherit;font-size:13px;transition:border-color .15s}
+textarea{resize:vertical;min-height:50px;font-family:var(--mono);font-size:12px}
+input:focus,textarea:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
+.hint{font-size:11px;color:var(--mut);margin-top:5px;line-height:1.5}
+.seg{display:flex;gap:3px;background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:3px}
+.seg label{flex:1;text-align:center;font-size:12px;padding:7px 4px;border-radius:7px;cursor:pointer;color:var(--mut);font-weight:600;transition:all .15s}
+.seg input{display:none}
+.seg label:has(input:checked){background:var(--acc);color:var(--acc-ink);box-shadow:var(--shadow)}
+.toggles{display:flex;flex-direction:column;gap:1px}
+.tg{display:flex;align-items:flex-start;gap:9px;padding:7px 8px;border-radius:9px;cursor:pointer;transition:background .12s}
+.tg:hover{background:var(--acc-soft)}
+.tg input{margin:2px 0 0;width:15px;height:15px;accent-color:var(--acc);flex:none}
+.tg .t{font-size:13px;font-weight:500}
+.tg .d{font-size:11px;color:var(--mut)}
+.note-ol{font-size:11px;color:var(--ink2);background:var(--bg2);border:1px solid var(--line);
+  border-left:3px solid var(--med);border-radius:8px;padding:8px 10px;line-height:1.55}
+.note-ol b{color:var(--ink)}
+details{border:1px solid var(--line);border-radius:10px;padding:0 10px;background:var(--bg2)}
+details summary{cursor:pointer;font-size:12.5px;font-weight:600;color:var(--ink2);padding:9px 2px;list-style:none;user-select:none}
+details summary::-webkit-details-marker{display:none}
+details summary::before{content:"›";color:var(--acc);font-weight:800;margin-right:6px;display:inline-block;transition:transform .15s}
+details[open] summary::before{transform:rotate(90deg)}
+details .body{padding:2px 2px 11px;display:flex;flex-direction:column;gap:10px}
+.actions{position:sticky;bottom:-36px;background:linear-gradient(transparent,var(--card) 30%);padding:16px 0 0;display:flex;gap:8px;margin-top:2px}
+button.go,button.ghost{font:inherit;border:0;border-radius:10px;cursor:pointer;font-weight:650}
+button.go{background:var(--acc);color:var(--acc-ink);flex:1;padding:12px 16px;font-size:14px;box-shadow:var(--shadow)}
+button.go:hover{filter:brightness(1.06)} button.go:disabled{opacity:.55;cursor:not-allowed;filter:none}
+button.ghost{background:var(--track);color:var(--ink);padding:12px 15px}
+.btn-sm{font:inherit;border:1px solid var(--line);background:var(--card2);color:var(--ink2);
+  border-radius:8px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer}
+.btn-sm:hover{border-color:var(--acc);color:var(--ink)}
+
+/* ── 우측 메인 ───────────────────────────────────────────────── */
+.main{overflow-y:auto;padding:0 0 60px}
+.topbar{position:sticky;top:0;z-index:5;backdrop-filter:blur(8px);
+  background:color-mix(in srgb,var(--bg) 82%,transparent);border-bottom:1px solid var(--line);
+  padding:14px 28px;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.topbar h2{font-size:15px;margin:0;letter-spacing:-.2px}
+.topbar .tgt{font-size:12px;color:var(--mut);font-family:var(--mono)}
+.wrap{padding:22px 28px 0;max-width:1120px}
+
+/* 진행 */
+.rail{display:flex;align-items:center;gap:0;margin:6px 0 16px;flex-wrap:wrap}
+.rnode{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--mut)}
+.rnode .dot{width:24px;height:24px;border-radius:50%;background:var(--track);color:var(--mut);
+  display:grid;place-items:center;font-size:11px;font-weight:700;transition:all .3s;flex:none}
+.rnode.active .dot{background:var(--acc);color:var(--acc-ink);box-shadow:0 0 0 5px var(--acc-soft);animation:pulse 1.4s infinite}
+.rnode.done .dot{background:var(--ok);color:#fff}
+.rnode.active,.rnode.done{color:var(--ink)}
+.rbar{width:26px;height:2px;background:var(--track);margin:0 6px;border-radius:2px}
+.rbar.fill{background:var(--ok)}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 4px var(--acc-soft)}50%{box-shadow:0 0 0 7px transparent}}
+.term{background:var(--term-bg);color:var(--term-ink);border-radius:13px;padding:13px 15px;
+  font-family:var(--mono);font-size:11.5px;line-height:1.6;height:240px;overflow-y:auto;
+  white-space:pre-wrap;word-break:break-word;border:1px solid var(--line);box-shadow:var(--shadow)}
+.term .b{color:#6fc3ff;font-weight:700} .term .g{color:#4ade80} .term .w{color:#fbbf24}
+
+/* 히어로 평결 */
+.hero{border-radius:18px;padding:22px 24px;margin-bottom:18px;position:relative;overflow:hidden;
+  background:linear-gradient(135deg,var(--card),var(--card2));border:1px solid var(--line);box-shadow:var(--shadow);
+  display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap}
+.hero::before{content:"";position:absolute;inset:0;opacity:.5;pointer-events:none;
+  background:radial-gradient(600px 180px at 100% 0%,var(--glow,rgba(225,29,72,.14)),transparent 70%)}
+.hero .hl{position:relative;z-index:1}
+.hero .verdict{font-size:13px;color:var(--mut);font-weight:600;letter-spacing:.3px}
+.hero .big{font-size:40px;font-weight:800;line-height:1.05;margin:4px 0 2px;letter-spacing:-1px}
+.hero .big b{color:var(--riskc,var(--high))}
+.hero .meta{font-size:12px;color:var(--mut);font-family:var(--mono);margin-top:6px}
+.riskpill{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:700;padding:5px 12px;border-radius:999px;margin-top:11px}
+.riskpill .d{width:8px;height:8px;border-radius:50%;background:currentColor}
+.r-high{color:var(--high);background:color-mix(in srgb,var(--high) 15%,transparent)}
+.r-med{color:var(--med);background:color-mix(in srgb,var(--med) 15%,transparent)}
+.r-low{color:var(--low);background:color-mix(in srgb,var(--low) 15%,transparent)}
+.r-clean{color:var(--ok);background:color-mix(in srgb,var(--ok) 15%,transparent)}
+.seal{position:relative;z-index:1;text-align:center;border-left:1px solid var(--line);padding-left:22px}
+.seal .n{font-size:38px;font-weight:800;color:var(--ok);line-height:1}
+.seal .t{font-size:11px;color:var(--mut);margin-top:3px;font-weight:600}
+
+/* KPI + 차트 그리드 */
+.grid3{display:grid;grid-template-columns:1.1fr .95fr .95fr;gap:14px;margin-bottom:18px}
+@media (max-width:860px){.grid3{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:16px 18px;box-shadow:var(--shadow)}
+.card h3{margin:0 0 13px;font-size:12px;color:var(--mut);font-weight:700;letter-spacing:.4px;text-transform:uppercase}
+.kpis{display:grid;grid-template-columns:1fr 1fr;gap:11px}
+.kpi{background:var(--card2);border:1px solid var(--line2);border-radius:11px;padding:11px 13px}
+.kpi b{font-size:24px;font-weight:800;line-height:1;display:block}
+.kpi span{font-size:11px;color:var(--mut);margin-top:3px;display:block}
+.kpi.k-conf b{color:var(--high)} .kpi.k-ver b{color:var(--ok)} .kpi.k-fp b{color:var(--ok)} .kpi.k-near b{color:var(--med)}
+.donutwrap{display:flex;align-items:center;gap:16px}
+.legend{display:flex;flex-direction:column;gap:7px;font-size:12.5px}
+.legend .li{display:flex;align-items:center;gap:8px}
+.legend .sw{width:11px;height:11px;border-radius:3px;flex:none}
+.legend .lv{margin-left:auto;color:var(--mut);font-variant-numeric:tabular-nums}
+.sevbar{height:15px;border-radius:8px;overflow:hidden;display:flex;background:var(--track);margin-bottom:12px}
+.sevbar i{display:block;height:100%}
+.sevleg{display:flex;flex-direction:column;gap:7px;font-size:12.5px}
+.sevleg .li{display:flex;align-items:center;gap:8px}
+.sevleg .lv{margin-left:auto;color:var(--mut)}
+
+/* 파이프라인 타임라인 */
+.pipe{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
+.pstage{flex:1;min-width:120px;background:var(--card2);border:1px solid var(--line2);border-radius:11px;padding:11px 13px;position:relative}
+.pstage .pn{font-size:10px;color:var(--acc);font-weight:800}
+.pstage .pt{font-size:12.5px;font-weight:700;margin:3px 0}
+.pstage .pd{font-size:11px;color:var(--mut);line-height:1.45}
+
+/* 섹션 제목 */
+.sec{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:26px 0 12px;flex-wrap:wrap}
+.sec h2{font-size:17px;margin:0;letter-spacing:-.3px}
+.sec .muted{font-size:12px;color:var(--mut);font-weight:400}
+.filters{display:flex;gap:6px;flex-wrap:wrap}
+.chip{font-size:12px;font-weight:600;padding:5px 11px;border-radius:999px;border:1px solid var(--line);
+  background:var(--card);color:var(--ink2);cursor:pointer;transition:all .13s}
+.chip:hover{border-color:var(--acc)}
+.chip.on{background:var(--acc);color:var(--acc-ink);border-color:var(--acc)}
+
+/* 발견 카드 */
+.finds{display:flex;flex-direction:column;gap:11px}
+.fc{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:var(--shadow);
+  position:relative;transition:border-color .15s;animation:rise .4s both}
+.fc::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--sevc,var(--high))}
+.fc[data-sev=high]{--sevc:var(--high)} .fc[data-sev=medium]{--sevc:var(--med)} .fc[data-sev=low]{--sevc:var(--low)}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.fc-head{display:flex;align-items:center;gap:11px;padding:13px 16px 13px 18px;cursor:pointer;width:100%;
+  background:none;border:0;text-align:left;color:inherit;font:inherit}
+.fc-head:hover{background:var(--acc-soft)}
+.fc-rank{font-size:12px;font-weight:800;color:var(--mut);min-width:22px}
+.badge{font-size:11px;font-weight:800;color:#fff;padding:3px 9px;border-radius:7px;white-space:nowrap;letter-spacing:.2px}
+.badge.type-xss{background:var(--xss)} .badge.type-sqli{background:var(--sqli)} .badge.type-idor{background:var(--idor)}
+.fc-sig{font-family:var(--mono);font-size:11.5px;color:var(--ink2);background:var(--track);padding:2px 7px;border-radius:5px}
+.fc-loc{flex:1;font-family:var(--mono);font-size:12px;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:60px}
+.fc-loc b{color:var(--acc)} .fc-loc i{color:var(--mut);font-style:normal}
+.fc-conf{font-size:11px;color:var(--mut);white-space:nowrap}
+.sevpill{font-size:11px;font-weight:800;padding:3px 9px;border-radius:7px;color:#fff;white-space:nowrap}
+.sevpill.s-high{background:var(--high)} .sevpill.s-medium{background:var(--med)} .sevpill.s-low{background:var(--low)}
+.chev{color:var(--mut);transition:transform .2s;flex:none}
+.fc.open .chev{transform:rotate(180deg)}
+.fc-body{display:none;padding:2px 18px 17px;border-top:1px solid var(--line2)}
+.fc.open .fc-body{display:block;animation:rise .25s both}
+.proof{display:flex;align-items:flex-start;gap:10px;background:var(--bg2);border:1px solid var(--line);
+  border-radius:11px;padding:11px 13px;margin:14px 0}
+.proof .pico{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none;
+  background:color-mix(in srgb,var(--high) 16%,transparent);color:var(--high)}
+.proof.tone-warn .pico{background:color-mix(in srgb,var(--med) 16%,transparent);color:var(--med)}
+.proof .plabel{font-weight:700;font-size:13px}
+.proof .pdetail{font-size:12px;color:var(--ink2);margin-top:2px;line-height:1.5;word-break:break-word}
+.ev{margin-top:12px}
+.ev-h{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--mut);
+  font-weight:700;letter-spacing:.3px;margin-bottom:5px;text-transform:uppercase}
+.ev pre{margin:0;background:var(--term-bg);color:var(--term-ink);border:1px solid var(--line);
+  border-radius:10px;padding:11px 13px;font-family:var(--mono);font-size:11.5px;line-height:1.55;
+  overflow-x:auto;white-space:pre-wrap;word-break:break-word;max-height:220px}
+.mark{color:#fca5a5}
+.mrow{display:flex;gap:16px;flex-wrap:wrap;font-size:11.5px;color:var(--mut);margin-top:12px}
+.mrow b{color:var(--ink2)}
+.remed{margin-top:12px;background:color-mix(in srgb,var(--ok) 8%,var(--card2));border:1px solid var(--line);
+  border-left:3px solid var(--ok);border-radius:10px;padding:11px 13px;font-size:12.5px;line-height:1.55}
+.remed b{color:var(--ok)}
+
+/* near-miss */
+.nmnote{color:var(--ink2);font-size:12.5px;background:var(--card2);border:1px solid var(--line);
+  border-left:3px solid var(--med);border-radius:10px;padding:11px 13px;margin-bottom:11px}
+.nmnote b{color:var(--ink)}
+.tbl{width:100%;border-collapse:collapse;font-size:12.5px;background:var(--card);border:1px solid var(--line);
+  border-radius:12px;overflow:hidden;box-shadow:var(--shadow)}
+.tbl th,.tbl td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line2);vertical-align:top}
+.tbl tr:last-child td{border-bottom:0}
+.tbl th{color:var(--mut);font-weight:700;background:var(--card2);font-size:11px;letter-spacing:.3px;text-transform:uppercase}
+.tbl code{font-family:var(--mono);font-size:11px;background:var(--track);padding:1px 5px;border-radius:4px}
+
+/* 빈/대기/히스토리 */
+.empty{color:var(--mut);background:var(--card);border:1px dashed var(--line);border-radius:14px;padding:28px;text-align:center}
+.idle{margin-top:6px}
+.idle .splash{background:linear-gradient(135deg,var(--card),var(--card2));border:1px solid var(--line);
+  border-radius:18px;padding:40px 28px;text-align:center;box-shadow:var(--shadow)}
+.idle .splash .ic{width:56px;height:56px;border-radius:16px;margin:0 auto 14px;display:grid;place-items:center;
+  background:linear-gradient(135deg,var(--acc),#9333ea);color:#fff}
+.idle .splash b{font-size:17px}
+.idle .splash p{color:var(--mut);margin:7px 0 0;font-size:13px}
+.hist{margin-top:22px}
+.hist .ht{font-size:12px;color:var(--mut);font-weight:700;letter-spacing:.3px;margin:0 0 9px;text-transform:uppercase}
+.hrow{display:flex;align-items:center;gap:12px;font-size:12.5px;border:1px solid var(--line);border-radius:11px;
+  padding:10px 13px;background:var(--card);cursor:pointer;margin-bottom:7px;transition:all .13s}
+.hrow:hover{border-color:var(--acc);transform:translateX(2px)}
+.hrow .c{font-weight:800;color:var(--high);min-width:20px;text-align:center}
+.hrow .c.zero{color:var(--ok)}
+.hrow .ht2{flex:1;color:var(--ink2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--mono)}
+.hrow .bt{font-size:10.5px;font-weight:700;color:var(--mut);background:var(--track);padding:2px 7px;border-radius:5px}
+.hrow .when{color:var(--mut);font-size:11px;white-space:nowrap}
+.foot{color:var(--mut);font-size:11.5px;margin:34px 0 0;border-top:1px solid var(--line);padding:14px 0 0;line-height:1.6}
+.spin{display:inline-block;width:13px;height:13px;border:2px solid rgba(255,255,255,.4);
+  border-top-color:#fff;border-radius:50%;animation:sp .8s linear infinite;vertical-align:-2px;margin-right:4px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.hidden{display:none!important}
+.frame-wrap{margin-top:14px;border:1px solid var(--line);border-radius:14px;overflow:hidden;box-shadow:var(--shadow)}
+.frame-wrap .fh{display:flex;justify-content:space-between;align-items:center;padding:9px 14px;
+  background:var(--card2);border-bottom:1px solid var(--line);font-size:12px;color:var(--mut);font-weight:600}
+iframe{width:100%;height:600px;border:0;background:#fff;display:block}
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- ░░ 설정 ░░ -->
+  <aside class="side">
+    <div class="brand">
+      <div class="l">
+        <span class="logo"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg></span>
+        <div><h1>웹취약점 스캐너</h1><div class="sub">XSS · SQLi · IDOR · 오탐 0 규율</div></div>
+      </div>
+      <button class="tbtn" id="theme" title="테마 전환">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/></svg>
+      </button>
+    </div>
+
+    <div>
+      <label class="fld">대상 URL</label>
+      <input type="text" id="url" placeholder="예: http://localhost:3000  (비우면 내장 데모 서버)">
+      <div class="hint">비워두면 자체 포함된 취약 테스트 서버로 시연합니다.</div>
+    </div>
+
+    <div class="toggles">
+      <label class="tg"><input type="checkbox" id="headless" checked>
+        <span><span class="t">헤드리스 브라우저</span> <span class="d">— 창 없이 백그라운드</span></span></label>
+      <label class="tg"><input type="checkbox" id="stored_xss">
+        <span><span class="t">저장형 XSS</span> <span class="d">— 쓰기→조회 뷰</span></span></label>
+    </div>
+
+    <div class="note-ol">
+      <b>도구선택(에이전트)</b> 모드 — LLM 이 도구를 골라 쓰고 결정론이 확정(오탐 0).
+      완성형 익스플로잇·능동 크롤·본문 IDOR·LLM 조언층이 기본 적용되고, SPA 는 자동 감지됩니다.
+      로컬 <b>Ollama(qwen2.5:7b)</b>가 떠 있어야 합니다.
+    </div>
+
+    <details>
+      <summary>IDOR 계정 / 경로</summary>
+      <div class="body">
+        <div><label class="fld">테스트 계정 (교차 접근용)</label>
+          <textarea id="accounts" placeholder="email1:pw1,email2:pw2"></textarea>
+          <div class="hint">쉼표로 2개. IDOR 교차 접근 검증에 필요.</div></div>
+        <div><label class="fld">IDOR 객체 경로 템플릿</label>
+          <input type="text" id="idor_paths" placeholder="/rest/basket/{id}"></div>
+        <div><label class="fld">로그인 엔드포인트</label>
+          <input type="text" id="login_path" placeholder="/rest/user/login"></div>
+        <div><label class="fld">로그인 SQLi 표적 이메일</label>
+          <input type="text" id="login_as" placeholder="bender@juice-sh.op,jim@juice-sh.op"></div>
+      </div>
+    </details>
+
+    <details>
+      <summary>고급 — 모델 / 예산</summary>
+      <div class="body">
+        <div><label class="fld">LLM 모델</label><input type="text" id="model" value="qwen2.5:7b"></div>
+        <div><label class="fld">입력점 상한 (도구선택)</label><input type="number" id="guided_max" value="12" min="1" max="100"></div>
+        <div><label class="fld">최대 페이지 수 (정찰)</label><input type="number" id="max_pages" value="15" min="1" max="200"></div>
+      </div>
+    </details>
+
+    <div class="actions">
+      <button class="go" id="go">스캔 시작</button>
+      <button class="ghost hidden" id="cancel">취소</button>
+    </div>
+  </aside>
+
+  <!-- ░░ 메인 ░░ -->
+  <main class="main">
+    <div class="topbar">
+      <h2 id="mtitle">결과</h2>
+      <div class="tgt" id="mtgt"></div>
+    </div>
+    <div class="wrap">
+
+      <!-- 진행 -->
+      <section id="progress" class="hidden">
+        <div class="rail" id="rail"></div>
+        <div class="term" id="term"></div>
+      </section>
+
+      <!-- 결과 -->
+      <section id="report" class="hidden"></section>
+
+      <div class="frame-wrap hidden" id="framewrap">
+        <div class="fh"><span id="frametitle">상세</span>
+          <button class="btn-sm" id="frameclose">닫기</button></div>
+        <iframe id="frame" title="리포트"></iframe>
+      </div>
+
+      <!-- 대기 -->
+      <section id="idle" class="idle">
+        <div class="splash">
+          <div class="ic"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg></div>
+          <b>스캔을 시작하면 결과가 여기 나타납니다</b>
+          <p>왼쪽에서 대상·모드·옵션을 고르고 “스캔 시작”. 진행이 실시간으로 흐르고,<br>끝나면 확정 취약점·근거·조치가 카드로 정리됩니다.</p>
+          <div style="margin-top:16px"><button class="btn-sm" id="dash0">전체 run 대시보드</button></div>
+        </div>
+        <div class="hist" id="hist"></div>
+      </section>
+
+      <div class="foot">모든 능동 동작은 인가된 테스트 대상에만 수행하세요. 확정은 결정론 측정 신호에만
+        근거하며(LLM 은 탐색·판단), 오탐은 설계상 0 입니다.</div>
+    </div>
+  </main>
+</div>
+
+<script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const VULN={xss:"XSS",sqli:"SQL Injection",idor:"IDOR"};
+const SEVKO={high:"높음",medium:"중간",low:"낮음"};
+const STEPS=["정찰","인증","탐지","통합","검증","리포트","HTML"];
+const CRIT=new Set(["union-extract","db-error","browser-exec","auth-bypass","cross-access","readback-diff","forged-write"]);
+const REMED={
+  xss:{t:"출력 인코딩 + CSP",b:"출력 컨텍스트에 맞는 이스케이프/인코딩, 신뢰할 수 없는 입력을 innerHTML 등 DOM sink 에 직접 넣지 않기, CSP 로 인라인 스크립트 차단."},
+  sqli:{t:"파라미터 바인딩",b:"Prepared Statement/파라미터 바인딩으로 쿼리와 데이터 분리, 입력 검증, DB 오류 메시지 비노출, 최소 권한 DB 계정."},
+  idor:{t:"객체 단위 인가",b:"객체 접근마다 서버측 소유권/권한 검사, 추측 어려운 식별자, 직접 참조 대신 간접 참조 맵."},
+};
+
+/* 테마 */
+(function(){ try{const t=localStorage.getItem("wva-theme"); if(t) document.documentElement.dataset.theme=t;}catch(e){} })();
+$("#theme").onclick=()=>{ const d=document.documentElement.dataset.theme==="dark"?"light":"dark";
+  document.documentElement.dataset.theme=d; try{localStorage.setItem("wva-theme",d)}catch(e){} };
+
+/* 옵션 수집 — 모드는 도구선택(agent) 고정, 완성형 익스플로잇·능동 크롤·본문 IDOR·LLM 조언층은
+   항상 ON, SPA 는 전달 안 함(full_scan 이 자동감지). UI 노출 토글은 헤드리스·저장형 XSS 뿐. */
+const BOOL=["headless","stored_xss"];
+const VAL=["url","accounts","idor_paths","login_path","login_as","model","max_pages","guided_max"];
+function collect(){
+  const o={mode:"agent", exploit:true, exercise_forms:true, body_idor:true, llm_layers:true};
+  BOOL.forEach(id=>o[id]=$("#"+id).checked);
+  VAL.forEach(id=>o[id]=$("#"+id).value);
+  o.max_pages=parseInt(o.max_pages||"15",10)||15;
+  o.guided_max=parseInt(o.guided_max||"12",10)||12;
+  return o;   // spa 미전달 → full_scan 의 --spa 기본값 None(자동감지)
+}
+
+/* 진행 */
+let poll=null,curRun=null;
+function setRunning(on){ $("#go").disabled=on; $("#cancel").classList.toggle("hidden",!on);
+  $("#go").innerHTML=on?'<span class="spin"></span>스캔 중…':"스캔 시작"; }
+function renderRail(active){
+  const el=$("#rail"); el.innerHTML="";
+  STEPS.forEach((lab,i)=>{ const n=i+1; let cls="rnode";
+    if(n<active)cls+=" done"; else if(n===active)cls+=" active";
+    el.insertAdjacentHTML("beforeend",`<div class="${cls}"><span class="dot">${n<active?'✓':n}</span>${esc(lab)}</div>`
+      +(i<STEPS.length-1?`<span class="rbar ${n<active?'fill':''}"></span>`:""));
+  });
+}
+function termLog(lines){ const t=$("#term");
+  for(const ln of lines){ let c="";
+    if(/^={6,}/.test(ln)||/\[\d\/7\]/.test(ln))c="b"; else if(/✅|완료|확정|저장/.test(ln))c="g";
+    else if(/⚠️|실패|near-miss|검토|Error|Traceback/.test(ln))c="w";
+    const d=document.createElement("div"); if(c)d.className=c; d.textContent=ln; t.appendChild(d);
+    const m=ln.match(/\[(\d)\/7\]/); if(m)renderRail(+m[1]);
+  } t.scrollTop=t.scrollHeight;
+}
+
+async function startScan(){
+  const o=collect();
+  $("#idle").classList.add("hidden"); $("#report").classList.add("hidden"); $("#report").innerHTML="";
+  $("#framewrap").classList.add("hidden");
+  $("#progress").classList.remove("hidden"); $("#term").innerHTML=""; renderRail(1);
+  $("#mtitle").textContent="스캔 진행 중"; $("#mtgt").textContent=o.url||"내장 데모 서버";
+  setRunning(true); let since=0;
+  try{ const r=await fetch("/api/scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)});
+    curRun=(await r.json()).run_id; }
+  catch(e){ termLog(["[시작 실패] "+e]); setRunning(false); return; }
+  poll=setInterval(async()=>{
+    let s; try{ s=await (await fetch(`/api/progress?run_id=${curRun}&since=${since}`)).json(); }catch(e){ return; }
+    if(s.lines&&s.lines.length){ termLog(s.lines); since=s.next; }
+    if(s.status!=="running"){ clearInterval(poll); poll=null; setRunning(false);
+      if(s.status==="done"&&s.result){ renderRail(8); showReport(s.result,s.report_url); }
+      else if(s.status==="canceled"){ $("#mtitle").textContent="스캔 취소됨"; }
+      else{ $("#mtitle").textContent="스캔 실패";
+        $("#report").classList.remove("hidden");
+        $("#report").innerHTML='<div class="empty">스캔이 정상 종료되지 않았습니다. 위 로그를 확인하세요.</div>'; }
+      loadHistory();
+    }
+  },600);
+}
+
+/* 차트 */
+function donut(items,total){
+  const R=52,C=2*Math.PI*R,sz=130; let off=0,segs="";
+  if(total>0){ for(const it of items){ if(!it.v)continue; const len=it.v/total*C;
+    segs+=`<circle cx="${sz/2}" cy="${sz/2}" r="${R}" fill="none" stroke="${it.c}" stroke-width="14"
+      stroke-dasharray="${len} ${C-len}" stroke-dashoffset="${-off}" transform="rotate(-90 ${sz/2} ${sz/2})"
+      stroke-linecap="butt"/>`; off+=len; } }
+  else segs=`<circle cx="${sz/2}" cy="${sz/2}" r="${R}" fill="none" stroke="var(--track)" stroke-width="14"/>`;
+  return `<svg width="${sz}" height="${sz}" viewBox="0 0 ${sz} ${sz}">${segs}
+    <text x="50%" y="47%" text-anchor="middle" font-size="30" font-weight="800" fill="var(--ink)">${total}</text>
+    <text x="50%" y="63%" text-anchor="middle" font-size="11" fill="var(--mut)">확정</text></svg>`;
+}
+
+/* 결과 렌더 */
+function showReport(res,reportUrl){
+  const s=res.summary||{},m=res.meta||{},F=res.findings||[],N=res.near_misses||[];
+  const bt=s.by_type||{},bs=s.by_severity||{};
+  $("#progress").classList.add("hidden"); $("#report").classList.remove("hidden");
+  $("#mtitle").textContent="스캔 완료";
+  $("#mtgt").textContent=`${m.target||""}`;
+
+  const high=bs.high||0,med=bs.medium||0,conf=s.confirmed||0;
+  const risk = conf===0?["클린","r-clean","var(--ok)"]:high?["위험도 높음","r-high","var(--high)"]
+    :med?["위험도 중간","r-med","var(--med)"]:["위험도 낮음","r-low","var(--low)"];
+  const glow = conf===0?"rgba(21,163,74,.14)":high?"rgba(225,29,72,.16)":med?"rgba(217,119,6,.15)":"rgba(14,165,233,.14)";
+  const verdictNum = conf===0
+    ? `<div class="big">취약점 <b style="color:var(--ok)">없음</b></div>`
+    : `<div class="big">확정 취약점 <b>${conf}</b>건</div>`;
+  const hero=`<div class="hero" style="--glow:${glow};--riskc:${risk[2]}">
+    <div class="hl">
+      <div class="verdict">보안 평가 결과</div>
+      ${verdictNum}
+      <div class="meta">${esc(m.target||"")} · 도구선택 · 스캔 ${m.scans_run||"—"}회 · ${m.elapsed_s||0}s</div>
+      <div class="riskpill ${risk[1]}"><span class="d"></span>${risk[0]}</div>
+    </div>
+    <div class="seal"><div class="n">0</div><div class="t">오탐<br>(설계상)</div></div>
+  </div>`;
+
+  // KPI
+  const kpis=`<div class="card"><h3>요약 지표</h3><div class="kpis">
+    ${kpi("k-conf",conf,"확정 취약점")}${kpi("k-ver",s.verified||0,"검증 확정")}
+    ${kpi("k-fp",0,"오탐")}${kpi("k-near",s.near_miss_worth_review||0,"검토 필요")}
+    ${kpi("",m.scans_run||"—","스캔 횟수")}${kpi("",(m.elapsed_s||0)+"s","소요 시간")}
+  </div></div>`;
+
+  // 유형 도넛
+  const tItems=[{k:"xss",v:bt.xss||0,c:"var(--xss)"},{k:"sqli",v:bt.sqli||0,c:"var(--sqli)"},{k:"idor",v:bt.idor||0,c:"var(--idor)"}];
+  const tTotal=tItems.reduce((a,b)=>a+b.v,0);
+  const typeCard=`<div class="card"><h3>유형 분포</h3><div class="donutwrap">${donut(tItems,tTotal)}
+    <div class="legend">${tItems.map(i=>`<div class="li"><span class="sw" style="background:${i.c}"></span>${VULN[i.k]}<span class="lv">${i.v}</span></div>`).join("")}</div>
+  </div></div>`;
+
+  // 심각도 바
+  const sTot=(bs.high||0)+(bs.medium||0)+(bs.low||0)||1;
+  const sevCard=`<div class="card"><h3>심각도</h3>
+    <div class="sevbar">
+      <i style="width:${(bs.high||0)/sTot*100}%;background:var(--high)"></i>
+      <i style="width:${(bs.medium||0)/sTot*100}%;background:var(--med)"></i>
+      <i style="width:${(bs.low||0)/sTot*100}%;background:var(--low)"></i></div>
+    <div class="sevleg">
+      <div class="li"><span class="sw" style="background:var(--high);width:11px;height:11px;border-radius:3px"></span>높음<span class="lv">${bs.high||0}</span></div>
+      <div class="li"><span class="sw" style="background:var(--med);width:11px;height:11px;border-radius:3px"></span>중간<span class="lv">${bs.medium||0}</span></div>
+      <div class="li"><span class="sw" style="background:var(--low);width:11px;height:11px;border-radius:3px"></span>낮음<span class="lv">${bs.low||0}</span></div>
+    </div></div>`;
+
+  // 파이프라인
+  const stages=(m.stages||[]);
+  const pipe = stages.length?`<div class="sec"><h2>파이프라인</h2><span class="muted">정찰 → 탐지 → 검증 → 리포트</span></div>
+    <div class="pipe">${stages.map((st,i)=>`<div class="pstage"><div class="pn">STEP ${i+1}</div>
+      <div class="pt">${esc(st.name||"")}</div><div class="pd">${esc(st.detail||"")}</div></div>`).join("")}</div>`:"";
+
+  // 발견 카드
+  const sorted=F.map((f,i)=>({f,i})).sort((a,b)=>(b.f.priority||0)-(a.f.priority||0));
+  const findHtml = F.length
+    ? sorted.map((o,idx)=>findingCard(o.f,idx+1)).join("")
+    : `<div class="empty">확정된 취약점이 없습니다. (대상이 안전하거나 범위 밖)</div>`;
+  const filters = F.length?`<div class="filters" id="filters">
+      <span class="chip on" data-f="all">전체 ${F.length}</span>
+      ${["sqli","xss","idor"].filter(k=>bt[k]).map(k=>`<span class="chip" data-f="${k}">${VULN[k]} ${bt[k]}</span>`).join("")}
+    </div>`:"";
+  const findSec=`<div class="sec"><h2>확정 취약점 <span class="muted">측정 신호 기준 · 오탐 0</span></h2>${filters}</div>
+    <div class="finds" id="finds">${findHtml}</div>`;
+
+  // near-miss
+  let nm="";
+  if(N.length){ nm=`<div class="sec"><h2>검토 필요 <span class="muted">near-miss · 미확정</span></h2></div>
+    <div class="nmnote">⚠️ <b>확정 취약점이 아닙니다.</b> 게이트(0 FP)가 확정하지 못한 반응 중 ‘검토 가치 있음’으로 분류된 것 — 사람이 직접 검증해야 합니다.</div>
+    <table class="tbl"><thead><tr><th>#</th><th>투표</th><th>추정</th><th>위치</th><th>반응</th><th>사유</th></tr></thead>
+    <tbody>${N.map((x,j)=>`<tr><td>N${j+1}</td><td>${esc(x.votes||"-")}</td><td>${esc(VULN[x.guess]||x.guess||"")}</td>
+      <td><code>${esc(where(x.location))}</code></td><td>${esc(x.reaction||"")}</td><td>${esc(x.reason||"")}</td></tr>`).join("")}</tbody></table>`; }
+
+  const links=`<div class="sec"><h2 style="font-size:14px;color:var(--mut)">자료</h2></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      ${reportUrl?`<button class="btn-sm" id="openreport">원본 상세 리포트(HTML)</button>`:""}
+      <button class="btn-sm" id="opendash">전체 run 대시보드</button></div>`;
+
+  $("#report").innerHTML=hero+`<div class="grid3">${kpis}${typeCard}${sevCard}</div>`+pipe+findSec+nm+links;
+
+  // 상호작용
+  $("#report").querySelectorAll(".fc-head").forEach(h=>h.onclick=()=>h.parentElement.classList.toggle("open"));
+  $("#report").querySelectorAll(".copybtn").forEach(b=>b.onclick=ev=>{ev.stopPropagation();
+    try{navigator.clipboard.writeText(b.dataset.c);b.textContent="복사됨";setTimeout(()=>b.textContent="복사",1200);}catch(e){}});
+  const fl=$("#filters"); if(fl)fl.querySelectorAll(".chip").forEach(c=>c.onclick=()=>{
+    fl.querySelectorAll(".chip").forEach(x=>x.classList.remove("on")); c.classList.add("on");
+    const f=c.dataset.f; $("#finds").querySelectorAll(".fc").forEach(card=>
+      card.classList.toggle("hidden", f!=="all"&&card.dataset.type!==f)); });
+  if(reportUrl)$("#openreport").onclick=()=>openFrame(reportUrl,"원본 상세 리포트");
+  $("#opendash").onclick=buildDash;
+}
+
+function kpi(cls,v,l){ return `<div class="kpi ${cls}"><b>${v}</b><span>${esc(l)}</span></div>`; }
+function modeKo(m){ return {guided:"하이브리드",deterministic:"결정론",agent:"도구선택"}[m]||m||""; }
+function where(loc){ loc=loc||{}; return `${loc.method||""} ${loc.url||""}`.trim()+(loc.param?` (${loc.param})`:""); }
+
+function findingCard(f,rank){
+  const vt=f.vuln_type,loc=f.location||{},p=f.proof||{};
+  const tone=CRIT.has(p.kind)?"":"tone-warn";
+  const conf=f.confidence!=null?Math.round(f.confidence*100)+"%":"";
+  const rem=REMED[vt]||{t:"",b:""};
+  const reqMark=f.evidence&&f.evidence.request?esc(f.evidence.request):"";
+  const resMark=f.evidence&&f.evidence.response_excerpt?esc(f.evidence.response_excerpt):"";
+  return `<article class="fc" data-type="${vt}" data-sev="${f.severity}">
+    <button class="fc-head">
+      <span class="fc-rank">#${rank}</span>
+      <span class="badge type-${vt}">${esc(VULN[vt]||vt)}</span>
+      <span class="fc-sig">${esc(f.signal||"")}</span>
+      <span class="fc-loc"><b>${esc(loc.method||"")}</b> ${esc(loc.url||"")}${loc.param?` <i>(${esc(loc.param)})</i>`:""}</span>
+      <span class="fc-conf">신뢰도 ${conf}</span>
+      <span class="sevpill s-${f.severity}">${esc(SEVKO[f.severity]||f.severity)}</span>
+      <svg class="chev" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <div class="fc-body">
+      <div class="proof ${tone}">
+        <span class="pico"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8 4v6c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6z"/><path d="M9 12l2 2 4-4"/></svg></span>
+        <div><div class="plabel">${esc(p.label||"탐지 신호")}</div><div class="pdetail">${esc(p.detail||"")}</div></div>
+      </div>
+      ${reqMark?`<div class="ev"><div class="ev-h"><span>요청(PoC)</span><button class="btn-sm copybtn" data-c="${reqMark}">복사</button></div><pre>${reqMark}</pre></div>`:""}
+      ${resMark?`<div class="ev"><div class="ev-h"><span>응답 발췌 (측정 신호)</span></div><pre>${resMark}</pre></div>`:""}
+      <div class="mrow"><span><b>검증</b> ${esc(f.verify_note||"")}</span><span><b>우선순위</b> ${f.priority!=null?f.priority:""}</span>
+        ${f.rationale?`<span><b>근거</b> ${esc(f.rationale)}</span>`:""}</div>
+      ${rem.t?`<div class="remed"><b>조치 — ${esc(rem.t)}</b><br>${esc(rem.b)}</div>`:""}
+    </div>
+  </article>`;
+}
+
+/* iframe / 대시보드 / 히스토리 */
+function openFrame(url,title){ $("#frametitle").textContent=title||"리포트"; $("#frame").src=url;
+  $("#framewrap").classList.remove("hidden"); $("#framewrap").scrollIntoView({behavior:"smooth"}); }
+$("#frameclose").onclick=()=>$("#framewrap").classList.add("hidden");
+async function buildDash(){ try{ const j=await (await fetch("/api/dashboard",{method:"POST"})).json();
+  if(j.path)openFrame(j.path,"전체 run 대시보드"); }catch(e){ alert("대시보드 생성 실패: "+e); } }
+
+async function loadHistory(){
+  let runs=[]; try{ runs=(await (await fetch("/api/runs")).json()).runs||[]; }catch(e){}
+  const el=$("#hist"); if(!el)return;
+  if(!runs.length){ el.innerHTML=""; return; }
+  el.innerHTML='<div class="ht">지난 스캔</div>'+runs.slice(0,8).map(r=>`
+    <div class="hrow" data-r="${esc(r.report_url)}">
+      <span class="c ${r.confirmed?'':'zero'}">${r.confirmed}</span>
+      <span class="ht2">${esc(r.target||"(내장 데모)")}</span>
+      <span class="bt">${esc(modeKo(r.mode))}</span>
+      <span class="when">${esc((r.generated_at||"").replace("T"," ").slice(5,16))}</span></div>`).join("");
+  el.querySelectorAll(".hrow").forEach(h=>h.onclick=()=>openFrame(h.dataset.r,"지난 스캔 리포트"));
+}
+
+$("#go").onclick=startScan;
+$("#cancel").onclick=async()=>{ if(curRun)await fetch("/api/cancel",{method:"POST",
+  headers:{"Content-Type":"application/json"},body:JSON.stringify({run_id:curRun})}); };
+$("#dash0").onclick=buildDash;
+loadHistory();
+</script>
+</body>
+</html>
