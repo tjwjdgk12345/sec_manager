@@ -159,7 +159,7 @@ class PageExplorer:
         max_pages: int = 30,
         max_per_endpoint: int = 3,
         include_subdomains: bool = False,
-        keep_fragment: bool = False,
+        keep_fragment: bool | None = False,
         delay: float = 0.5,
         settle: float = 0.8,
         verbose: bool = True,
@@ -170,7 +170,9 @@ class PageExplorer:
                            (예: /product?id=1,2,3... 무한 크롤 방지)
         include_subdomains: True면 *.example.com 도 스코프로 인정
         keep_fragment    : True면 #/route 같은 SPA 해시 라우트를 서로 다른 페이지로 취급
-                           (Juice Shop 등 Angular 앱 크롤 시 사용)
+                           (Juice Shop 등 Angular 앱 크롤 시 사용). **None 이면 자동감지** —
+                           시드 로드 후 '#/' 라우트가 보이면 ON, 아니면 OFF(일반 사이트에서
+                           앵커 프래그먼트를 별개 페이지로 오인해 크롤 예산을 낭비하지 않게).
         settle           : 페이지 로드 후 JS 렌더링을 기다리는 추가 대기(초)
         """
         self.session = session
@@ -178,7 +180,10 @@ class PageExplorer:
         self.max_pages = max_pages
         self.max_per_endpoint = max_per_endpoint
         self.include_subdomains = include_subdomains
-        self.keep_fragment = keep_fragment
+        # keep_fragment=None → 자동감지(시드 방문 후 결정). bool 이면 명시(기존 동작).
+        self._spa_auto = keep_fragment is None
+        self.keep_fragment = bool(keep_fragment)
+        self.is_spa = self.keep_fragment          # 자동감지 결과 노출(호출측 하베스터 게이팅용)
         self.delay = delay
         self.settle = settle
         self.verbose = verbose
@@ -201,6 +206,20 @@ class PageExplorer:
             path = path.rstrip("/")
         fragment = p.fragment if self.keep_fragment else ""
         return urlunsplit((p.scheme.lower(), netloc, path, p.query, fragment))
+
+    @staticmethod
+    def _looks_spa(profile: Any) -> bool:
+        """시드 페이지가 SPA 해시 라우팅인가 — 최종 URL(리다이렉트) 또는 링크에 '#/' 라우트가 있나.
+
+        '#/' 가 보이면 해시 라우트를 쓰는 SPA(Angular/React 등) — keep_fragment 가 필요한
+        바로 그 경우다. pushState(경로형) SPA 는 '#/' 가 없고 라우트가 실경로라 불필요.
+        """
+        if "#/" in (getattr(profile, "final_url", "") or ""):
+            return True
+        for l in getattr(profile, "links", []) or []:
+            if "#/" in (getattr(l, "url", "") or ""):
+                return True
+        return False
 
     def _in_scope(self, url: str) -> bool:
         p = urlsplit(url)
@@ -238,6 +257,12 @@ class PageExplorer:
 
             profile = self._visit(url, depth)
             result.pages[url] = profile
+            if self._spa_auto:          # 시드 1회로 SPA 여부 결정(이후 링크 정규화/하베스터에 반영)
+                self.keep_fragment = self.is_spa = self._looks_spa(profile)
+                self._spa_auto = False
+                self._log("    [SPA 자동감지] "
+                          + ("SPA 해시 라우팅 감지 → keep_fragment ON"
+                             if self.keep_fragment else "일반 사이트 → keep_fragment OFF"))
             if self.after_visit is not None:
                 try:
                     self.after_visit(profile)

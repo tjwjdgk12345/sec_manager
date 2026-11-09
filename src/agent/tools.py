@@ -196,7 +196,8 @@ def build_recon_registry(session: Any, login_config: Any = None) -> ToolRegistry
         seed_url: str, max_depth: int = 2, max_pages: int = 20
     ) -> dict[str, Any]:
         explorer = PageExplorer(
-            session, max_depth=max_depth, max_pages=max_pages, verbose=False
+            session, max_depth=max_depth, max_pages=max_pages,
+            keep_fragment=None, verbose=False     # SPA 자동감지(시드에 '#/' 보이면 ON)
         )
         result = explorer.crawl(seed_url)
         # 모델에 넘길 때는 토큰을 아끼기 위해 요약 + 엔드포인트 + 폼 위치만 전달

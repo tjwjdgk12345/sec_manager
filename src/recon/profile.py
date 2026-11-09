@@ -366,13 +366,13 @@ class ReconRunner:
         headless: bool = True,
         max_depth: int = 2,
         max_pages: int = 30,
-        keep_fragment: bool = False,
+        keep_fragment: bool | None = False,
         include_subdomains: bool = False,
         login: LoginConfig | None = None,
         exercise_forms: bool = False,
         form_advisor: Any = None,
         analyze_js: bool = True,
-        probe_spa_search: bool = False,
+        probe_spa_search: bool | str = False,
         surface_advisor: Any = None,
         nav_advisor: Any = None,
         verbose: bool = True,
@@ -393,6 +393,7 @@ class ReconRunner:
         self.analyze_js = analyze_js
         # SPA 검색 하베스터: 검색창에 양성 마커를 제출해 '검색해야 생기는' 해시 라우트
         # (#/search?q=)를 자율 발견 → DOM XSS 공격면. 능동 크롤과 같은 인가 수준에서만 켠다.
+        # True=강제 ON, False=OFF, "auto"=explorer 의 SPA 자동감지 결과를 따름(일반 사이트엔 불필요).
         self.probe_spa_search = probe_spa_search
         # LLM 표면 자문(LLMSurfaceAdvisor). 있으면 정규식이 남긴 死엔드포인트를 REST 의미로
         # 쓰기 입력점(json_body)으로 승격 제안 → 결정론 탐지기/게이트가 확정(과대제안 안전).
@@ -401,6 +402,7 @@ class ReconRunner:
         # 크롤 후 방문+폼 제출 → 숨은 쓰기 API 노출(SPA 라우트 미도달 보완). 제출/판정은 결정론.
         self.nav_advisor = nav_advisor
         self.verbose = verbose
+        self.detected_spa = bool(keep_fragment)  # run() 후 explorer 자동감지 결과로 갱신
 
     def run(self, target_url: str) -> WebProfile:
         scope = (urlsplit(target_url).hostname or "").lower()
@@ -431,8 +433,12 @@ class ReconRunner:
                     except Exception:  # noqa: BLE001 - 폼 조작 실패가 크롤을 막지 않도록
                         pass
                     collector.collect()
-                # SPA 검색 하베스터: 검색창에 양성 마커 제출 → 생긴 해시 라우트를 수집
-                if self.probe_spa_search and not profile.error:
+                # SPA 검색 하베스터: 검색창에 양성 마커 제출 → 생긴 해시 라우트를 수집.
+                # "auto" 면 explorer 의 SPA 자동감지 결과를 따른다(일반 사이트면 건너뜀).
+                _ps = self.probe_spa_search
+                _do_harvest = (_ps is True
+                               or (_ps == "auto" and getattr(explorer, "is_spa", False)))
+                if _do_harvest and not profile.error:
                     try:
                         import uuid as _uuid
                         from urllib.parse import urlsplit
@@ -477,6 +483,7 @@ class ReconRunner:
                 after_visit=_after_visit,
             )
             crawl = explorer.crawl(target_url)
+            self.detected_spa = explorer.is_spa     # 자동감지(또는 수동) 결과 노출(운영자 투명성)
             # 하베스터가 발견한 SPA 검색 라우트를 합성 페이지로 추가 →
             # build_web_profile step2 가 라우트를 보존한 query 입력 지점으로 올린다.
             self._add_spa_routes(crawl, spa_routes)

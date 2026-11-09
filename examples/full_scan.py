@@ -99,7 +99,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="통합 스캔 드라이버")
     ap.add_argument("--url", help="대상 URL (미지정 시 로컬 테스트 서버)")
     ap.add_argument("--headless", action="store_true")
-    ap.add_argument("--spa", action="store_true", help="SPA 해시 라우팅 크롤")
+    ap.add_argument("--spa", action=argparse.BooleanOptionalAction, default=None,
+                    help="SPA 해시 라우팅 크롤 [기본: 자동감지 — 시드에 '#/' 라우트 보이면 ON]. "
+                    "--spa/--no-spa 로 수동 강제.")
     _OnOff = argparse.BooleanOptionalAction  # 기본 ON, --no-<flag> 로 끔
     ap.add_argument("--exercise-forms", action=_OnOff, default=True,
                     help="능동 크롤(폼 제출) [기본 ON]")
@@ -195,17 +197,25 @@ def main() -> None:
         # 1) 정찰
         _hr("[1/7] 정찰 (recon) — 공격 표면 수집" +
             (" + 능동 크롤" if (args.exercise_forms or args.llm_crawl) else ""))
-        profile = ReconRunner(
+        # SPA 처리: args.spa 는 None(자동감지)/True(강제)/False(끔). 검색 하베스터는 능동 크롤
+        # 수준에서만, 그리고 SPA 일 때만 — None 이면 "auto"(explorer 의 자동감지 결과를 따름).
+        _active_crawl = args.exercise_forms or args.llm_crawl
+        _spa_harvest = (False if (args.spa is False or not _active_crawl)
+                        else True if args.spa is True else "auto")
+        _runner = ReconRunner(
             headless=args.headless, max_depth=1, max_pages=args.max_pages,
-            keep_fragment=args.spa,
-            exercise_forms=args.exercise_forms or args.llm_crawl,
+            keep_fragment=args.spa,            # None → explorer 가 시드 보고 자동 결정
+            exercise_forms=_active_crawl,
             form_advisor=advisor,
             surface_advisor=surface_advisor,
             nav_advisor=nav_advisor,
-            # SPA + 능동 크롤일 때만 검색 하베스터 ON(검색 라우트 자율 발견 → DOM XSS)
-            probe_spa_search=args.spa and (args.exercise_forms or args.llm_crawl),
+            probe_spa_search=_spa_harvest,
             verbose=False,
-        ).run(base)
+        )
+        profile = _runner.run(base)
+        _spa_mode = ("수동 ON" if args.spa is True else "수동 OFF" if args.spa is False
+                     else f"자동감지 {'ON' if _runner.detected_spa else 'OFF'}")
+        print(f"    SPA 해시 라우팅: {_spa_mode}")
         # 운영자가 지정한 IDOR 객체 엔드포인트를 path_id 입력 지점으로 보강
         if args.idor_paths:
             from src.recon.profile import InputPoint
