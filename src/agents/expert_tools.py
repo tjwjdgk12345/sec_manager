@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 import uuid
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import requests
 
@@ -25,6 +25,16 @@ from ..detectors.sqli import _DB_ERRORS, _summarize_response
 
 def _url_with_param(url: str, param: str, value: str) -> str:
     p = urlsplit(url)
+    if p.fragment:
+        # SPA 해시 라우트(#/search?q=): 파라미터는 fragment 의 쿼리스트링에 '교체'로 얹는다
+        #   (기존 q 가 있으면 덮어씀 — append 하면 q=1&q=PAYLOAD 중복으로 페이로드 무시됨).
+        frag = p.fragment
+        route, _, fq = frag.partition("?")
+        items = dict(parse_qsl(fq, keep_blank_values=True))
+        items[param] = value
+        new_frag = route + "?" + "&".join(
+            f"{k}={quote(str(v), safe='')}" for k, v in items.items())
+        return urlunsplit((p.scheme, p.netloc, p.path, p.query, new_frag))
     q = dict(parse_qsl(p.query, keep_blank_values=True))
     q[param] = value
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
