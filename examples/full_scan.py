@@ -138,6 +138,9 @@ def main() -> None:
     ap.add_argument("--agent-rounds", type=int, default=8,
                     help="[--agent] 커버리지 재계획 라운드 수(미검 클러스터 되먹임). 0 미검이면 "
                     "조기종료 → 높여도 필요할 때만 비용. 7b 변동성 안전마진 [기본 8]")
+    ap.add_argument("--mt-raw", action="store_true",
+                    help="[멀티에이전트 A/B] 결정론 탐지기 끄고 7b 가 시드+강한규칙으로 '날것' 판정"
+                    "(완결성 유지). '완결성+강한지침이면 탐지기 불필요?' 검증용.")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
@@ -287,23 +290,26 @@ def main() -> None:
                   f"파라미터오염IDOR {len(pp_targets)}")
 
         if args.agent:
-            # 도구선택 에이전트: LLM 이 도구(scan_cluster, scan_sqli/xss, check_idor/body_idor)를
-            # '골라' 쓰고, 미검 클러스터를 되먹이는 커버리지 루프로 표면을 덮는다. 확정은 각 도구
-            # 내부 결정론 측정(0 FP). 블라인드 스윕은 잠정 은퇴(기본 미동작, 필요시 재소환).
+            # 멀티에이전트: 취약점별 전문가(sqli/xss/idor)가 각자 '바운드 도구'로 적응형 조사하고
+            # 스스로 '취약/아님'을 판정한다(LLM 최종 판정, recall 우선 — 결정론 확정 게이트 없음).
+            # 관측값(executed/db_error/교차접근)은 근거로 Finding.evidence 에 남는다.
             from src.agent.orchestrator import ScanReport
-            from src.agents.agent_scan import run_agent_scan
-            from src.llm.client import OllamaClient
-            _hr("[3/7] 오케스트레이션 [도구선택 에이전트] — LLM 이 클러스터·도구 선택 + 결정론 확정")
-            with BrowserSession(headless=args.headless) as session:   # XSS 도구용
-                a_find = run_agent_scan(
-                    profile, origin, OllamaClient(model=args.model),
-                    session=session, auth=auth, max_steps=args.guided_max * 2,
-                    max_rounds=args.agent_rounds,
-                    poc_fixed=not args.poc_llm_only, verbose=True)
+            from src.agent.poc_advisor import LLMPoCAdvisor
+            from src.agents.multiagent import run_multiagent_scan
+            _hr("[3/7] 오케스트레이션 [멀티에이전트 — 취약점별 전문가] — 전문가가 적응형 조사·판정")
+            # LLM PoC(①닫기 제안·②테이블/컬럼 선별)를 SQLi finding 완성형 부착에 사용(기본 ON)
+            poc_adv = LLMPoCAdvisor(model=args.model, verbose=True) if args.exploit else None
+            with BrowserSession(headless=args.headless) as session:   # XSS 전문가용
+                a_find = run_multiagent_scan(
+                    profile, origin, model=args.model,
+                    session=session, auth=auth, max_targets=args.guided_max,
+                    verbose=True, use_detector=not args.mt_raw,
+                    advisor=poc_adv, poc_fixed=not args.poc_llm_only,
+                    run_exploit=args.exploit)
             report = ScanReport(findings=a_find, near_misses=[])
-            print(f"    도구선택 에이전트: 확정 {len(a_find)}")
-            stages.append({"name": "도구선택 에이전트", "detail": f"확정 {len(a_find)}"})
-            _lap("도구선택 에이전트")
+            print(f"    멀티에이전트: 취약 판정 {len(a_find)}")
+            stages.append({"name": "멀티에이전트(전문가)", "detail": f"판정 {len(a_find)}"})
+            _lap("멀티에이전트")
         elif args.guided:
             # 하이브리드 멀티에이전트: LLM 운전(프로브·판정) + 결정론 측정/가드. 확정=측정 신호(0 FP).
             from src.agent.orchestrator import ScanReport

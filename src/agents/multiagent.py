@@ -1,0 +1,419 @@
+"""멀티에이전트 스캔 — 취약점별 전문가가 '결정론 탐지기(도구) + raw 적응 + conclude'.
+
+재설계(사용자/포크 결정): 7b 는 약한 '판정자'가 아니라 강한 '오케스트레이터'다.
+각 전문가는 고수준 결정론 탐지기(SQLiDetector/XSSDetector/IDORDetector)를 먼저 돌려
+판정을 결정론에 위임한다(표준 배터리 — error/boolean/time, 브라우저 실행, 2계정 교차).
+탐지기가 양성이면 그 Finding 으로 확정(7b 생략 — 비용↓). 음성이면 그때만 전문가(7b)가
+raw 프리미티브(sql_probe/xss_probe/http_as)로 **비표준 컨텍스트('))·필터우회·특이 닫기)를
+적응형으로 더 파서 longtail 을 메운다**. (결정론 바닥 + LLM 적응 확장)
+
+판정은 LLM 최종(결정론 게이트 없음, recall 우선 — [[recall-over-0fp]]). raw 로 추가 발견한
+것도 Finding 으로 보고한다. SPA 해시라우트 XSS 는 expert_tools._url_with_param 가 처리.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import requests
+
+from ..agent.loop import Agent
+from ..agent.tools import ToolRegistry
+from ..core.finding import Evidence, Finding
+from ..detectors.base import target_from_input_point
+from ..detectors.idor import IDORDetector
+from ..detectors.sqli import SQLiDetector
+from ..detectors.xss import XSSDetector
+from ..llm.client import OllamaClient
+from ..recon.auth import build_idor_target
+from .expert_tools import build_sqli_tools, build_xss_tools
+
+_CONCLUDE = (
+    "\n조사를 마치면 **반드시 conclude(vulnerable, signal, reason)** 를 한 번 호출하라. "
+    "vulnerable=true/false, signal=근거(db_error/boolean-diff/executed/cross-access 등), "
+    "reason=어떤 관측에서 그렇게 판단했는지 한 줄."
+)
+
+# 음성(표준 배터리 miss) 이후, 전문가가 비표준 컨텍스트를 적응형으로 더 파도록 지시하는 프롬프트
+_SQLI_DIG = (
+    "너는 SQL Injection 전문가다. 표준 배터리(scan_sqli)는 이미 **음성**이 나왔다. "
+    "네 임무는 표준이 놓치는 **비표준 컨텍스트**를 sql_probe(value)로 적응형으로 더 파는 것이다:\n"
+    "- 특이한 닫기: 1') / 1'))  / 1\")  / 1`) 등 괄호·따옴표 조합\n"
+    "- 주석 스타일: -- , #, /**/ , ;--\n"
+    "- 필터우회: 공백→/**/, 대소문자 섞기, 이중 URL 인코딩\n"
+    "기준값(1)과 변형을 보내 **db_error 가 새로** 나타나거나 참/거짓 **length 차이**가 나면 취약. "
+    "길이가 같으면 불리언 근거 아님. 3~6회 시도." + _CONCLUDE
+)
+
+_XSS_DIG = (
+    "너는 XSS 전문가다. 표준 탐지(scan_xss)는 이미 **음성**이다. xss_probe(prefix)로 "
+    "표준이 놓친 **컨텍스트 탈출 접두**를 적응형으로 더 시도하라(예: \"'>, </title>, </script>, "
+    "</textarea>, \"'><svg onload=1>, 특이 속성 컨텍스트). **executed=true 여야 취약**(signal=executed). "
+    "dom_parsed 만이면 취약 아님. 4~6회 prefix 를 바꿔 실행을 유도." + _CONCLUDE
+)
+
+_IDOR_DIG = (
+    "너는 IDOR 전문가다. 표준 교차접근 검사(check_idor)는 이미 **음성**이다. http_as(account)로 "
+    "'attacker'/'victim' 응답을 다시 비교해 표준이 놓친 접근통제 결함을 찾아라(상태코드·길이·본문). "
+    "공격자 계정으로 피해자 객체가 200+피해자데이터면 취약(cross-access). 2~4회 비교." + _CONCLUDE
+)
+
+
+# ── 날것(no-detector) 모드: 탐지기 없이 7b 가 raw 관측으로 직접 판정 (A/B 비교용) ──
+# 사용자 가설 "완결성 + 강한 지침이면 탐지기 없이도 되나?" 검증. 강한 명시 규칙 + 시드 제공.
+_SEED_PROBES: dict[str, list] = {
+    "sqli": [("sql_probe", {"value": v}) for v in (
+        "1", "1'", "1 AND 1=1", "1 AND 1=2", "1' AND '1'='1", "1' AND '1'='2", "1'))-- -")],
+    "xss": [("xss_probe", {"prefix": p}) for p in (
+        "", "\"'>", "</title>", "\"'><svg onload=1>")],
+    "idor": [("http_as", {"account": "attacker"}), ("http_as", {"account": "victim"})],
+}
+
+_SQLI_RAW = (
+    "너는 SQL Injection 전문가다. sql_probe(value) 관측으로 **직접 판정**한다. 시드 관측이 이미 제공됨.\n"
+    "**판정 규칙(엄격히):**\n"
+    "1) 오류기반(가장 확실): 기준값(1)은 db_error=None 인데 변형값(1' 등)에서 **db_error 가 non-null** → "
+    "즉시 conclude(true, db_error). 추가 확인 불필요.\n"
+    "2) 불리언: `1 AND 1=1`(참) vs `1 AND 1=2`(거짓)의 **length 가 서로 다를 때만** 취약(boolean-diff). "
+    "**length 가 같으면 취약 아님 — 절대 취약이라 하지 마라.**\n"
+    "3) 시간: elapsed_ms 한 번 높은 건 스파이크다. 무시. (SLEEP 2회 재현+대조군 아니면 금지)\n"
+    "4) 위 신호 없으면 conclude(false). 관측값만, 추측 금지.\n"
+    "표준이 막히면 비표준 닫기(1')·1'))·필터우회(/**/)를 sql_probe 로 더 시도." + _CONCLUDE
+)
+
+_XSS_RAW = (
+    "너는 XSS 전문가다. xss_probe(prefix) 관측으로 직접 판정한다. 시드 관측 제공됨.\n"
+    "**판정 규칙(엄격히): executed=true 인 prefix 가 하나라도 있어야 취약**(signal=executed, 즉시 conclude). "
+    "reflected·dom_parsed 만 true 이고 executed 가 전부 false 면 **취약 아님**(실행 안 됨). "
+    "다양한 prefix(\"'>, </title>, </script>, </textarea>, svg onload)로 실행을 유도." + _CONCLUDE
+)
+
+_IDOR_RAW = (
+    "너는 IDOR 전문가다. http_as(account) 로 attacker/victim 응답을 비교해 직접 판정한다. 시드 제공됨.\n"
+    "**판정 규칙: attacker 요청이 status=200 이고 length 가 victim 과 비슷(차≤60)하면** 취약"
+    "(cross-access, 공격자가 피해자 객체 획득). attacker 가 401/403/404 거나 length 가 많이 다르면 아님." + _CONCLUDE
+)
+
+
+def _seed_summary(sink: list) -> str:
+    lines = []
+    for o in sink[:10]:
+        if "value" in o:
+            lines.append(f"  value={o.get('value')!r} → status={o.get('status')}, "
+                         f"len={o.get('length')}, db_error={o.get('db_error')}")
+        elif "prefix" in o:
+            lines.append(f"  prefix={o.get('prefix')!r} → reflected={o.get('reflected')}, "
+                         f"dom_parsed={o.get('dom_parsed')}, executed={o.get('executed')}")
+        elif "account" in o:
+            lines.append(f"  {o.get('account')} → status={o.get('status')}, len={o.get('length')}")
+    return "\n".join(lines)
+
+
+def _abs(base: str, path: str) -> str:
+    p = urlsplit(base)
+    netloc = (p.hostname or "") + (f":{p.port}" if p.port else "")
+    return urlunsplit((p.scheme, netloc, path if path.startswith("/") else "/" + path, "", ""))
+
+
+def _is_noise(ip: Any) -> bool:
+    loc = (getattr(ip, "location", "") or "").lower()
+    return "socket.io" in loc or getattr(ip, "kind", "") == "websocket"
+
+
+def _priority(ip: Any, t: Any) -> int:
+    """구조적 우선순위(낮을수록 먼저). 완결성(모든 엔드포인트 탐지) 덕에 '드롭'이 아니라
+    7b dig 순서만 정함 → 앱별 overfit 무해. 키워드(search/login 등) 대신 구조 신호만:
+    집중 힌트 유무 · 본문/쓰기 주입면."""
+    hint = getattr(ip, "vuln_hint", []) or []
+    s = 0
+    if bool(hint) and set(hint) != {"idor", "sqli", "xss"}:   # 집중(단일) 힌트 = 고신호
+        s -= 2
+    if t.kind in ("json_body", "form_body", "form"):           # 본문/쓰기 주입면
+        s -= 1
+    return s
+
+
+def _dedup_by_endpoint(items: list) -> list:
+    """엔드포인트(경로)당 가장 유망한 대상 하나만 — 예산을 distinct 엔드포인트로 넓게."""
+    best: dict = {}
+    for pr, ip, t in items:
+        ep = urlsplit(t.url).path
+        if ep not in best or pr < best[ep][0]:
+            best[ep] = (pr, ip, t)
+    return sorted(best.values(), key=lambda x: x[0])
+
+
+def _idor_raw_tools(victim_url: str, attacker: Any, victim: Any) -> ToolRegistry:
+    """IDOR raw 적응 도구 — account 만 고르면 피해자 객체를 그 계정으로 GET(JWT 복사 불필요)."""
+    reg = ToolRegistry()
+
+    @reg.register(
+        name="http_as",
+        description=(f"피해자 객체({victim_url})를 지정 계정으로 GET 해 status/length/"
+                     "body_excerpt 관측. account='attacker' 또는 'victim'."),
+        parameters={"type": "object", "properties": {
+            "account": {"type": "string", "enum": ["attacker", "victim"]}},
+            "required": ["account"]},
+    )
+    def http_as(account: str) -> dict[str, Any]:
+        ctx = attacker if account == "attacker" else victim
+        try:
+            r = requests.get(victim_url, headers=getattr(ctx, "headers", {}) or {}, timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)[:140]}
+        return {"account": account, "status": r.status_code, "length": len(r.text),
+                "body_excerpt": r.text[:160].replace("\n", " ")}
+
+    return reg
+
+
+def _llm_finding(vuln: str, url: str, method: str, param: str, verdict: dict) -> Finding:
+    """전문가(7b)가 raw 적응으로 찾은 longtail → Finding (LLM 판정, conf 낮게)."""
+    return Finding(
+        vuln_type=vuln,
+        location={"url": url, "method": method, "param": param},
+        signal=verdict.get("signal") or f"llm-{vuln}",
+        confidence=0.5,
+        evidence=Evidence(
+            request=f"{method} {url} [{param}]",
+            response_excerpt=(verdict.get("reason") or "")[:300],
+            detail={"llm_verdict": verdict, "judged_by": "expert-raw-longtail"},
+        ),
+        repro_steps=[verdict.get("reason") or f"{vuln} 전문가가 비표준 컨텍스트에서 취약 판정"],
+    )
+
+
+def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
+                model: str, max_steps: int, verbose: bool, seed: bool = False) -> dict:
+    """7b 가 raw 도구로 적응 탐색하고 판정. seed=True 면 표준 프로브를 먼저 깔아 데이터 제공."""
+    verdict = {"called": False, "vulnerable": False, "signal": "", "reason": ""}
+    sink: list = []
+    for _name, _tool in list(raw_reg._tools.items()):   # 관측 기록(근거)
+        _orig = _tool.fn
+
+        def _w(*a, _orig=_orig, _name=_name, **k):
+            r = _orig(*a, **k)
+            if isinstance(r, dict) and "error" not in r:
+                sink.append({"tool": _name, **r})
+            return r
+
+        _tool.fn = _w
+
+    if seed:   # 날것 모드: 표준 프로브 시드 → sink 기록 + goal 에 데이터 제공
+        for _tn, _ta in _SEED_PROBES.get(vuln, []):
+            try:
+                raw_reg.call(_tn, _ta)
+            except Exception:  # noqa: BLE001
+                pass
+        if sink:
+            goal = goal + "\n\n[시드 관측 — 이 데이터로 판정하라]\n" + _seed_summary(sink)
+
+    @raw_reg.register(
+        name="conclude",
+        description="조사를 마치면 한 번 호출해 최종 판정을 남겨라(그 뒤 종료).",
+        parameters={"type": "object", "properties": {
+            "vulnerable": {"type": "boolean"},
+            "signal": {"type": "string"},
+            "reason": {"type": "string"}},
+            "required": ["vulnerable"]},
+    )
+    def conclude(vulnerable: Any, signal: str = "", reason: str = "") -> dict:
+        verdict.update(called=True, vulnerable=bool(vulnerable),
+                       signal=str(signal or ""), reason=str(reason or ""))
+        return {"recorded": True}
+
+    agent = Agent(OllamaClient(model=model), raw_reg, system_prompt=prompt,
+                  max_steps=max_steps, time_limit_s=150, verbose=False)
+    final = ""
+    try:
+        res = agent.run(goal)
+        final = getattr(res, "final_content", "") or ""
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [{vuln} dig 중단] {str(exc)[:80]}")
+    if not verdict["called"]:   # conclude 누락 복구(리콜)
+        vt = ("취약" in final) and ("취약하지 않" not in final) and ("취약점이 없" not in final)
+        verdict["vulnerable"] = bool(vt)
+        verdict["signal"] = "llm-text" if vt else ""
+        verdict["reason"] = final[:200] if vt else ""
+    verdict["observations"] = sink[-5:]
+    return verdict
+
+
+def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: str,
+                dig_goal: str, url: str, method: str, param: str, model: str,
+                max_steps: int, dig_quota: list, verbose: bool,
+                use_detector: bool = True, raw_prompt: str | None = None) -> list[Finding]:
+    """탐지기 모드: 탐지기 먼저(결정론) → 양성 확정, 음성이면 7b 적응(dig_quota 캡).
+    날것 모드(use_detector=False): 탐지기 없이 시드+강한규칙으로 7b 가 모든 엔드포인트 직접 판정(완결성).
+    """
+    if not use_detector:
+        v = _dig_expert(vuln, raw_reg, raw_prompt or dig_prompt, dig_goal,
+                        model, max_steps, verbose, seed=True)
+        if verbose:
+            print(f"    판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
+        return [_llm_finding(vuln, url, method, param, v)] if v["vulnerable"] else []
+    try:
+        det = det_findings_fn() or []
+    except Exception as exc:  # noqa: BLE001
+        det = []
+        if verbose:
+            print(f"    [{vuln} scan 오류] {str(exc)[:80]}")
+    if det:
+        if verbose:
+            print(f"    탐지기 양성 → 확정 ({det[0].signal})")
+        return det                                   # 결정론 확정, 7b 생략(비용↓)
+    if dig_quota[0] <= 0:
+        if verbose:
+            print("    탐지기 음성 (7b dig 예산 소진 — 생략)")
+        return []
+    dig_quota[0] -= 1
+    if verbose:
+        print("    탐지기 음성 → 7b 적응 탐색...")
+    v = _dig_expert(vuln, raw_reg, dig_prompt, dig_goal, model, max_steps, verbose)
+    if verbose:
+        print(f"    적응 판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
+    return [_llm_finding(vuln, url, method, param, v)] if v["vulnerable"] else []
+
+
+def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool) -> list[Finding]:
+    """흐름 기반 body-IDOR(Forged Review 등) — 입력점에 안 묶이므로 별도 1패스로 보장(#6).
+
+    seed→forge→readback 자율 발견. 결정론 BodyIDORDetector 가 확정한다.
+    """
+    out: list[Finding] = []
+    try:
+        from ..detectors.body_idor import BodyIDORDetector
+        from ..recon.write_surface import build_body_idor_targets
+        targets = build_body_idor_targets(profile, base_url, auth)
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [body-IDOR 구성 오류] {str(exc)[:80]}")
+        return out
+    det = BodyIDORDetector(timeout=10.0)
+    for t in targets:
+        try:
+            out.extend(det.run(None, t))
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _attach_sqli_exploit(f: Finding, t: Any, session: Any, advisor: Any,
+                         poc_fixed: bool, verbose: bool) -> None:
+    """SQLi finding 에 완성형 익스플로잇(UNION 추출/인증우회)을 실측 부착.
+
+    멀티에이전트 finding 은 location 에 kind/body_template 이 없으므로 타깃(t)에서 보강한 뒤
+    attach_exploit(+LLMPoCAdvisor) 를 돌린다 → ① 비표준 닫기 제안 + ② 민감 테이블/컬럼 선별로
+    Users/Cards/Wallets 덤프까지. 확정은 센티넬 오라클(0 FP).
+    """
+    f.location.setdefault("kind", t.kind)
+    if t.kind in ("json_body", "form_body") and getattr(t, "body_template", None):
+        f.location.setdefault("body_template", t.body_template)
+    try:
+        from ..verify.exploit import attach_exploit
+        attach_exploit(f, session=session, advisor=advisor, poc_fixed=poc_fixed)
+        d = f.evidence.detail or {}
+        if verbose and (d.get("grounded_exploit") or d.get("complete_poc")):
+            print("    → 완성형 PoC 부착(UNION 추출/인증우회)")
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [exploit 부착 실패] {str(exc)[:70]}")
+
+
+def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
+                        session: Any = None, auth: list | None = None,
+                        max_targets: int = 12, verbose: bool = True,
+                        use_detector: bool = True, advisor: Any = None,
+                        poc_fixed: bool = True, run_exploit: bool = True) -> list[Finding]:
+    """취약점별 전문가 멀티에이전트 → Finding 목록.
+
+    완결성(#1): 노이즈 제외한 **모든 distinct testable 엔드포인트**에 탐지기(결정론)를 돌린다
+    — 드롭 없음(툴박스 커버리지처럼). 비싼 7b 적응 탐색(음성 longtail)만 dig_quota 로 캡.
+    흐름 기반 body-IDOR 는 별도 1패스(#6). 7b 는 '판정자' 아닌 '오케스트레이터'.
+
+    use_detector=False(날것 A/B): 탐지기 없이 7b 가 시드+강한규칙으로 모든 엔드포인트 직접 판정
+    (사용자 가설 "완결성+강한지침이면 탐지기 불필요?" 검증용). body-IDOR 패스는 양쪽 동일.
+    """
+    auth = auth or []
+    findings: list[Finding] = []
+    ips = [ip for ip in (getattr(profile, "input_points", []) or []) if not _is_noise(ip)]
+
+    sqli_q: list = []
+    xss_q: list = []
+    for ip in ips:
+        hint = getattr(ip, "vuln_hint", []) or []
+        t = target_from_input_point(ip, base_url)
+        if t is None:
+            continue
+        if "sqli" in hint and t.kind in ("query", "json_body", "form_body"):
+            sqli_q.append((_priority(ip, t), ip, t))
+        if "xss" in hint and t.kind == "query":
+            xss_q.append((_priority(ip, t), ip, t))
+    sqli_q = _dedup_by_endpoint(sqli_q)      # distinct 엔드포인트 — 전부 돈다(드롭 아님)
+    xss_q = _dedup_by_endpoint(xss_q)
+
+    dig_quota = [max(4, max_targets // 2)]    # 비싼 7b 적응 탐색만 캡(탐지는 전 엔드포인트 완결)
+    dig0 = dig_quota[0]
+
+    # --- SQLi: 모든 distinct 엔드포인트에 탐지기(완결) ---
+    for _s, ip, t in sqli_q:
+        if verbose:
+            print(f"\n=== [SQLi 전문가] {ip.location} param={t.param} ({t.kind}) ===")
+        raw = build_sqli_tools(target=t)
+        goal = f"주입 지점 {t.method} {t.url} [{t.param}/{t.kind}] 이 SQL Injection 에 취약한지 판정하라."
+        new = _run_expert(
+            "sqli", lambda t=t: SQLiDetector().run(session, t), raw, _SQLI_DIG, goal,
+            t.url, t.method, t.param, model, 8, dig_quota, verbose,
+            use_detector=use_detector, raw_prompt=_SQLI_RAW)
+        for f in new:                               # LLM PoC 추출/인증우회 완성형 부착
+            if run_exploit:
+                _attach_sqli_exploit(f, t, session, advisor, poc_fixed, verbose)
+        findings.extend(new)
+
+    # --- XSS: 모든 distinct 엔드포인트 (브라우저 필요) ---
+    if session is not None:
+        for _s, ip, t in xss_q:
+            if verbose:
+                print(f"\n=== [XSS 전문가] {ip.location} param={t.param} ===")
+            raw = build_xss_tools(session, target=t)
+            goal = f"반영 지점 {t.url} [{t.param}] 이 XSS 에 취약한지 판정하라."
+            findings.extend(_run_expert(
+                "xss", lambda t=t: XSSDetector().run(session, t), raw, _XSS_DIG, goal,
+                t.url, "GET", t.param, model, 6, dig_quota, verbose,
+                use_detector=use_detector, raw_prompt=_XSS_RAW))
+
+    # --- IDOR: 모든 distinct path_id 엔드포인트 + 2계정 ---
+    if len(auth) >= 2:
+        attacker, victim = auth[0], auth[1]
+        seen: set = set()
+        for ip in ips:
+            if getattr(ip, "kind", "") != "path_id":
+                continue
+            loc = ip.location or ""
+            if "{id}" not in loc or loc in seen:
+                continue
+            seen.add(loc)
+            tpl = _abs(base_url, loc)
+            vurl = tpl.replace("{id}", getattr(victim, "owned_id", "") or "")
+            if verbose:
+                print(f"\n=== [IDOR 전문가] {loc} (피해자 id={getattr(victim,'owned_id','')}) ===")
+            raw = _idor_raw_tools(vurl, attacker, victim)
+            goal = f"피해자 객체 {vurl} 의 접근통제(IDOR) 취약 여부를 판정하라."
+            findings.extend(_run_expert(
+                "idor", lambda tpl=tpl: IDORDetector().run(
+                    None, build_idor_target(tpl, attacker, victim, param="id")),
+                raw, _IDOR_DIG, goal, vurl, "GET", "id", model, 5, dig_quota, verbose,
+                use_detector=use_detector, raw_prompt=_IDOR_RAW))
+
+        # #6 흐름 기반 body-IDOR(Forged Review 등) — 입력점에 안 묶임 → 별도 1패스
+        bf = _body_idor_pass(profile, base_url, auth, verbose)
+        if bf:
+            if verbose:
+                print(f"    [body-IDOR 1패스] +{len(bf)}건")
+            findings.extend(bf)
+
+    if verbose:
+        print(f"\n[멀티에이전트] 취약 판정 {len(findings)}건 (7b dig {dig0 - dig_quota[0]}회 사용)")
+    return findings
