@@ -152,6 +152,14 @@ button.ghost{background:var(--track);color:var(--ink);padding:12px 15px}
 .sevleg .lv{margin-left:auto;color:var(--mut)}
 
 /* 파이프라인 타임라인 */
+.tokrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--card);
+  border:1px solid var(--line);border-radius:12px;padding:11px 16px;margin-bottom:18px;
+  font-size:12.5px;color:var(--ink2);box-shadow:var(--shadow)}
+.tokrow .tk{font-size:11px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;
+  color:var(--acc-ink);background:var(--acc);padding:3px 9px;border-radius:7px}
+.tokrow b{font-size:15px;color:var(--ink);font-variant-numeric:tabular-nums}
+.tokrow .tkd{color:var(--mut)}
+.tokrow .tksep{color:var(--line);margin:0 2px}
 .pipe{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px}
 .pstage{flex:1;min-width:120px;background:var(--card2);border:1px solid var(--line2);border-radius:11px;padding:11px 13px;position:relative}
 .pstage .pn{font-size:10px;color:var(--acc);font-weight:800}
@@ -305,6 +313,8 @@ iframe{width:100%;height:600px;border:0;background:#fff;display:block}
       <div class="body">
         <div><label class="fld">LLM 모델</label><input type="text" id="model" value="qwen2.5:7b"></div>
         <div><label class="fld">입력점 상한 (도구선택)</label><input type="number" id="guided_max" value="12" min="1" max="100"></div>
+        <div><label class="fld">커버리지 라운드 (도구선택)</label><input type="number" id="agent_rounds" value="4" min="1" max="20">
+          <div class="hint">미검 클러스터 되먹임 재계획 횟수. 높이면 커버리지↑(시간↑).</div></div>
         <div><label class="fld">최대 페이지 수 (정찰)</label><input type="number" id="max_pages" value="15" min="1" max="200"></div>
       </div>
     </details>
@@ -376,13 +386,14 @@ $("#theme").onclick=()=>{ const d=document.documentElement.dataset.theme==="dark
 /* 옵션 수집 — 모드는 도구선택(agent) 고정, 완성형 익스플로잇·능동 크롤·본문 IDOR·LLM 조언층은
    항상 ON, SPA 는 전달 안 함(full_scan 이 자동감지). UI 노출 토글은 헤드리스·저장형 XSS 뿐. */
 const BOOL=["headless","stored_xss"];
-const VAL=["url","accounts","idor_paths","login_path","login_as","model","max_pages","guided_max"];
+const VAL=["url","accounts","idor_paths","login_path","login_as","model","max_pages","guided_max","agent_rounds"];
 function collect(){
   const o={mode:"agent", exploit:true, exercise_forms:true, body_idor:true, llm_layers:true};
   BOOL.forEach(id=>o[id]=$("#"+id).checked);
   VAL.forEach(id=>o[id]=$("#"+id).value);
   o.max_pages=parseInt(o.max_pages||"15",10)||15;
   o.guided_max=parseInt(o.guided_max||"12",10)||12;
+  o.agent_rounds=parseInt(o.agent_rounds||"4",10)||4;
   return o;   // spa 미전달 → full_scan 의 --spa 기본값 None(자동감지)
 }
 
@@ -527,7 +538,16 @@ function showReport(res,reportUrl){
       ${reportUrl?`<button class="btn-sm" id="openreport">원본 상세 리포트(HTML)</button>`:""}
       <button class="btn-sm" id="opendash">전체 run 대시보드</button></div>`;
 
-  $("#report").innerHTML=hero+`<div class="grid3">${kpis}${typeCard}${sevCard}</div>`+pipe+findSec+nm+links;
+  // LLM 토큰 사용량(앱이 스캔 로그에서 파싱 → res.usage). agent/LLM 스캔에서만 존재.
+  const u=res.usage;
+  const tok = u ? `<div class="tokrow">
+      <span class="tk">LLM 토큰</span>
+      합계 <b>${(u.total||0).toLocaleString()}</b>
+      <span class="tkd">프롬프트 ${(u.prompt||0).toLocaleString()} + 생성 ${(u.completion||0).toLocaleString()}</span>
+      <span class="tksep">│</span><span class="tkd">${u.calls||0}회 호출${u.model?` · ${esc(u.model)}`:""}</span>
+    </div>` : "";
+
+  $("#report").innerHTML=hero+`<div class="grid3">${kpis}${typeCard}${sevCard}</div>`+tok+pipe+findSec+nm+links;
 
   // 상호작용
   $("#report").querySelectorAll(".fc-head").forEach(h=>h.onclick=()=>h.parentElement.classList.toggle("open"));

@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -90,7 +91,8 @@ def build_argv(options: dict[str, Any], out_base: Path) -> list[str]:
         if options.get(key):
             argv.append(flag)
     # max_pages / guided_max 는 정수
-    for key, flag in (("max_pages", "--max-pages"), ("guided_max", "--guided-max")):
+    for key, flag in (("max_pages", "--max-pages"), ("guided_max", "--guided-max"),
+                      ("agent_rounds", "--agent-rounds")):
         v = options.get(key)
         if v not in (None, "", 0):
             try:
@@ -131,6 +133,31 @@ def list_run_exports(runs_dir: Path = RUNS_DIR) -> list[dict[str, Any]]:
             "json_url": f"/reports/runs/{rid}.json",
         })
     return out
+
+
+# ── LLM 토큰 사용량 파싱(full_scan stdout 의 요약 줄에서) ──────────────────
+# full_scan 끝에 출력: "── LLM 토큰 사용(qwen2.5:7b) ──" / "프롬프트 1,234 + 생성 567
+# = 합계 1,801  (12회 호출)". 코어(run_export)를 안 건드리고 앱이 이 줄만 파싱해 결과에 부착.
+_USAGE_BODY_RE = re.compile(
+    r"프롬프트\s+([\d,]+)\s*\+\s*생성\s+([\d,]+)\s*=\s*합계\s+([\d,]+)\s*\(\s*(\d+)\s*회")
+_USAGE_MODEL_RE = re.compile(r"LLM 토큰 사용\(([^)]+)\)")
+
+
+def parse_usage(lines: list[str]) -> dict[str, Any] | None:
+    """스캔 로그 줄 목록에서 LLM 토큰 사용 요약을 추출(없으면 None)."""
+    model = ""
+    for ln in lines:
+        m = _USAGE_MODEL_RE.search(ln)
+        if m:
+            model = m.group(1).strip()
+    for ln in reversed(lines):                       # 마지막 요약 줄 사용
+        m = _USAGE_BODY_RE.search(ln)
+        if m:
+            def _i(s: str) -> int:
+                return int(s.replace(",", ""))
+            return {"prompt": _i(m.group(1)), "completion": _i(m.group(2)),
+                    "total": _i(m.group(3)), "calls": int(m.group(4)), "model": model}
+    return None
 
 
 # ── 실행 중인 스캔 상태(메모리) ──────────────────────────────────────────
@@ -215,6 +242,9 @@ class ScanManager:
         if jp.exists():
             try:
                 run.result = json.loads(jp.read_text(encoding="utf-8"))
+                usage = parse_usage(run.lines)       # stdout 토큰 요약 → 결과에 부착(코어 불변)
+                if usage:
+                    run.result["usage"] = usage
             except Exception as exc:  # noqa: BLE001
                 run.add(f"[결과 JSON 파싱 실패] {exc}")
         hp = Path(f"{out_base}.html")
