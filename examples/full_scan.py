@@ -135,9 +135,9 @@ def main() -> None:
                     "결정론 운전 최소화 — PoC 완성도는 LLM 추론에 의존(flaky). 탐지·확정은 영향 없음.")
     ap.add_argument("--guided-max", type=int, default=12,
                     help="하이브리드 모드에서 전문가를 돌릴 입력점 상한(실 주입면 우선, 비용 보호)")
-    ap.add_argument("--agent-rounds", type=int, default=4,
-                    help="[--agent] 커버리지 재계획 라운드 수(미검 클러스터 되먹임). 높이면 "
-                    "검색 등 후순위 클러스터 커버 확률↑(자원↑, 시간↑) [기본 4]")
+    ap.add_argument("--agent-rounds", type=int, default=8,
+                    help="[--agent] 커버리지 재계획 라운드 수(미검 클러스터 되먹임). 0 미검이면 "
+                    "조기종료 → 높여도 필요할 때만 비용. 7b 변동성 안전마진 [기본 8]")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
