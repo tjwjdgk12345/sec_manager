@@ -67,7 +67,8 @@ _SEED_PROBES: dict[str, list] = {
         "1", "1'", "1 AND 1=1", "1 AND 1=2", "1' AND '1'='1", "1' AND '1'='2", "1'))-- -")],
     "xss": [("xss_probe", {"prefix": p}) for p in (
         "", "\"'>", "</title>", "\"'><svg onload=1>")],
-    "idor": [("http_as", {"account": "attacker"}), ("http_as", {"account": "victim"})],
+    "idor": [("http_as", {"account": "attacker"}), ("http_as", {"account": "victim"}),
+             ("http_as", {"account": "anon"})],
 }
 
 _SQLI_RAW = (
@@ -151,15 +152,20 @@ def _idor_raw_tools(victim_url: str, attacker: Any, victim: Any) -> ToolRegistry
     @reg.register(
         name="http_as",
         description=(f"피해자 객체({victim_url})를 지정 계정으로 GET 해 status/length/"
-                     "body_excerpt 관측. account='attacker' 또는 'victim'."),
+                     "body_excerpt 관측. account='attacker'(공격자)/'victim'(피해자)/'anon'(미인증)."),
         parameters={"type": "object", "properties": {
-            "account": {"type": "string", "enum": ["attacker", "victim"]}},
+            "account": {"type": "string", "enum": ["attacker", "victim", "anon"]}},
             "required": ["account"]},
     )
     def http_as(account: str) -> dict[str, Any]:
-        ctx = attacker if account == "attacker" else victim
+        if account == "attacker":
+            hdr = getattr(attacker, "headers", {}) or {}
+        elif account == "victim":
+            hdr = getattr(victim, "headers", {}) or {}
+        else:                                        # anon: 미인증(헤더 없음) — 공개데이터 가드용
+            hdr = {}
         try:
-            r = requests.get(victim_url, headers=getattr(ctx, "headers", {}) or {}, timeout=10)
+            r = requests.get(victim_url, headers=hdr, timeout=10)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)[:140]}
         return {"account": account, "status": r.status_code, "length": len(r.text),
@@ -222,10 +228,16 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
     elif vuln == "idor":
         atk = [o for o in sink if o.get("account") == "attacker"]
         vic = [o for o in sink if o.get("account") == "victim"]
+        anon = [o for o in sink if o.get("account") == "anon"]
         if atk and vic and atk[-1].get("status") == 200 \
                 and abs(atk[-1].get("length", 0) - vic[-1].get("length", 0)) < 60:
+            # 공개 데이터 가드: 미인증(anon)으로도 200+피해자와 유사하면 → 공개 → IDOR 아님
+            if anon and anon[-1].get("status") == 200 \
+                    and abs(anon[-1].get("length", 0) - vic[-1].get("length", 0)) < 60:
+                return "", ""                        # 공개 데이터 — 기각(FP 억제)
             return "cross-access", (f"attacker status=200, length~victim "
-                                    f"({atk[-1].get('length')}~{vic[-1].get('length')})")
+                                    f"({atk[-1].get('length')}~{vic[-1].get('length')}); "
+                                    "anon 차단(비공개)")
     return "", ""
 
 
