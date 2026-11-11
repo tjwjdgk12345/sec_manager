@@ -53,6 +53,12 @@ def _sqli_request(target: Any, value: str):
         body[target.param] = value
         return requests.request(method if method != "GET" else "POST",
                                 target.url, json=body, timeout=10)
+    if kind in ("form_body", "form"):
+        # urlencoded POST 본문 주입(나머지 필드는 틀 유지) — GET 로 보내면 폼 핸들러 미도달
+        body = dict(getattr(target, "body_template", None) or {})
+        body[target.param] = value
+        return requests.request(method if method != "GET" else "POST",
+                                target.url, data=body, timeout=10)
     # 기본: 쿼리 파라미터(GET)
     return requests.get(_url_with_param(target.url, target.param, value), timeout=10)
 

@@ -17,7 +17,7 @@ from collections import Counter
 from typing import Any
 import json
 import re
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
@@ -30,7 +30,7 @@ from ..detectors.sqli import SQLiDetector
 from ..detectors.xss import XSSDetector
 from ..llm.client import OllamaClient
 from ..recon.auth import build_idor_target
-from .expert_tools import build_sqli_tools, build_xss_tools
+from .expert_tools import _url_with_param, build_sqli_tools, build_xss_tools
 
 _CONCLUDE = (
     "\n조사를 마치면 **반드시 conclude(vulnerable, signal, reason)** 를 한 번 호출하라. "
@@ -393,6 +393,70 @@ def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool) -> l
     return out
 
 
+def _query_idor_pass(profile: Any, attacker: Any, victim: Any, ref_params: list,
+                     model: str, dig_quota: list, verbose: bool) -> list[Finding]:
+    """쿼리 기반 IDOR(…?username=victim, …?account=7) — path_id 가정 밖의 객체참조.
+
+    구조분석기가 고른 idor_ref_params 중 '실제 관측된 쿼리키'에만 적용(환각 안전).
+    피해자 객체 URL(ref=victim.owned_id)을 공격자/피해자/미인증/공격자자기(owner)로 요청해
+    atom(cross-access + anon 공개가드 + own_differs)로 판정. 음성이면 쿼터 내 7b dig.
+    라우팅 컨텍스트(page=…)는 원본 페이지 URL에 이미 있으므로 _url_with_param 가 보존한다.
+    """
+    out: list[Finding] = []
+    ref_set = {r.lower() for r in (ref_params or [])}
+    if not ref_set:
+        return out
+    vid = getattr(victim, "owned_id", "") or ""
+    aid = getattr(attacker, "owned_id", "") or ""
+    if not vid:
+        return out
+    try:
+        pages = list(profile.crawl.pages.values())
+    except Exception:  # noqa: BLE001
+        pages = []
+    seen: set = set()
+    for pg in pages:
+        matches = [p for p in (pg.param_names or []) if p.lower() in ref_set]
+        for pname in matches:
+            key = (urlsplit(pg.url).path, pname)
+            if key in seen:
+                continue
+            seen.add(key)
+            vurl = _url_with_param(pg.url, pname, vid)
+            ourl = _url_with_param(pg.url, pname, aid) if aid else vurl
+            if verbose:
+                print(f"\n=== [IDOR 쿼리] {key[0]}?{pname}= (victim={vid}) ===")
+            # 결정론 바닥: 시드 프로브(attacker/victim/anon/owner) + atom — 7b 불필요
+            raw = _idor_raw_tools(vurl, attacker, victim, owner_url=ourl)
+            sink: list = []
+            for _tn, _ta in _SEED_PROBES["idor"]:
+                try:
+                    r = raw.call(_tn, _ta)
+                    if isinstance(r, dict) and "error" not in r:
+                        sink.append({"tool": _tn, **r})
+                except Exception:  # noqa: BLE001
+                    pass
+            sig, reason = _atom_check("idor", sink)
+            if sig:
+                if verbose:
+                    print(f"    판정: 취약 ({sig})")
+                out.append(_llm_finding("idor", vurl, "GET", pname, {
+                    "vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}))
+                continue
+            # 음성 + 쿼터 → 7b 적응(비표준 접근통제)
+            if dig_quota[0] > 0:
+                dig_quota[0] -= 1
+                raw2 = _idor_raw_tools(vurl, attacker, victim, owner_url=ourl)
+                v = _dig_expert("idor", raw2, _IDOR_DIG,
+                                f"피해자 객체 {vurl} 의 접근통제(IDOR) 취약 여부를 판정하라.",
+                                model, 5, verbose, seed=True)
+                if verbose:
+                    print(f"    적응 판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
+                if v["vulnerable"]:
+                    out.append(_llm_finding("idor", vurl, "GET", pname, v))
+    return out
+
+
 def _attach_sqli_exploit(f: Finding, t: Any, session: Any, advisor: Any,
                          poc_fixed: bool, verbose: bool) -> None:
     """SQLi finding 에 완성형 익스플로잇(UNION 추출/인증우회)을 실측 부착.
@@ -562,6 +626,40 @@ def _infer_structure(profile: Any, model: str, verbose: bool = False) -> dict:
     return struct
 
 
+def _source_page_url(ip: Any) -> str | None:
+    """InputPoint.source('page:<url> …')에서 발견 페이지 URL(라우팅 컨텍스트 포함) 추출."""
+    src = getattr(ip, "source", "") or ""
+    if src.startswith("page:"):
+        return src[len("page:"):].split(" ")[0].strip() or None
+    return None
+
+
+def _target_with_context(ip: Any, base_url: str) -> Any:
+    """target_from_input_point + '라우팅 컨텍스트 복원'(구조 이해를 타깃 구성에 반영).
+
+    recon 이 location 에서 떼어낸 원래 페이지의 라우팅 쿼리(?page=login.php 등)를 target URL 에
+    되살린다 — Mutillidae 등 쿼리라우팅 앱에서 폼 POST/쿼리 주입이 올바른 핸들러에 도달하게.
+    발견페이지(ip.source)에 비-프래그먼트 쿼리가 있을 때만 작동 → 주스숍(SPA/api_param) 무영향.
+    """
+    t = target_from_input_point(ip, base_url)
+    if t is None:
+        return None
+    page_url = _source_page_url(ip)
+    if not page_url:
+        return t
+    pu = urlsplit(page_url)
+    ctx = [(k, v) for k, v in parse_qsl(pu.query, keep_blank_values=True) if k != ip.param]
+    if not ctx:
+        return t                                  # 라우팅 컨텍스트 없음 → 그대로(주스숍 등)
+    tp = urlsplit(t.url)
+    tq = dict(parse_qsl(tp.query, keep_blank_values=True))
+    for k, v in ctx:                              # 기존 target 값 우선, 라우팅 컨텍스트만 보충
+        tq.setdefault(k, v)
+    t.url = urlunsplit((tp.scheme or pu.scheme, tp.netloc or pu.netloc, tp.path,
+                        urlencode(tq), tp.fragment))
+    return t
+
+
 def _route_candidates(route_param: str | None) -> list:
     """엔드포인트/패밀리 키 계산 시 검사할 라우팅 param 순서 — 추론값 우선 + 하드코딩 폴백."""
     rest = [rp for rp in _ROUTE_PARAMS if rp != route_param]
@@ -718,7 +816,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     xss_q: list = []
     for ip in ips:
         hint = getattr(ip, "vuln_hint", []) or []
-        t = target_from_input_point(ip, base_url)
+        t = _target_with_context(ip, base_url)   # 라우팅 컨텍스트 복원(쿼리라우팅 앱 핸들러 도달)
         if t is None:
             continue
         if "sqli" in hint and t.kind in ("query", "json_body", "form_body"):
@@ -771,6 +869,15 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                     None, build_idor_target(tpl, attacker, victim, param="id")),
                 raw, _IDOR_DIG, goal, vurl, "GET", "id", model, 5, dig_quota, verbose,
                 use_detector=use_detector, raw_prompt=_IDOR_RAW))
+
+        # 쿼리 기반 IDOR(…?username=X, …?account=7) — 구조분석기 idor_ref_params 기반
+        # (path_id 가정 밖. 관측된 쿼리키에만 적용 → 환각 안전, 라우팅 컨텍스트 보존)
+        qf = _query_idor_pass(profile, attacker, victim, struct.get("idor_ref_params") or [],
+                              model, dig_quota, verbose)
+        if qf:
+            if verbose:
+                print(f"    [쿼리 IDOR] +{len(qf)}건")
+            findings.extend(qf)
 
         # #6 흐름 기반 body-IDOR(Forged Review 등) — 입력점에 안 묶임 → 별도 1패스
         bf = _body_idor_pass(profile, base_url, auth, verbose)
