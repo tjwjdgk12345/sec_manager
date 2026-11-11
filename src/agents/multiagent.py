@@ -70,8 +70,9 @@ _SEED_PROBES: dict[str, list] = {
         "1 AND 1=1", "1 AND 1=2",                    # 불리언(참/거짓)
         "1' AND '1'='1", "1' AND '1'='2",            # 문자열 컨텍스트 불리언
         "1'))-- -",                                  # 비표준 닫기
-        "1 AND SLEEP(2)", "1 AND SLEEP(0)",          # 시간기반(MySQL) + 대조군
-        "1 AND pg_sleep(2)")],                       # 시간기반(Postgres)
+        "1 AND SLEEP(2)", "1 AND SLEEP(0)",          # 시간기반(MySQL 숫자) + 대조군
+        "1' AND SLEEP(2)-- -", "1' AND SLEEP(0)-- -",  # 시간기반(MySQL 문자열) + 대조군
+        "1 AND pg_sleep(2)", "1' AND pg_sleep(2)-- -")],  # 시간기반(Postgres)
     "xss": [("xss_probe", {"prefix": p}) for p in (
         "", "\"'>", "</title>", "\"'><svg onload=1>")],
     "idor": [("http_as", {"account": a}) for a in ("attacker", "victim", "anon", "owner")],
