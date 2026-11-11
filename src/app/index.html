@@ -313,7 +313,7 @@ iframe{width:100%;height:600px;border:0;background:#fff;display:block}
       <div class="body">
         <div><label class="fld">LLM 모델</label><input type="text" id="model" value="qwen2.5:7b"></div>
         <div><label class="fld">입력점 상한 (도구선택)</label><input type="number" id="guided_max" value="12" min="1" max="100"></div>
-        <div><label class="fld">커버리지 라운드 (도구선택)</label><input type="number" id="agent_rounds" value="4" min="1" max="20">
+        <div><label class="fld">커버리지 라운드 (도구선택)</label><input type="number" id="agent_rounds" value="8" min="1" max="20">
           <div class="hint">미검 클러스터 되먹임 재계획 횟수. 높이면 커버리지↑(시간↑).</div></div>
         <div><label class="fld">최대 페이지 수 (정찰)</label><input type="number" id="max_pages" value="15" min="1" max="200"></div>
       </div>
@@ -393,7 +393,7 @@ function collect(){
   VAL.forEach(id=>o[id]=$("#"+id).value);
   o.max_pages=parseInt(o.max_pages||"15",10)||15;
   o.guided_max=parseInt(o.guided_max||"12",10)||12;
-  o.agent_rounds=parseInt(o.agent_rounds||"4",10)||4;
+  o.agent_rounds=parseInt(o.agent_rounds||"8",10)||8;
   return o;   // spa 미전달 → full_scan 의 --spa 기본값 None(자동감지)
 }
 
