@@ -174,14 +174,59 @@ def _llm_finding(vuln: str, url: str, method: str, param: str, verdict: dict) ->
         vuln_type=vuln,
         location={"url": url, "method": method, "param": param},
         signal=verdict.get("signal") or f"llm-{vuln}",
-        confidence=0.5,
+        confidence=0.7 if verdict.get("source") == "atom" else 0.5,
         evidence=Evidence(
             request=f"{method} {url} [{param}]",
             response_excerpt=(verdict.get("reason") or "")[:300],
-            detail={"llm_verdict": verdict, "judged_by": "expert-raw-longtail"},
+            detail={"llm_verdict": verdict, "judged_by": "expert-raw-longtail(atom확증)"},
         ),
         repro_steps=[verdict.get("reason") or f"{vuln} 전문가가 비표준 컨텍스트에서 취약 판정"],
     )
+
+
+# 전문가별 허용 signal(enum 제약) — cross-signal 환각(SQLi에 executed 등) 차단.
+_ALLOWED_SIGNALS: dict[str, list] = {
+    "sqli": ["db_error", "boolean-diff", "time-delay"],
+    "xss": ["executed"],
+    "idor": ["cross-access"],
+}
+
+
+def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
+    """원자 분해 판정(Least-to-Most) — 심볼릭 판단은 코드가 결정론으로. (signal, reason).
+
+    LLM 은 비표준 페이로드를 '탐색'만 하고(창의), 그 관측을 **코드가** 원자 규칙으로 판정(정확).
+    논문 근거: 작은 모델은 심볼릭 비교(길이·오류매칭)를 못 함 → 코드로 분해.
+    """
+    if vuln == "sqli":
+        # 원자1: 기준(평범값)엔 없던 db_error 가 변형에서 새로 떴나?
+        base_err = None
+        for o in sink:
+            v = str(o.get("value", "")).strip()
+            if v and not any(c in v for c in "'\"()") and "=" not in v:
+                base_err = o.get("db_error")
+                break
+        for o in sink:
+            if o.get("db_error") and not base_err:
+                return "db_error", (f"db_error={o['db_error']} (value={o.get('value')!r}, "
+                                    "기준엔 없음)")
+        # 원자2: 참(1=1) vs 거짓(1=2) length 가 유의하게 다른가?
+        t = [o["length"] for o in sink if o.get("value") and "1=1" in str(o["value"])]
+        f = [o["length"] for o in sink if o.get("value") and "1=2" in str(o["value"])]
+        if t and f and abs(t[0] - f[0]) > 50:
+            return "boolean-diff", f"참(1=1) len={t[0]} vs 거짓(1=2) len={f[0]} 차이"
+    elif vuln == "xss":
+        for o in sink:
+            if o.get("executed"):
+                return "executed", f"executed=true on prefix={o.get('prefix')!r}"
+    elif vuln == "idor":
+        atk = [o for o in sink if o.get("account") == "attacker"]
+        vic = [o for o in sink if o.get("account") == "victim"]
+        if atk and vic and atk[-1].get("status") == 200 \
+                and abs(atk[-1].get("length", 0) - vic[-1].get("length", 0)) < 60:
+            return "cross-access", (f"attacker status=200, length~victim "
+                                    f"({atk[-1].get('length')}~{vic[-1].get('length')})")
+    return "", ""
 
 
 def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
@@ -214,7 +259,7 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
         description="조사를 마치면 한 번 호출해 최종 판정을 남겨라(그 뒤 종료).",
         parameters={"type": "object", "properties": {
             "vulnerable": {"type": "boolean"},
-            "signal": {"type": "string"},
+            "signal": {"type": "string", "enum": _ALLOWED_SIGNALS.get(vuln, [])},
             "reason": {"type": "string"}},
             "required": ["vulnerable"]},
     )
@@ -225,18 +270,19 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
 
     agent = Agent(OllamaClient(model=model), raw_reg, system_prompt=prompt,
                   max_steps=max_steps, time_limit_s=150, verbose=False)
-    final = ""
     try:
-        res = agent.run(goal)
-        final = getattr(res, "final_content", "") or ""
+        agent.run(goal)
     except Exception as exc:  # noqa: BLE001
         if verbose:
             print(f"    [{vuln} dig 중단] {str(exc)[:80]}")
-    if not verdict["called"]:   # conclude 누락 복구(리콜)
-        vt = ("취약" in final) and ("취약하지 않" not in final) and ("취약점이 없" not in final)
-        verdict["vulnerable"] = bool(vt)
-        verdict["signal"] = "llm-text" if vt else ""
-        verdict["reason"] = final[:200] if vt else ""
+    # 원자 분해 판정: 심볼릭 판단은 코드(atom)가 결정론으로 — LLM conclude 는 탐색 종료 신호로만.
+    # (LLM 이 '취약' 주장해도 atom 미확증이면 취약 아님 → executed-환각·llm-text FP 차단)
+    atom_sig, atom_reason = _atom_check(vuln, sink)
+    if atom_sig:
+        verdict.update(vulnerable=True, signal=atom_sig, reason=atom_reason, source="atom")
+    else:
+        verdict.update(vulnerable=False, signal="", reason="",
+                       source=("llm-unconfirmed" if verdict.get("vulnerable") else "none"))
     verdict["observations"] = sink[-5:]
     return verdict
 
