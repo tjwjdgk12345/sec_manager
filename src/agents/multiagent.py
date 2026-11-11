@@ -14,6 +14,7 @@ raw 프리미티브(sql_probe/xss_probe/http_as)로 **비표준 컨텍스트('))
 from __future__ import annotations
 
 from typing import Any
+import re
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
@@ -64,12 +65,20 @@ _IDOR_DIG = (
 # 사용자 가설 "완결성 + 강한 지침이면 탐지기 없이도 되나?" 검증. 강한 명시 규칙 + 시드 제공.
 _SEED_PROBES: dict[str, list] = {
     "sqli": [("sql_probe", {"value": v}) for v in (
-        "1", "1'", "1 AND 1=1", "1 AND 1=2", "1' AND '1'='1", "1' AND '1'='2", "1'))-- -")],
+        "1", "1",                                   # baseline ×2 (안정성 가드용)
+        "1'",                                        # 오류기반
+        "1 AND 1=1", "1 AND 1=2",                    # 불리언(참/거짓)
+        "1' AND '1'='1", "1' AND '1'='2",            # 문자열 컨텍스트 불리언
+        "1'))-- -",                                  # 비표준 닫기
+        "1 AND SLEEP(2)", "1 AND SLEEP(0)",          # 시간기반(MySQL) + 대조군
+        "1 AND pg_sleep(2)")],                       # 시간기반(Postgres)
     "xss": [("xss_probe", {"prefix": p}) for p in (
         "", "\"'>", "</title>", "\"'><svg onload=1>")],
-    "idor": [("http_as", {"account": "attacker"}), ("http_as", {"account": "victim"}),
-             ("http_as", {"account": "anon"})],
+    "idor": [("http_as", {"account": a}) for a in ("attacker", "victim", "anon", "owner")],
 }
+
+# SQLi '평범한 기준값' 판별 — 따옴표·괄호·= ·sleep 없으면 평범(baseline/안정성 가드용)
+_SQLI_SPECIAL = re.compile(r"['\"()=]|sleep", re.I)
 
 _SQLI_RAW = (
     "너는 SQL Injection 전문가다. sql_probe(value) 관측으로 **직접 판정**한다. 시드 관측이 이미 제공됨.\n"
@@ -145,27 +154,33 @@ def _dedup_by_endpoint(items: list) -> list:
     return sorted(best.values(), key=lambda x: x[0])
 
 
-def _idor_raw_tools(victim_url: str, attacker: Any, victim: Any) -> ToolRegistry:
-    """IDOR raw 적응 도구 — account 만 고르면 피해자 객체를 그 계정으로 GET(JWT 복사 불필요)."""
+def _idor_raw_tools(victim_url: str, attacker: Any, victim: Any,
+                    owner_url: str | None = None) -> ToolRegistry:
+    """IDOR raw 적응 도구 — account 만 고르면 해당 객체를 GET(JWT 복사 불필요).
+
+    attacker/victim/anon 은 '피해자 객체'를, owner 는 '공격자 자기 객체'(own_differs 가드용)를 요청.
+    """
     reg = ToolRegistry()
 
     @reg.register(
         name="http_as",
-        description=(f"피해자 객체({victim_url})를 지정 계정으로 GET 해 status/length/"
-                     "body_excerpt 관측. account='attacker'(공격자)/'victim'(피해자)/'anon'(미인증)."),
+        description=(f"객체를 지정 계정으로 GET 해 status/length/body_excerpt 관측. account="
+                     "'attacker'/'victim'/'anon'(미인증)은 피해자객체, 'owner'는 공격자 자기객체."),
         parameters={"type": "object", "properties": {
-            "account": {"type": "string", "enum": ["attacker", "victim", "anon"]}},
+            "account": {"type": "string", "enum": ["attacker", "victim", "anon", "owner"]}},
             "required": ["account"]},
     )
     def http_as(account: str) -> dict[str, Any]:
+        url, hdr = victim_url, {}
         if account == "attacker":
             hdr = getattr(attacker, "headers", {}) or {}
         elif account == "victim":
             hdr = getattr(victim, "headers", {}) or {}
-        else:                                        # anon: 미인증(헤더 없음) — 공개데이터 가드용
-            hdr = {}
+        elif account == "owner":                     # 공격자 자기 객체(own_differs 가드용)
+            url, hdr = (owner_url or victim_url), getattr(attacker, "headers", {}) or {}
+        # anon: 미인증(헤더 없음) — 공개데이터 가드용
         try:
-            r = requests.get(victim_url, headers=hdr, timeout=10)
+            r = requests.get(url, headers=hdr, timeout=10)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)[:140]}
         return {"account": account, "status": r.status_code, "length": len(r.text),
@@ -205,22 +220,33 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
     논문 근거: 작은 모델은 심볼릭 비교(길이·오류매칭)를 못 함 → 코드로 분해.
     """
     if vuln == "sqli":
-        # 원자1: 기준(평범값)엔 없던 db_error 가 변형에서 새로 떴나?
-        base_err = None
-        for o in sink:
-            v = str(o.get("value", "")).strip()
-            if v and not any(c in v for c in "'\"()") and "=" not in v:
-                base_err = o.get("db_error")
-                break
+        plain = [o for o in sink if o.get("value") is not None
+                 and not _SQLI_SPECIAL.search(str(o.get("value")))]
+        base_err = plain[0].get("db_error") if plain else None
+        base_ms = plain[0].get("elapsed_ms", 0) if plain else 0
+        # 원자1: db_error 신규(강신호) — 기준(평범값)엔 없던 오류가 변형에서 새로
         for o in sink:
             if o.get("db_error") and not base_err:
-                return "db_error", (f"db_error={o['db_error']} (value={o.get('value')!r}, "
-                                    "기준엔 없음)")
-        # 원자2: 참(1=1) vs 거짓(1=2) length 가 유의하게 다른가?
-        t = [o["length"] for o in sink if o.get("value") and "1=1" in str(o["value"])]
-        f = [o["length"] for o in sink if o.get("value") and "1=2" in str(o["value"])]
-        if t and f and abs(t[0] - f[0]) > 50:
-            return "boolean-diff", f"참(1=1) len={t[0]} vs 거짓(1=2) len={f[0]} 차이"
+                return "db_error", f"db_error={o['db_error']} (value={o.get('value')!r}, 기준엔 없음)"
+        # 원자2: 시간기반 — SLEEP(n) 지연이 baseline·SLEEP(0) 대조군보다 충분히 큼(마진 큼)
+        hi = [o.get("elapsed_ms", 0) for o in sink if o.get("value")
+              and re.search(r"sleep\(\s*[1-9]", str(o["value"]), re.I)]
+        lo = [o.get("elapsed_ms", 0) for o in sink if o.get("value")
+              and re.search(r"sleep\(\s*0\s*\)", str(o["value"]), re.I)]
+        if hi:
+            ctrl = min([x for x in (lo + [base_ms]) if x] or [0])
+            if max(hi) - ctrl >= 1500 and max(hi) >= 1800:
+                return "time-delay", f"SLEEP 지연 {max(hi)}ms vs 대조 {ctrl}ms"
+        # 원자3: 불리언 — 참(1=1) vs 거짓(1=2) 길이차 (단 엔드포인트가 '안정'할 때만, 비결정 차단)
+        stable = True
+        if len(plain) >= 2:
+            lim = max(20, int(plain[0].get("length", 1) * 0.05))
+            stable = abs(plain[0].get("length", 0) - plain[1].get("length", 0)) <= lim
+        if stable:
+            t = [o["length"] for o in sink if o.get("value") and "1=1" in str(o["value"])]
+            f = [o["length"] for o in sink if o.get("value") and "1=2" in str(o["value"])]
+            if t and f and abs(t[0] - f[0]) > 50:
+                return "boolean-diff", f"참(1=1) len={t[0]} vs 거짓(1=2) len={f[0]} 차이"
     elif vuln == "xss":
         for o in sink:
             if o.get("executed"):
@@ -229,15 +255,20 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
         atk = [o for o in sink if o.get("account") == "attacker"]
         vic = [o for o in sink if o.get("account") == "victim"]
         anon = [o for o in sink if o.get("account") == "anon"]
+        own = [o for o in sink if o.get("account") == "owner"]
         if atk and vic and atk[-1].get("status") == 200 \
                 and abs(atk[-1].get("length", 0) - vic[-1].get("length", 0)) < 60:
-            # 공개 데이터 가드: 미인증(anon)으로도 200+피해자와 유사하면 → 공개 → IDOR 아님
+            # 공개 가드: 미인증(anon)도 200+피해자와 유사 → 공개 데이터 → 기각
             if anon and anon[-1].get("status") == 200 \
                     and abs(anon[-1].get("length", 0) - vic[-1].get("length", 0)) < 60:
-                return "", ""                        # 공개 데이터 — 기각(FP 억제)
-            return "cross-access", (f"attacker status=200, length~victim "
+                return "", ""
+            # own_differs: 공격자 자기객체 본문이 피해자객체와 '동일' → 같은/빈 레코드 → 교차 아님
+            if own and own[-1].get("status") == 200 \
+                    and own[-1].get("body_excerpt", "x") == vic[-1].get("body_excerpt", "y"):
+                return "", ""
+            return "cross-access", (f"attacker 200, length~victim "
                                     f"({atk[-1].get('length')}~{vic[-1].get('length')}); "
-                                    "anon 차단(비공개)")
+                                    "anon 차단·own 상이")
     return "", ""
 
 
@@ -329,7 +360,7 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
     dig_quota[0] -= 1
     if verbose:
         print("    탐지기 음성 → 7b 적응 탐색...")
-    v = _dig_expert(vuln, raw_reg, dig_prompt, dig_goal, model, max_steps, verbose)
+    v = _dig_expert(vuln, raw_reg, dig_prompt, dig_goal, model, max_steps, verbose, seed=True)
     if verbose:
         print(f"    적응 판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
     return [_llm_finding(vuln, url, method, param, v)] if v["vulnerable"] else []
@@ -455,9 +486,10 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             seen.add(loc)
             tpl = _abs(base_url, loc)
             vurl = tpl.replace("{id}", getattr(victim, "owned_id", "") or "")
+            ourl = tpl.replace("{id}", getattr(attacker, "owned_id", "") or "")
             if verbose:
                 print(f"\n=== [IDOR 전문가] {loc} (피해자 id={getattr(victim,'owned_id','')}) ===")
-            raw = _idor_raw_tools(vurl, attacker, victim)
+            raw = _idor_raw_tools(vurl, attacker, victim, owner_url=ourl)
             goal = f"피해자 객체 {vurl} 의 접근통제(IDOR) 취약 여부를 판정하라."
             findings.extend(_run_expert(
                 "idor", lambda tpl=tpl: IDORDetector().run(
