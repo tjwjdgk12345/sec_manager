@@ -326,6 +326,7 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
     else:
         verdict.update(vulnerable=False, signal="", reason="",
                        source=("llm-unconfirmed" if verdict.get("vulnerable") else "none"))
+    verdict["_sink"] = sink                          # 교차전파용 전체 관측
     verdict["observations"] = sink[-5:]
     return verdict
 
@@ -411,6 +412,110 @@ def _attach_sqli_exploit(f: Finding, t: Any, session: Any, advisor: Any,
             print(f"    [exploit 부착 실패] {str(exc)[:70]}")
 
 
+def _family(url: str) -> str:
+    """엔드포인트 패밀리 키 — 경로 앞 2세그먼트(가변 {id} 제외). 교차전파의 클러스터 단위."""
+    segs = [s for s in urlsplit(url).path.split("/") if s and not s.startswith("{")]
+    return "/" + "/".join(segs[:2]) if segs else url
+
+
+def _winning_payload(sink: list) -> str | None:
+    """DIG sink 에서 atom 을 발동시킨 '비표준' payload(value) — db_error 낸 특수문자 포함 값."""
+    for o in sink:
+        if o.get("db_error") and _SQLI_SPECIAL.search(str(o.get("value", ""))):
+            return str(o.get("value"))
+    return None
+
+
+def _probe_sqli(t: Any, values: list) -> list:
+    """대상 t 에 주어진 값들을 sql_probe 로 쏴 관측 sink 생성(교차전파 결정론 재검사용)."""
+    reg = build_sqli_tools(target=t)
+    sink: list = []
+    for v in values:
+        try:
+            r = reg.call("sql_probe", {"value": v})
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(r, dict) and "error" not in r:
+            sink.append({"tool": "sql_probe", **r})
+    return sink
+
+
+def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
+                       poc_fixed: bool, run_exploit: bool, dig_quota: list,
+                       use_detector: bool, verbose: bool) -> list[Finding]:
+    """SQLi 하이브리드: 완결성(전 엔드포인트 탐지기/판정) + 음성 클러스터당 DIG 1회 + 교차전파.
+
+    - 완결성: 모든 distinct 엔드포인트에 탐지기(결정론). 양성 확정 + ②추출.
+    - 음성은 '패밀리' 클러스터로 묶고, 클러스터당 7b DIG 는 **대표 1곳만**(비용↓).
+    - 교차전파: 대표가 발동시킨 비표준 payload 를 같은 클러스터 siblings 에 **결정론 재검사**(atom).
+    """
+    out: list[Finding] = []
+    negatives: list = []
+
+    # 1) 완결성 — 전 엔드포인트 탐지기(결정론)
+    for _s, ip, t in sqli_q:
+        if verbose:
+            print(f"\n=== [SQLi {ip.location} param={t.param} ({t.kind})] ===")
+        det = []
+        if use_detector:
+            try:
+                det = SQLiDetector().run(session, t) or []
+            except Exception:  # noqa: BLE001
+                det = []
+        if det:
+            if verbose:
+                print(f"    탐지기 양성 → 확정 ({det[0].signal})")
+            out.extend(det)
+            if run_exploit:
+                for f in det:
+                    _attach_sqli_exploit(f, t, session, advisor, poc_fixed, verbose)
+        else:
+            negatives.append((ip, t))
+
+    # 2) 음성 → 패밀리 클러스터링
+    clusters: dict = {}
+    for ip, t in negatives:
+        clusters.setdefault(_family(t.url), []).append((ip, t))
+
+    # 3) 클러스터당 DIG(대표 1회) + 교차전파
+    prompt = _SQLI_DIG if use_detector else _SQLI_RAW
+    for fam, members in clusters.items():
+        if dig_quota[0] <= 0:
+            break
+        rep_ip, rep_t = members[0]
+        dig_quota[0] -= 1
+        if verbose:
+            print(f"\n=== [SQLi 클러스터 {fam}] DIG 대표={rep_ip.location} "
+                  f"(siblings {len(members) - 1}) ===")
+        raw = build_sqli_tools(target=rep_t)
+        goal = f"주입 지점 {rep_t.url} [{rep_t.param}] 이 SQL Injection 에 취약한지 판정하라."
+        v = _dig_expert("sqli", raw, prompt, goal, model, 8, verbose, seed=True)
+        if v["vulnerable"]:
+            if verbose:
+                print(f"    대표 판정: 취약 ({v['signal']})")
+            f = _llm_finding("sqli", rep_t.url, rep_t.method, rep_t.param, v)
+            out.append(f)
+            if run_exploit:
+                _attach_sqli_exploit(f, rep_t, session, advisor, poc_fixed, verbose)
+        # 교차전파: 대표가 발동시킨 비표준 payload → siblings 결정론 재검사(atom)
+        wp = _winning_payload(v.get("_sink", []))
+        if wp and len(members) > 1:
+            if verbose:
+                print(f"    ↻ 교차전파 payload={wp!r} → siblings {len(members) - 1}")
+            for sib_ip, sib_t in members[1:]:
+                sig, reason = _atom_check("sqli", _probe_sqli(sib_t, ["1", wp]))
+                if sig:
+                    if verbose:
+                        print(f"      ↻ {sib_ip.location}: 취약 ({sig})")
+                    fv = {"vulnerable": True, "signal": sig, "reason": reason,
+                          "source": "atom-crosspollinate"}
+                    f = _llm_finding("sqli", sib_t.url, sib_t.method, sib_t.param, fv)
+                    out.append(f)
+                    if run_exploit:
+                        _attach_sqli_exploit(f, sib_t, session, advisor, poc_fixed, verbose)
+    return out
+
+
 def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         session: Any = None, auth: list | None = None,
                         max_targets: int = 12, verbose: bool = True,
@@ -446,20 +551,10 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     dig_quota = [max(4, max_targets // 2)]    # 비싼 7b 적응 탐색만 캡(탐지는 전 엔드포인트 완결)
     dig0 = dig_quota[0]
 
-    # --- SQLi: 모든 distinct 엔드포인트에 탐지기(완결) ---
-    for _s, ip, t in sqli_q:
-        if verbose:
-            print(f"\n=== [SQLi 전문가] {ip.location} param={t.param} ({t.kind}) ===")
-        raw = build_sqli_tools(target=t)
-        goal = f"주입 지점 {t.method} {t.url} [{t.param}/{t.kind}] 이 SQL Injection 에 취약한지 판정하라."
-        new = _run_expert(
-            "sqli", lambda t=t: SQLiDetector().run(session, t), raw, _SQLI_DIG, goal,
-            t.url, t.method, t.param, model, 8, dig_quota, verbose,
-            use_detector=use_detector, raw_prompt=_SQLI_RAW)
-        for f in new:                               # LLM PoC 추출/인증우회 완성형 부착
-            if run_exploit:
-                _attach_sqli_exploit(f, t, session, advisor, poc_fixed, verbose)
-        findings.extend(new)
+    # --- SQLi: 하이브리드(완결성 + 패밀리 클러스터 DIG 1회 + 교차전파) ---
+    findings.extend(_sqli_cluster_scan(
+        sqli_q, session, model, advisor, poc_fixed, run_exploit,
+        dig_quota, use_detector, verbose))
 
     # --- XSS: 모든 distinct 엔드포인트 (브라우저 필요) ---
     if session is not None:
