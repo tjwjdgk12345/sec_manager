@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..browser.explorer import CrawlResult, PageExplorer, PageProfile
 from ..browser.network import NetworkCollector, NetworkProfile
@@ -196,6 +196,25 @@ def build_web_profile(
                 continue
             body_example[name] = _benign_form_value(name, itype, i.get("value"))
 
+        # GET 폼 '제출형 URL': 페이지 라우팅(?page=X) + 모든 필드(제출버튼 포함) benign 값.
+        # query 입력점 source 에 실어, 타깃 구성이 '깨끗한 baseline'(형제 필드 유효)을 만들게 한다.
+        # (user-info.php?username=&password=&submit 류 — 혼자 username 만 주입하면 baseline 이
+        #  이미 오류라 error 기반 델타가 사라져 SQLi 를 놓침.)
+        get_submit_url = ""
+        if method == "GET":
+            pg_u = fm.get("page", "") or action
+            pp = urlsplit(pg_u)
+            allf = dict(parse_qsl(pp.query, keep_blank_values=True))
+            for fi in fm.get("inputs", []):
+                n2 = fi.get("name")
+                it2 = (fi.get("type") or "").lower()
+                if not n2 or it2 == "file":
+                    continue
+                allf[n2] = _benign_form_value(n2, it2, fi.get("value"))
+            get_submit_url = urlunsplit((pp.scheme, pp.netloc,
+                                         pp.path or urlsplit(action).path,
+                                         urlencode(allf), ""))
+
         for i in fm.get("inputs", []):
             name = i.get("name")
             if not name:
@@ -214,11 +233,19 @@ def build_web_profile(
             add(InputPoint(kind="form", method=method, location=loc, param=name,
                            input_type=itype or None, source=src, vuln_hint=["xss"]))
             # form_body: urlencoded POST 본문 주입 → SQLi. GET 폼은 쿼리스트링이라 제외
-            # (GET 폼 필드의 서버 주입면은 query/api_param 이 담당).
+            # (GET 폼 필드의 서버 주입면은 query 입력점이 담당 — 아래).
             if method == "POST":
                 add(InputPoint(kind="form_body", method="POST", location=loc,
                                param=name, input_type=itype or None, source=src,
                                vuln_hint=["sqli"], body_example=dict(body_example)))
+            # GET 폼: 서버 쿼리 주입면(SQLi/IDOR). source 의 '제출형 URL'이 라우팅+형제 benign 을
+            # 담아, 타깃 구성(_target_with_context)이 깨끗한 baseline 을 만든다. form 보다 먼저
+            # 추가되진 않지만 page 기반 query(§2)보다 먼저라 풍부한 source 가 우선(add=선착순).
+            elif method == "GET":
+                add(InputPoint(kind="query", method="GET", location=loc, param=name,
+                               input_type=itype or None, source=f"page:{get_submit_url}",
+                               vuln_hint=["sqli", "xss", "idor"],
+                               example_value=_benign_form_value(name, itype, i.get("value"))))
 
     # 2) 페이지 URL 쿼리 파라미터 → query 입력 지점
     #    SPA 해시 라우트(#/search?q=)면 location 에 라우트를 보존해 탐지기가 '라우트 뷰'를
