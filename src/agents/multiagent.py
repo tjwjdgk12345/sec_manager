@@ -13,9 +13,11 @@ raw 프리미티브(sql_probe/xss_probe/http_as)로 **비표준 컨텍스트('))
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
+import json
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import requests
 
@@ -145,11 +147,11 @@ def _priority(ip: Any, t: Any) -> int:
     return s
 
 
-def _dedup_by_endpoint(items: list) -> list:
+def _dedup_by_endpoint(items: list, route_param: str | None = None) -> list:
     """엔드포인트(경로)당 가장 유망한 대상 하나만 — 예산을 distinct 엔드포인트로 넓게."""
     best: dict = {}
     for pr, ip, t in items:
-        ep = urlsplit(t.url).path
+        ep = _endpoint_key(t.url, route_param)       # 라우팅-인식 키(쿼리라우팅 앱 붕괴 방지)
         if ep not in best or pr < best[ep][0]:
             best[ep] = (pr, ip, t)
     return sorted(best.values(), key=lambda x: x[0])
@@ -413,9 +415,181 @@ def _attach_sqli_exploit(f: Finding, t: Any, session: Any, advisor: Any,
             print(f"    [exploit 부착 실패] {str(exc)[:70]}")
 
 
-def _family(url: str) -> str:
-    """엔드포인트 패밀리 키 — 경로 앞 2세그먼트(가변 {id} 제외). 교차전파의 클러스터 단위."""
-    segs = [s for s in urlsplit(url).path.split("/") if s and not s.startswith("{")]
+# ── 구조 이해 층(LLM 적응) ──────────────────────────────────────────────────
+# overfit 근본원인(사용자/포크 분석): 판정=코드(고정)·탐색=LLM(적응) 외에 **제3의 작업
+# '구조 이해'(라우팅 path냐 query냐·엔드포인트 정체·객체참조 위치)를 고정 휴리스틱에 박음 →
+# 새 앱 구조에 못 휘어 깨짐(XSS는 판정이 구조독립이라 생존, SQLi/IDOR는 구조의존 타게팅이라 붕괴).
+# 처방: 구조 이해도 LLM(적응)이 추론하고 코드는 그 결과를 받아 측정/확정만. 하드코딩은 폴백.
+
+# 라우팅 param 후보 — LLM 추론 실패 시 폴백(Mutillidae ?page=X, DVWA ?p=X 등)
+_ROUTE_PARAMS = ("page", "do", "action", "module", "view", "route", "p", "cmd", "func", "m")
+
+# 객체참조스러운 param 이름(폴백 IDOR 후보 판별) — id/uid/user/account/order/doc/소유자 류
+_REF_RE = re.compile(
+    r"^(id|[a-z]*_?id|[a-z]*id|uid|pid|oid|cid|gid|sid|user|username|userid|"
+    r"account|acct|owner|member|customer|author|creator|uploader|assignee|"
+    r"recipient|sender|doc|docid|file|fileid|order|orderid|invoice|ticket|"
+    r"msg|message|note|record|row|key|ref|num|no)$", re.I)
+
+_STRUCTURE_SYS = (
+    "너는 웹 애플리케이션 '구조 분석가'다. 정찰로 수집된 URL·파라미터만 보고 앱 구조를 추론해 "
+    "**JSON 한 개만** 답하라(설명·코드펜스·여는말 금지).\n"
+    "- routing: 'query'=쿼리 파라미터로 페이지/기능을 고른다(…?page=foo, …?do=login). "
+    "'path'=경로로 고른다(/rest/products, /user/7).\n"
+    "- route_param: routing='query' 일 때 '어느 페이지냐'를 고르는 파라미터 이름 하나 "
+    "(여러 URL에서 반복되며 값만 바뀌는 그 파라미터). path 면 null.\n"
+    "- idor_ref_params: 남의 레코드를 가리킬 수 있는 '객체 참조' 파라미터 이름들 "
+    "(id·uid·user·username·account·cid·order·doc·file 류). 라우팅·검색·표시용은 제외.\n"
+    'JSON 스키마: {"routing":"query|path","route_param":"<name>|null","idor_ref_params":["..."]}'
+)
+
+
+# 라우팅/검색/표시용 — 객체참조가 아님(쿼리-IDOR 후보에서 제외, 낭비 차단)
+_NON_REF = {
+    "q", "query", "search", "keyword", "term", "sort", "filter", "lang", "locale",
+    "format", "output", "limit", "offset", "per_page", "perpage", "page", "view",
+    "do", "action", "module", "route", "cmd", "func", "tab", "mode", "redirect",
+}
+
+
+def _parse_json_obj(text: str) -> dict:
+    """LLM 텍스트에서 첫 {...} JSON 객체만 뽑아 파싱(코드펜스·잡설 제거)."""
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        raise ValueError("no json object")
+    return json.loads(m.group(0))
+
+
+def _seg_count(path: str) -> int:
+    return len([s for s in path.split("/") if s and not s.startswith("{")])
+
+
+def _verify_route_param(route_param: str | None, profile: Any) -> str | None:
+    """코드 검증(LLM 추론→코드 확인): 실제 '경로 계층'이 풍부하면 경로 라우팅으로 보고 기각.
+
+    신호 = 다중 세그먼트(≥2) distinct 경로 수. 주스숍(/rest/products/search·/rest/basket…)은
+    REST 경로 계층이 풍부 → route_param(q 오분류) 기각(5/5 보호). Mutillidae 는 전부 /index.php
+    (평탄) → route_param=page 인정. 7b 의 검색 param 오분류를 구조 신호로 교정.
+    """
+    if not route_param:
+        return None
+    paths: set[str] = set()
+    try:
+        for pg in profile.crawl.pages.values():
+            paths.add(urlsplit(pg.url).path)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for ep in profile.network.api_endpoints():
+            if ep.get("path"):
+                paths.add(ep["path"])
+    except Exception:  # noqa: BLE001
+        pass
+    multi = {p for p in paths if _seg_count(p) >= 2}   # 실제 경로 계층(REST 류)
+    return None if len(multi) >= 3 else route_param
+
+
+def _observed_query_keys(profile: Any) -> set[str]:
+    """크롤된 모든 페이지의 쿼리 파라미터 이름 집합(환각 교정·폴백용)."""
+    keys: set[str] = set()
+    try:
+        for pg in profile.crawl.pages.values():
+            keys.update(pg.param_names or [])
+    except Exception:  # noqa: BLE001
+        pass
+    return keys
+
+
+def _structure_fallback(profile: Any) -> dict:
+    """LLM 불가/실패 시 결정론 폴백 — 하드코딩 라우팅 param + 이름 휴리스틱."""
+    keys = _observed_query_keys(profile)
+    route_param = next((rp for rp in _ROUTE_PARAMS if rp in keys), None)
+    return {
+        "routing": "query" if route_param else "path",
+        "route_param": route_param,
+        "idor_ref_params": sorted(k for k in keys if _REF_RE.match(k)),
+        "source": "fallback",
+    }
+
+
+def _infer_structure(profile: Any, model: str, verbose: bool = False) -> dict:
+    """LLM 구조 분석기 — 관측 URL/param 으로 routing·route_param·idor_ref_params 추론.
+
+    구조 이해는 앱마다 다른 의미론적 작업 → LLM(적응). 코드는 결과를 '관측된 쿼리키'로
+    검증(환각 교정)하고 라우팅/IDOR 타게팅에 쓴다. 실패하면 결정론 폴백.
+    """
+    fb = _structure_fallback(profile)
+    urls: list[str] = []
+    try:
+        for pg in profile.crawl.pages.values():
+            if pg.url and pg.url not in urls:
+                urls.append(pg.url)
+    except Exception:  # noqa: BLE001
+        pass
+    ip_lines = [f"{getattr(ip,'kind','')} {getattr(ip,'method','')} "
+                f"{getattr(ip,'location','')} param={getattr(ip,'param','')}"
+                for ip in (getattr(profile, "input_points", []) or [])[:40]]
+    evidence = ("관측된 페이지 URL:\n" + "\n".join(urls[:40])
+                + "\n\n관측된 입력점:\n" + "\n".join(ip_lines[:40]))
+    keys = _observed_query_keys(profile)
+    try:
+        raw = OllamaClient(model=model).generate(evidence, system=_STRUCTURE_SYS)
+        data = _parse_json_obj(raw)
+        routing = data.get("routing") if data.get("routing") in ("query", "path") else fb["routing"]
+        rp = data.get("route_param")
+        rp = None if rp in (None, "", "null", "none") else str(rp)
+        # 환각 교정: route_param 은 실제 관측된 쿼리키여야 함(아니면 폴백)
+        if rp and keys and rp not in keys:
+            rp = fb["route_param"]
+        idor = [str(x) for x in (data.get("idor_ref_params") or []) if x]
+        struct = {"routing": routing, "route_param": rp,
+                  "idor_ref_params": idor[:10], "source": "llm"}
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [구조분석기 LLM 실패→폴백] {str(exc)[:70]}")
+        struct = fb
+    # 코드 검증: route_param 은 단일 경로 지배(쿼리 라우팅)일 때만 — 경로 라우팅 앱 오분류 차단
+    struct["route_param"] = _verify_route_param(struct.get("route_param"), profile)
+    struct["routing"] = "query" if struct["route_param"] else "path"
+    # IDOR 후보: 폴백(이름 휴리스틱) 합쳐 리콜↑, 라우팅/검색/표시 param·route_param 은 제외(낭비 차단)
+    merged = list(dict.fromkeys((struct.get("idor_ref_params") or []) + fb["idor_ref_params"]))
+    rp_lo = (struct["route_param"] or "").lower()
+    struct["idor_ref_params"] = [p for p in merged
+                                 if p.lower() not in _NON_REF and p.lower() != rp_lo]
+    if verbose:
+        print(f"[구조분석기({struct['source']})] routing={struct['routing']} "
+              f"route_param={struct['route_param']} idor_ref={struct['idor_ref_params'][:6]}")
+    return struct
+
+
+def _route_candidates(route_param: str | None) -> list:
+    """엔드포인트/패밀리 키 계산 시 검사할 라우팅 param 순서 — 추론값 우선 + 하드코딩 폴백."""
+    rest = [rp for rp in _ROUTE_PARAMS if rp != route_param]
+    return ([route_param] if route_param else []) + rest
+
+
+def _endpoint_key(url: str, route_param: str | None = None) -> str:
+    """엔드포인트 식별 키 — path + 라우팅 파라미터. 쿼리라우팅 앱에서 /index.php 붕괴 방지.
+
+    route_param(LLM 추론) 우선, 없으면 하드코딩 후보. 경로 라우팅(/rest/X)엔 라우팅 param 이
+    없으니 path 그대로(주스숍 동작 불변).
+    """
+    p = urlsplit(url)
+    q = dict(parse_qsl(p.query, keep_blank_values=True))
+    for rp in _route_candidates(route_param):
+        if rp and q.get(rp):
+            return f"{p.path}?{rp}={q[rp]}"
+    return p.path
+
+
+def _family(url: str, route_param: str | None = None) -> str:
+    """교차전파 클러스터 단위. 쿼리라우팅이면 페이지별(라우팅 포함), 아니면 경로 앞 2세그먼트."""
+    p = urlsplit(url)
+    q = dict(parse_qsl(p.query, keep_blank_values=True))
+    for rp in _route_candidates(route_param):
+        if rp and q.get(rp):
+            return f"{p.path}?{rp}={q[rp]}"
+    segs = [s for s in p.path.split("/") if s and not s.startswith("{")]
     return "/" + "/".join(segs[:2]) if segs else url
 
 
@@ -443,7 +617,8 @@ def _probe_sqli(t: Any, values: list) -> list:
 
 def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
                        poc_fixed: bool, run_exploit: bool, dig_quota: list,
-                       use_detector: bool, verbose: bool) -> list[Finding]:
+                       use_detector: bool, verbose: bool,
+                       route_param: str | None = None) -> list[Finding]:
     """SQLi 하이브리드: 완결성(전 엔드포인트 탐지기/판정) + 음성 클러스터당 DIG 1회 + 교차전파.
 
     - 완결성: 모든 distinct 엔드포인트에 탐지기(결정론). 양성 확정 + ②추출.
@@ -476,7 +651,7 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
     # 2) 음성 → 패밀리 클러스터링
     clusters: dict = {}
     for ip, t in negatives:
-        clusters.setdefault(_family(t.url), []).append((ip, t))
+        clusters.setdefault(_family(t.url, route_param), []).append((ip, t))
 
     # 3) 클러스터당 DIG(대표 1회) + 교차전파
     prompt = _SQLI_DIG if use_detector else _SQLI_RAW
@@ -535,6 +710,10 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     findings: list[Finding] = []
     ips = [ip for ip in (getattr(profile, "input_points", []) or []) if not _is_noise(ip)]
 
+    # 구조 이해(LLM 적응): 라우팅 param·객체참조 param 추론 → 엔드포인트 키/IDOR 타게팅에 사용
+    struct = _infer_structure(profile, model, verbose)
+    route_param = struct.get("route_param")
+
     sqli_q: list = []
     xss_q: list = []
     for ip in ips:
@@ -546,8 +725,8 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             sqli_q.append((_priority(ip, t), ip, t))
         if "xss" in hint and t.kind == "query":
             xss_q.append((_priority(ip, t), ip, t))
-    sqli_q = _dedup_by_endpoint(sqli_q)      # distinct 엔드포인트 — 전부 돈다(드롭 아님)
-    xss_q = _dedup_by_endpoint(xss_q)
+    sqli_q = _dedup_by_endpoint(sqli_q, route_param)   # distinct 엔드포인트 — 전부 돈다(드롭 아님)
+    xss_q = _dedup_by_endpoint(xss_q, route_param)
 
     dig_quota = [max(4, max_targets // 2)]    # 비싼 7b 적응 탐색만 캡(탐지는 전 엔드포인트 완결)
     dig0 = dig_quota[0]
@@ -555,7 +734,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     # --- SQLi: 하이브리드(완결성 + 패밀리 클러스터 DIG 1회 + 교차전파) ---
     findings.extend(_sqli_cluster_scan(
         sqli_q, session, model, advisor, poc_fixed, run_exploit,
-        dig_quota, use_detector, verbose))
+        dig_quota, use_detector, verbose, route_param))
 
     # --- XSS: 모든 distinct 엔드포인트 (브라우저 필요) ---
     if session is not None:
