@@ -141,6 +141,11 @@ def main() -> None:
     ap.add_argument("--mt-raw", action="store_true",
                     help="[멀티에이전트 A/B] 결정론 탐지기 끄고 7b 가 시드+강한규칙으로 '날것' 판정"
                     "(완결성 유지). '완결성+강한지침이면 탐지기 불필요?' 검증용.")
+    ap.add_argument("--judge", default="atom",
+                    choices=["atom", "llm", "llm_verify", "llm_scaffold"],
+                    help="[판정층 실험] 같은 관측을 누가 판정하나. atom=결정론(치트·0FP 기준), "
+                    "llm=7b conclude 그대로(나이브), llm_verify=자기일관성+적대적검증(순수 LLM), "
+                    "llm_scaffold=코드 증거카드+LLM 판정. --mt-raw 와 함께 쓰면 순수 LLM 파이프라인.")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
@@ -305,7 +310,7 @@ def main() -> None:
                     session=session, auth=auth, max_targets=args.guided_max,
                     verbose=True, use_detector=not args.mt_raw,
                     advisor=poc_adv, poc_fixed=not args.poc_llm_only,
-                    run_exploit=args.exploit)
+                    run_exploit=args.exploit, judge_mode=args.judge)
             report = ScanReport(findings=a_find, near_misses=[])
             print(f"    멀티에이전트: 취약 판정 {len(a_find)}")
             stages.append({"name": "멀티에이전트(전문가)", "detail": f"판정 {len(a_find)}"})

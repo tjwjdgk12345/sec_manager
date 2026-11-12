@@ -275,6 +275,242 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
     return "", ""
 
 
+# ───────────────────────────────────────────────────────────────────────────
+# LLM 검증 실험 — "치트(결정론 atom) 없이 LLM 이 자기 후보를 검증할 수 있는가?"
+# 사용자 제기: atom 이 정밀도를 다 하면 '코드가 된다'를 증명할 뿐 'LLM 이 된다'가 아님.
+# 판정(generation)과 검증(verification)은 난이도가 다르다(비판<생성) → 검증은 될 수도.
+# 같은 관측 sink(증거)를 arm 별 '판정자'에게만 다르게 넘겨 깨끗한 A/B:
+#   atom         : 결정론 심볼릭 판정(코드). 0FP 기준점.  [치트]
+#   llm          : 7b conclude 그대로 신뢰(나이브). 구 A/B=3~4 FP.
+#   llm_verify   : 자기일관성(N회 다수결) + 적대적 검증 에이전트(재프로브·자가반증). [순수 LLM]
+#   llm_scaffold : 코드가 심볼릭 비교를 '증거 카드'로 계산, 판정은 LLM. [약한 스캐폴딩]
+# ───────────────────────────────────────────────────────────────────────────
+_JUDGE_MODE = "atom"
+_SELF_CONSISTENCY_N = 3
+
+
+def set_judge_mode(mode: str) -> None:
+    """판정층 arm 설정(연구 토글). run_multiagent_scan 가 스캔 시작 시 호출."""
+    global _JUDGE_MODE
+    _JUDGE_MODE = (mode or "atom").strip()
+
+
+_JUDGE_SYS: dict[str, str] = {
+    "sqli": (
+        "너는 SQL Injection 판정관이다. 아래는 한 입력 지점에 보낸 프로브별 응답 관측이다.\n"
+        "진짜 SQLi 의 신호(하나라도 명확하면 vulnerable=true):\n"
+        "- db_error: 특수문자 없는 기준값(예: value='1')에는 db_error 가 없는데 어떤 변형 "
+        "value 에서 db_error 가 **새로** 나타남.\n"
+        "- boolean-diff: 참(1=1) 응답 length 와 거짓(1=2) 응답 length 가 크게(>50) 다름. "
+        "단 기준값끼리 length 가 거의 같아야(엔드포인트 안정) 유효 — 들쭉날쭉하면 근거 아님.\n"
+        "- time-delay: SLEEP(2)/pg_sleep(2) 류 elapsed_ms 가 대조군(SLEEP(0)·기준값)보다 "
+        "약 1500ms 이상 큼.\n"
+        "숫자 비교만으로 판정하라. '그럴듯함'·텍스트 인상으로 판정 금지. 신호가 애매하면 false."
+    ),
+    "xss": (
+        "너는 XSS 판정관이다. 아래는 접두(prefix)별 반영/실행 관측이다.\n"
+        "**executed=true 인 prefix 가 하나라도 있어야만** vulnerable=true(signal=executed). "
+        "reflected 나 dom_parsed 만으로는 취약 아님(실행 증거 필요). 없으면 false."
+    ),
+    "idor": (
+        "너는 IDOR(접근통제) 판정관이다. 아래는 같은 피해자 객체를 여러 계정으로 요청한 관측이다.\n"
+        "취약(cross-access): attacker 가 200 이고 그 length 가 victim 과 거의 같음(피해자 데이터 획득).\n"
+        "단 다음이면 취약 아님(false): anon(미인증)도 200+victim 과 유사(공개 데이터), "
+        "또는 owner(공격자 자기객체) body 가 victim body 와 동일(같은/빈 레코드). "
+        "attacker 가 401/403/404 거나 length 가 많이 다르면 아님."
+    ),
+}
+
+
+def _render_sink(vuln: str, sink: list) -> str:
+    """관측 sink 전체(잘림 없이)를 LLM 판정용으로 구조화 렌더."""
+    lines = []
+    for i, o in enumerate(sink):
+        if vuln == "sqli":
+            lines.append(f"[{i}] value={o.get('value')!r} status={o.get('status')} "
+                         f"length={o.get('length')} db_error={o.get('db_error')!r} "
+                         f"elapsed_ms={o.get('elapsed_ms')}")
+        elif vuln == "xss":
+            lines.append(f"[{i}] prefix={o.get('prefix')!r} reflected={o.get('reflected')} "
+                         f"dom_parsed={o.get('dom_parsed')} executed={o.get('executed')}")
+        elif vuln == "idor":
+            lines.append(f"[{i}] account={o.get('account')} status={o.get('status')} "
+                         f"length={o.get('length')} "
+                         f"body_excerpt={str(o.get('body_excerpt',''))[:80]!r}")
+    return "\n".join(lines) if lines else "(관측 없음)"
+
+
+def _parse_verdict_json(text: str) -> dict:
+    """LLM 출력에서 {\"vulnerable\":..} JSON 객체 하나를 관대하게 추출."""
+    dec = json.JSONDecoder()
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "{":
+            try:
+                obj, _end = dec.raw_decode(text, i)
+            except json.JSONDecodeError:
+                i += 1
+                continue
+            if isinstance(obj, dict) and "vulnerable" in obj:
+                return obj
+            i = _end
+            continue
+        i += 1
+    low = text.lower()
+    return {"vulnerable": "true" in low and "false" not in low}
+
+
+def _llm_judge_once(vuln: str, rendered: str, model: str, card: str = "") -> dict:
+    """7b 가 렌더된 관측(+선택적 증거카드)을 보고 단발 판정 → {vulnerable,signal,reason}."""
+    allowed = _ALLOWED_SIGNALS.get(vuln, [])
+    sysmsg = _JUDGE_SYS[vuln] + (
+        f'\n\n허용 signal: {allowed}. 반드시 JSON 객체 **하나만** 출력:\n'
+        '{"vulnerable": true, "signal": "<허용 중 하나 또는 빈 문자열>", "reason": "<한 줄 근거>"}')
+    user = (f"[코드가 계산한 증거 카드]\n{card}\n\n" if card else "") + f"[관측]\n{rendered}"
+    try:
+        out = OllamaClient(model=model).generate(user, system=sysmsg)
+    except Exception as exc:  # noqa: BLE001
+        return {"vulnerable": False, "signal": "", "reason": f"judge오류:{str(exc)[:60]}"}
+    v = _parse_verdict_json(out)
+    sig = str(v.get("signal") or "")
+    if sig not in allowed:
+        sig = allowed[0] if (v.get("vulnerable") and allowed) else ""
+    return {"vulnerable": bool(v.get("vulnerable")), "signal": sig,
+            "reason": str(v.get("reason") or "")[:200]}
+
+
+def _llm_vote(vuln: str, sink: list, model: str, n: int, verbose: bool,
+              card: str = "") -> dict:
+    """자기일관성: N회 판정 과반 다수결(7b 샘플 다양성=Ollama 기본 온도)."""
+    rendered = _render_sink(vuln, sink)
+    votes = [_llm_judge_once(vuln, rendered, model, card=card) for _ in range(max(1, n))]
+    yes = [v for v in votes if v["vulnerable"]]
+    vulnerable = len(yes) * 2 > len(votes)              # 과반
+    if vulnerable:
+        common = Counter(v["signal"] for v in yes if v["signal"]).most_common(1)
+        signal = common[0][0] if common else (_ALLOWED_SIGNALS.get(vuln, [""]) or [""])[0]
+        reason = next((v["reason"] for v in yes if v["signal"] == signal), yes[0]["reason"])
+    else:
+        signal, reason = "", ""
+    if verbose:
+        print(f"    [자기일관성] {len(yes)}/{len(votes)} 취약 → "
+              f"{'취약' if vulnerable else '아님'}{(' ('+signal+')') if signal else ''}")
+    return {"vulnerable": vulnerable, "signal": signal, "reason": reason,
+            "votes": f"{len(yes)}/{len(votes)}"}
+
+
+_ADVERSARIAL_SYS = (
+    "너는 회의적 검증관이다. 다른 에이전트가 이 지점을 '{vuln} 취약(signal={signal})'이라 주장했다. "
+    "네 임무는 그 주장을 **반증**하는 것 — 양성처럼 보이는 '무해한 설명'을 찾아라:\n"
+    "- (XSS) 반영은 됐지만 실제 실행은 안 됨\n"
+    "- (IDOR) 공개 데이터라 미인증도 접근 가능 / 같은·빈 레코드\n"
+    "- (SQLi) 엔드포인트가 원래 불안정해 길이가 들쭉날쭉 / 오류가 입력과 무관하게 상존\n"
+    "제공된 도구로 **직접 다시 프로브**해 확인한 뒤, rebut(refuted, reason) 을 한 번만 호출하라. "
+    "refuted=true = 무해함을 입증(반증 성공), refuted=false = 반증 실패(취약 주장 유지)."
+)
+
+
+def _llm_adversarial(vuln: str, signal: str, raw_reg: ToolRegistry,
+                     model: str, verbose: bool) -> tuple[bool, str]:
+    """적대적 검증(순수 LLM): 재프로브 후 자가반증. 반환 (upheld, reason)."""
+    result = {"refuted": False, "reason": ""}
+    raw_reg._tools.pop("conclude", None)                # 검증 단계엔 conclude 제거(rebut 만)
+
+    @raw_reg.register(
+        name="rebut",
+        description="반증 결론을 한 번 남겨라(그 뒤 종료).",
+        parameters={"type": "object", "properties": {
+            "refuted": {"type": "boolean"},
+            "reason": {"type": "string"}},
+            "required": ["refuted"]},
+    )
+    def rebut(refuted: Any, reason: str = "") -> dict:
+        result.update(refuted=bool(refuted), reason=str(reason or ""))
+        return {"recorded": True}
+
+    sysmsg = _ADVERSARIAL_SYS.format(vuln=vuln, signal=signal or "?")
+    agent = Agent(OllamaClient(model=model), raw_reg, system_prompt=sysmsg,
+                  max_steps=5, time_limit_s=100, verbose=False)
+    try:
+        agent.run(f"이 '{vuln}({signal})' 주장을 반증하라. 도구로 재프로브한 뒤 rebut 을 호출.")
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [적대검증 중단] {str(exc)[:60]}")
+    if verbose:
+        print(f"    [적대검증] {'반증성공→기각' if result['refuted'] else '반증실패→유지'}")
+    return (not result["refuted"], result["reason"])    # upheld = 반증 실패
+
+
+def _evidence_card(vuln: str, sink: list) -> str:
+    """코드가 심볼릭 비교를 미리 계산해 '증거 카드'로 제시(약한 스캐폴딩; 판정은 LLM)."""
+    facts: list[str] = []
+    if vuln == "sqli":
+        plain = [o for o in sink if o.get("value") is not None
+                 and not _SQLI_SPECIAL.search(str(o.get("value")))]
+        base_err = plain[0].get("db_error") if plain else None
+        new_err = [o for o in sink if o.get("db_error") and not base_err]
+        if new_err:
+            facts.append(f"- 기준값 db_error={base_err!r}; 변형 value={new_err[0].get('value')!r} "
+                         f"에서 db_error={new_err[0].get('db_error')!r} → **신규 오류**.")
+        t = [o for o in sink if o.get("value") and "1=1" in str(o["value"])]
+        f = [o for o in sink if o.get("value") and "1=2" in str(o["value"])]
+        if t and f:
+            diff = abs((t[0].get("length") or 0) - (f[0].get("length") or 0))
+            facts.append(f"- 참(1=1) length={t[0].get('length')} vs 거짓(1=2) "
+                         f"length={f[0].get('length')} → 차이 {diff}.")
+        if len(plain) >= 2:
+            facts.append(f"- 기준값 안정성: length {plain[0].get('length')} vs "
+                         f"{plain[1].get('length')} (가까우면 안정).")
+        hi = [(o.get("value"), o.get("elapsed_ms")) for o in sink if o.get("value")
+              and re.search(r"sleep\(\s*[1-9]", str(o["value"]), re.I)]
+        lo = [o.get("elapsed_ms") for o in sink if o.get("value")
+              and re.search(r"sleep\(\s*0", str(o["value"]), re.I)]
+        if hi:
+            facts.append(f"- SLEEP 지연 {hi} vs 대조(SLEEP0/기준) {lo or '기준값'}.")
+    elif vuln == "xss":
+        ex = [o.get("prefix") for o in sink if o.get("executed")]
+        facts.append(f"- executed=true 인 prefix: {ex or '없음'}.")
+    elif vuln == "idor":
+        for acc in ("attacker", "victim", "anon", "owner"):
+            m = [o for o in sink if o.get("account") == acc]
+            if m:
+                facts.append(f"- {acc}: status={m[-1].get('status')} length={m[-1].get('length')}.")
+    return "\n".join(facts) if facts else "(계산된 증거 없음)"
+
+
+def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
+                   llm_said: dict, verbose: bool) -> dict:
+    """arm(_JUDGE_MODE) 별 최종 판정. 같은 sink → 다른 판정자. source 로 어떤 arm 인지 표기."""
+    mode = _JUDGE_MODE
+    if mode == "atom" or not sink:
+        sig, reason = _atom_check(vuln, sink)
+        return {"vulnerable": bool(sig), "signal": sig, "reason": reason, "source": "atom"}
+    allowed = _ALLOWED_SIGNALS.get(vuln, [])
+    if mode == "llm":                                    # 나이브: 7b conclude 그대로
+        said = bool(llm_said.get("vulnerable"))
+        sig = llm_said.get("signal") if llm_said.get("signal") in allowed \
+            else (allowed[0] if said and allowed else "")
+        return {"vulnerable": said, "signal": sig,
+                "reason": llm_said.get("reason") or "", "source": "llm-raw"}
+    if mode == "llm_scaffold":                           # 코드 증거카드 + LLM 판정(단발)
+        card = _evidence_card(vuln, sink)
+        v = _llm_vote(vuln, sink, model, 1, verbose, card=card)
+        return {"vulnerable": v["vulnerable"], "signal": v["signal"],
+                "reason": v["reason"], "source": "llm-scaffold"}
+    # llm_verify(핵심·순수): 자기일관성 다수결 + 적대적 검증
+    v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose)
+    if not v["vulnerable"]:
+        return {"vulnerable": False, "signal": "", "reason": v.get("reason") or "",
+                "source": "llm-verify(vote-no)"}
+    upheld, adv_reason = _llm_adversarial(vuln, v["signal"], raw_reg, model, verbose)
+    if not upheld:
+        return {"vulnerable": False, "signal": "", "reason": f"적대검증 기각: {adv_reason}"[:200],
+                "source": "llm-verify(adv-refuted)"}
+    return {"vulnerable": True, "signal": v["signal"],
+            "reason": f"{v['reason']} [vote {v['votes']}, 적대검증 유지]"[:200],
+            "source": "llm-verify"}
+
+
 def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
                 model: str, max_steps: int, verbose: bool, seed: bool = False) -> dict:
     """7b 가 raw 도구로 적응 탐색하고 판정. seed=True 면 표준 프로브를 먼저 깔아 데이터 제공."""
@@ -321,14 +557,13 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
     except Exception as exc:  # noqa: BLE001
         if verbose:
             print(f"    [{vuln} dig 중단] {str(exc)[:80]}")
-    # 원자 분해 판정: 심볼릭 판단은 코드(atom)가 결정론으로 — LLM conclude 는 탐색 종료 신호로만.
-    # (LLM 이 '취약' 주장해도 atom 미확증이면 취약 아님 → executed-환각·llm-text FP 차단)
-    atom_sig, atom_reason = _atom_check(vuln, sink)
-    if atom_sig:
-        verdict.update(vulnerable=True, signal=atom_sig, reason=atom_reason, source="atom")
-    else:
-        verdict.update(vulnerable=False, signal="", reason="",
-                       source=("llm-unconfirmed" if verdict.get("vulnerable") else "none"))
+    # 판정층(arm): 기본 atom(결정론 치트·0FP 기준). 실험 arm 은 같은 sink 를 LLM 검증에 넘김
+    # (llm/llm_verify/llm_scaffold). set_judge_mode 로 전환. 7b conclude 는 llm_said 로 전달.
+    llm_said = {"vulnerable": verdict.get("vulnerable"), "signal": verdict.get("signal"),
+                "reason": verdict.get("reason")}
+    jv = _judge_verdict(vuln, sink, raw_reg, model, llm_said, verbose)
+    verdict.update(vulnerable=jv["vulnerable"], signal=jv["signal"],
+                   reason=jv["reason"], source=jv["source"])
     verdict["_sink"] = sink                          # 교차전파용 전체 관측
     verdict["observations"] = sink[-5:]
     return verdict
@@ -794,7 +1029,8 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         session: Any = None, auth: list | None = None,
                         max_targets: int = 12, verbose: bool = True,
                         use_detector: bool = True, advisor: Any = None,
-                        poc_fixed: bool = True, run_exploit: bool = True) -> list[Finding]:
+                        poc_fixed: bool = True, run_exploit: bool = True,
+                        judge_mode: str = "atom") -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
 
     완결성(#1): 노이즈 제외한 **모든 distinct testable 엔드포인트**에 탐지기(결정론)를 돌린다
@@ -805,6 +1041,10 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     (사용자 가설 "완결성+강한지침이면 탐지기 불필요?" 검증용). body-IDOR 패스는 양쪽 동일.
     """
     auth = auth or []
+    set_judge_mode(judge_mode)                       # 판정층 arm(atom 기본·0FP). 실험: LLM 검증
+    if verbose and judge_mode != "atom":
+        print(f"    [판정층 arm] judge_mode={judge_mode} "
+              f"(atom=결정론 치트 기준점 아님 — LLM 이 검증)")
     findings: list[Finding] = []
     ips = [ip for ip in (getattr(profile, "input_points", []) or []) if not _is_noise(ip)]
 

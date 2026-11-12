@@ -59,6 +59,18 @@
 | Juice Shop | raw(`--mt-raw`, 계정없음) | 2/2 TP · **0FP** (login SQLi·DOM XSS), search SQLi 놓침(dig_quota 소진), ~15분 |
 | Mutillidae(쿼리라우팅) | 탐지기 | SQLi **0→1**(error-based TP, hints-page) · XSS 2→3 · 무회귀 |
 
+### 판정층 arm A/B (주스숍 raw, `--judge`, 각 1런·7b 비결정)
+| arm | 판정 주체 | TP/FP | login SQLi | Feedbacks | DOM XSS |
+|---|---|---|---|---|---|
+| atom | 코드가 판정 | **2/0** | ✓TP | — | ✓ |
+| llm(나이브) | 7b conclude 신뢰 | 1/0* | ✗놓침 | — | ✓ |
+| llm_verify(순수) | LLM 계산+판정 | **1/1** | ✗적대검증이 죽임 | ✗33ms→FP | ✓ |
+| llm_scaffold | **코드 계산·LLM 판정** | **2/0** | ✓**복구** | — | ✓ |
+
+<sub>*llm 나이브는 과거 A/B에서 3~4 FP(고분산); 이 표는 1표본.</sub>
+
+**결론**: 소형모델 병목은 "증거 읽기"도 "최종 판단"도 아닌 **정량 산수**(33ms vs 2000ms 마진). A2(순수 LLM 검증)는 그 산수에서 실패(TP 죽이고 FP 통과 — 적대검증=분산만 추가). **A3(scaffold)=코드가 수치비교만 대신, 판정은 LLM → atom급 2/0·login 복구.** ⟹ 테제 정교화: (구) LLM 탐색/코드 판정 → (신) **LLM 탐색+최종판단 / 코드는 정량 산수만**. "atom=치트" 우려의 정직한 타협점.
+
 ### A/B 반증 기록
 - 날것 7b 판정(완결성+강한규칙+시드, atom 이전) = 3~4/5 · 3~4 FP(DOM XSS 놓침, db_error 보고도 "아님").
   → 교훈: 7b 판정 천장은 증거 부족이 아니라 판정 능력 자체 → 판정은 결정론으로.
@@ -66,9 +78,10 @@
 
 ## 6. 열린 과제 / 다음 실험
 
-- **LLM 판정 재도전 (검증을 LLM이)** — 결정론 atom은 "치트"(목표가 LLM 능력 검증). 순수 LLM 검증으로
-  FP를 줄일 수 있는지 실험: 자기일관성(다수결)·적대적 검증 에이전트·도구-grounded 검증·계산된 증거 제시.
-  (브랜치: `experiment/llm-self-verify`)
+- **LLM 판정 재도전 (검증을 LLM이)** — [DONE·§5 arm A/B] 구현·측정 완료(`experiment/llm-self-verify`).
+  judge_mode 4종(`--judge atom|llm|llm_verify|llm_scaffold`, 같은 sink→다른 판정자). 결과:
+  순수 LLM 검증(llm_verify)은 정량신호에서 atom보다 나쁨; **llm_scaffold(코드 계산+LLM 판정)=atom급**.
+  다음: ①arm별 N회 반복(분산 확립) ②scaffold 기본 승격 ③적대검증을 정량신호엔 비적용하는 하이브리드.
 - 크롤 커버리지 longtail(Mutillidae user-info.php 미도달 등).
 - 쿼리-IDOR 라이브 검증(Mutillidae 폼로그인 2계정 배선 필요).
 
