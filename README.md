@@ -26,12 +26,16 @@
                       path_id · header · cookie · file_upload · websocket
 ```
 
-### 두 가지 스캔 모드
-- **결정론 스캔(기본)**: 정찰→탐지기(XSS/SQLi/IDOR)→완성형 익스플로잇→검증→리포트. 빠름.
-  LLM 조언층(opt-in)으로 표면 발견·내비·페이로드 변이·리포트 자문을 덧댈 수 있다(확정은 결정론 유지).
-- **하이브리드 멀티에이전트(`--guided`)**: 입력점을 전문가 에이전트(GuidedAgent)로 돌린다.
-  LLM 이 운전(프로브 선택·판정), 결정론이 떠받침(중복 차단·최소 증거·예산·측정/재측정).
-  전문가끼리 교차공유(예: SQLi UNION 덤프로 얻은 이메일 → 타깃 로그인 우회). 느리지만 설계 충실.
+### 스캔 모드 (판정 = 코드 증거카드 + LLM N=3, 기본 `llm_scaffold`)
+- **멀티에이전트(기본, `--agent`)**: 취약점별 전문가(SQLi·XSS·IDOR)가 적응 조사·판정.
+  판정은 **scaffold**(코드가 정량 산수만 '증거 카드'로, 최종 판정은 LLM N=3 자기일관성 — "수치비교는
+  코드, 판단은 LLM"). SQLi/XSS 는 탐지기 없이 scaffold 가 1차 판정(`--scaffold-only`, **기본 ON** —
+  `--no-scaffold-only` 로 탐지기-우선 복구) · **IDOR 판정은 결정론 atom 고정**(수평-read verdict 가
+  완전 결정론이라 LLM 무득; novel IDOR 은 후속). 판정층 선택: `--judge atom|llm|llm_verify|llm_hybrid|llm_scaffold`.
+- **하이브리드(`--guided`)**: 입력점을 전문가 에이전트(GuidedAgent)로. LLM 운전 + 결정론 측정/가드.
+  전문가끼리 교차공유(예: SQLi UNION 덤프로 얻은 이메일 → 타깃 로그인 우회).
+- **순수 결정론(`--no-agent --no-guided`)**: 정찰→탐지기(XSS/SQLi/IDOR)→완성형 익스플로잇→검증→리포트. 빠름.
+  LLM 조언층(표면 발견·내비·페이로드 변이·리포트 자문)은 확정을 결정론으로 유지한 채 덧댄다.
 
 ## 요구 사항
 - Windows 네이티브, Python 3.11+
@@ -76,10 +80,13 @@ run_gui.bat
 ## 통합 스캔 (한 명령 — `examples/full_scan.py`)
 정찰→(LLM 라우팅)→탐지→IDOR→완성형 익스플로잇→통합→검증→리포트(Markdown+HTML)를 한 흐름으로.
 ```bash
-# 로컬 테스트 서버 (자체 포함) — 결정론 스캔 + 완성형 익스플로잇
+# 로컬 테스트 서버 (자체 포함) — 기본(멀티에이전트 + scaffold 판정) + 완성형 익스플로잇, Ollama 필요
 .venv\Scripts\python examples\full_scan.py --exploit
 
-# 하이브리드 멀티에이전트(LLM 운전 + 결정론 측정) — Ollama 필요, 느림
+# 순수 결정론(빠름, LLM 없이 탐지기만)
+.venv\Scripts\python examples\full_scan.py --exploit --no-agent --no-guided
+
+# 하이브리드 멀티에이전트(LLM 운전 + 결정론 측정) — Ollama 필요
 .venv\Scripts\python examples\full_scan.py --guided
 
 # 실제 OWASP Juice Shop (localhost:3000, 젠틀) — IDOR 는 테스트 계정 2개 필요
@@ -87,9 +94,11 @@ run_gui.bat
     --exercise-forms --exploit ^
     --accounts "<EMAIL1>:<PW1>,<EMAIL2>:<PW2>" --idor-paths "/rest/basket/{id}"
 ```
-주요 플래그: `--guided`(하이브리드) · `--exploit`(완성형 UNION 익스플로잇 실측 부착) ·
-`--exercise-forms`(능동 크롤) · `--llm-route`/`--llm-report`/`--llm-triage`(LLM 조언층) ·
-`--accounts`/`--idor-paths`(IDOR) · `--spa`(해시 라우팅) · `--delay`(젠틀).
+주요 플래그: `--agent`(멀티에이전트, 기본)/`--guided`(하이브리드)/`--no-agent --no-guided`(순수 결정론) ·
+`--judge`(판정층, 기본 llm_scaffold) · `--scaffold-only`(SQLi/XSS 탐지기 스킵→scaffold 1차판정, 기본 ON) ·
+`--exploit`(완성형 UNION 익스플로잇 실측 부착) · `--exercise-forms`(능동 크롤) ·
+`--llm-route`/`--llm-report`/`--llm-triage`(LLM 조언층) · `--accounts`/`--idor-paths`(IDOR) ·
+`--spa`(해시 라우팅) · `--delay`(젠틀).
 
 ## 테스트 (가장 빠른 검증 — 준비물 없이 오프라인)
 각 테스트는 로컬 취약/안전 서버(`examples/vuln_test_server.py`)를 자동으로 띄워

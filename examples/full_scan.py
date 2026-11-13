@@ -152,11 +152,11 @@ def main() -> None:
                     help="[연구] 탐지기 '양성'도 LLM 판정층에 재회부 — 'LLM 이 판정을 어디까지 하나'의 "
                     "순수형. seed 로 표준배터리 증거 재구성 → LLM 이 유지/기각. 탐지기 TP 를 LLM 이 "
                     "얼마나 보존하는지(오음성률) 측정용. atom 모드엔 무효. (증거수집 실패 시 양성 유지)")
-    ap.add_argument("--scaffold-only", action="store_true",
-                    help="[연구] 탐지기(결정론) 아예 스킵 → scaffold(증거카드+N=3 투표)가 SQLi/XSS "
-                    "1차 판정. 가설 '결정론 탐지기 먼저 안 해도 scaffold 만으로 잘 한다' 검증용. "
-                    "mt_raw(날것 7b)와 다름 — 코드가 증거카드(정량 산수)는 계산. IDOR 는 결정론 유지. "
-                    "--agent 모드 전용·atom 모드엔 무효. (증거 없으면 '아님')")
+    ap.add_argument("--scaffold-only", action=_OnOff, default=True,
+                    help="[기본 ON, --no-scaffold-only 로 끔] 탐지기(결정론) 스킵 → scaffold(증거카드+N=3 "
+                    "투표)가 SQLi/XSS **1차 판정**. mt_raw(날것 7b)와 다름 — 코드가 증거카드(정량 산수)는 "
+                    "계산. IDOR 는 결정론(atom) 유지. --agent 모드 전용·atom 모드엔 무효. (증거 없으면 '아님'). "
+                    "주스숍 end-to-end 5건 0FP 확인. --no-scaffold-only 로 탐지기-우선 복구.")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")

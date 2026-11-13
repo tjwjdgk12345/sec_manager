@@ -12,6 +12,12 @@ raw 프리미티브(sql_probe/xss_probe/http_as)로 **비표준 컨텍스트('))
 — "수치비교는 코드, 판단은 LLM"(3런 반복측정에서 atom 급 2안정TP·0FP, [[recall-over-0fp]]).
 atom(순수 결정론 판정)은 선택형 기준점으로 남는다(--judge atom). raw 로 추가 발견한 것도
 Finding 으로 보고한다. SPA 해시라우트 XSS 는 expert_tools._url_with_param 가 처리.
+
+**scaffold_only(기본 True)**: SQLi/XSS 는 결정론 탐지기를 아예 스킵하고 scaffold(증거카드+
+N=3)가 1차 판정한다 — "탐지기 없이 scaffold 만으로도 탐지기급"(주스숍 end-to-end 5건 0FP).
+IDOR 판정만은 모드/플래그 무관 atom 고정(_judge_verdict): 수평-read verdict 가 완전 결정론
+(status=200·anon공개·own동일 가드로 100% 닫힘)이라 LLM 이 재현만 하고 비용·분산만 추가하기
+때문. --no-scaffold-only 로 탐지기-우선 복구.
 """
 
 from __future__ import annotations
@@ -1183,7 +1189,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         poc_fixed: bool = True, run_exploit: bool = True,
                         judge_mode: str = "llm_scaffold",
                         judge_positives: bool = False,
-                        scaffold_only: bool = False) -> list[Finding]:
+                        scaffold_only: bool = True) -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
 
     완결성(#1): 노이즈 제외한 **모든 distinct testable 엔드포인트**에 탐지기(결정론)를 돌린다
@@ -1204,7 +1210,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                "llm_hybrid": "자기일관성+적대검증(정성신호만)",
                "llm_scaffold": "코드 증거카드 + LLM N=3 판정(기본)"}.get(judge_mode, judge_mode)
         _jp = " + 탐지기 양성도 LLM 재판정(연구)" if judge_positives and judge_mode != "atom" else ""
-        _so = " + 탐지기 스킵·scaffold 1차판정(SQLi/XSS, 연구)" \
+        _so = " + 탐지기 스킵·scaffold 1차판정(SQLi/XSS, 기본)" \
             if scaffold_only and judge_mode != "atom" else ""
         print(f"    [판정층] judge_mode={judge_mode} — {_jd}{_jp}{_so}")
     findings: list[Finding] = []
