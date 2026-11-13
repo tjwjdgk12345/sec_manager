@@ -141,11 +141,22 @@ def main() -> None:
     ap.add_argument("--mt-raw", action="store_true",
                     help="[멀티에이전트 A/B] 결정론 탐지기 끄고 7b 가 시드+강한규칙으로 '날것' 판정"
                     "(완결성 유지). '완결성+강한지침이면 탐지기 불필요?' 검증용.")
-    ap.add_argument("--judge", default="atom",
-                    choices=["atom", "llm", "llm_verify", "llm_scaffold"],
-                    help="[판정층 실험] 같은 관측을 누가 판정하나. atom=결정론(치트·0FP 기준), "
-                    "llm=7b conclude 그대로(나이브), llm_verify=자기일관성+적대적검증(순수 LLM), "
-                    "llm_scaffold=코드 증거카드+LLM 판정. --mt-raw 와 함께 쓰면 순수 LLM 파이프라인.")
+    ap.add_argument("--judge", default="llm_scaffold",
+                    choices=["atom", "llm", "llm_verify", "llm_hybrid", "llm_scaffold"],
+                    help="판정층: DIG 음성 longtail 을 누가 판정하나. **기본 llm_scaffold**=코드가 "
+                    "정량 산수(마진·신규성·안정성)만 '증거 카드'로 계산, 최종판정은 LLM(N=3 투표). "
+                    "atom=결정론 심볼릭(선택형 기준점·0FP), llm=7b conclude 나이브, "
+                    "llm_verify=자기일관성+적대적검증(순수 LLM), llm_hybrid=자기일관성+적대검증(정성신호에만). "
+                    "(기본: 탐지기 양성은 결정론 확정 — 이 플래그는 음성 longtail 판정에만 영향.)")
+    ap.add_argument("--judge-positives", action="store_true",
+                    help="[연구] 탐지기 '양성'도 LLM 판정층에 재회부 — 'LLM 이 판정을 어디까지 하나'의 "
+                    "순수형. seed 로 표준배터리 증거 재구성 → LLM 이 유지/기각. 탐지기 TP 를 LLM 이 "
+                    "얼마나 보존하는지(오음성률) 측정용. atom 모드엔 무효. (증거수집 실패 시 양성 유지)")
+    ap.add_argument("--scaffold-only", action="store_true",
+                    help="[연구] 탐지기(결정론) 아예 스킵 → scaffold(증거카드+N=3 투표)가 SQLi/XSS "
+                    "1차 판정. 가설 '결정론 탐지기 먼저 안 해도 scaffold 만으로 잘 한다' 검증용. "
+                    "mt_raw(날것 7b)와 다름 — 코드가 증거카드(정량 산수)는 계산. IDOR 는 결정론 유지. "
+                    "--agent 모드 전용·atom 모드엔 무효. (증거 없으면 '아님')")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
@@ -310,7 +321,9 @@ def main() -> None:
                     session=session, auth=auth, max_targets=args.guided_max,
                     verbose=True, use_detector=not args.mt_raw,
                     advisor=poc_adv, poc_fixed=not args.poc_llm_only,
-                    run_exploit=args.exploit, judge_mode=args.judge)
+                    run_exploit=args.exploit, judge_mode=args.judge,
+                    judge_positives=args.judge_positives,
+                    scaffold_only=args.scaffold_only)
             report = ScanReport(findings=a_find, near_misses=[])
             print(f"    멀티에이전트: 취약 판정 {len(a_find)}")
             stages.append({"name": "멀티에이전트(전문가)", "detail": f"판정 {len(a_find)}"})

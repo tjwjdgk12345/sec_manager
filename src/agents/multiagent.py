@@ -7,8 +7,11 @@
 raw 프리미티브(sql_probe/xss_probe/http_as)로 **비표준 컨텍스트('))·필터우회·특이 닫기)를
 적응형으로 더 파서 longtail 을 메운다**. (결정론 바닥 + LLM 적응 확장)
 
-판정은 LLM 최종(결정론 게이트 없음, recall 우선 — [[recall-over-0fp]]). raw 로 추가 발견한
-것도 Finding 으로 보고한다. SPA 해시라우트 XSS 는 expert_tools._url_with_param 가 처리.
+음성 longtail 의 **판정**(기본 judge_mode=llm_scaffold): 코드는 정량 산수(타이밍 마진·
+신규성·길이 안정성)만 '증거 카드'로 계산하고, 최종 판정은 LLM(N=3 자기일관성)이 한다
+— "수치비교는 코드, 판단은 LLM"(3런 반복측정에서 atom 급 2안정TP·0FP, [[recall-over-0fp]]).
+atom(순수 결정론 판정)은 선택형 기준점으로 남는다(--judge atom). raw 로 추가 발견한 것도
+Finding 으로 보고한다. SPA 해시라우트 XSS 는 expert_tools._url_with_param 가 처리.
 """
 
 from __future__ import annotations
@@ -285,14 +288,71 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
 #   llm_verify   : 자기일관성(N회 다수결) + 적대적 검증 에이전트(재프로브·자가반증). [순수 LLM]
 #   llm_scaffold : 코드가 심볼릭 비교를 '증거 카드'로 계산, 판정은 LLM. [약한 스캐폴딩]
 # ───────────────────────────────────────────────────────────────────────────
-_JUDGE_MODE = "atom"
+# 기본 = llm_scaffold: 코드가 정량 산수(마진·신규성·안정성)만 '증거 카드'로 계산하고
+# 최종 판정은 LLM(N=3 자기일관성)이 한다. 3런 반복측정에서 atom(결정론 치트)급 2안정TP·0FP
+# 확증(주스숍)·무회귀(Mutillidae). atom 은 이제 선택형 기준점(--judge atom).
+_JUDGE_MODE = "llm_scaffold"
 _SELF_CONSISTENCY_N = 3
+# 적대검증을 쓸 '정성 신호'(코드로 판정 어려운 의미판단 — 공개데이터 여부 등). 정량/이진은 제외.
+_QUALITATIVE_SIGNALS = {"cross-access"}
+# 연구 토글: 탐지기 '양성'도 LLM 판정층에 재회부할지(기본 False=양성은 결정론 확정).
+# True 면 "LLM 이 판정을 어디까지 하나"의 순수형 — 탐지기 TP 를 LLM 이 유지/기각하는지 측정.
+_JUDGE_POSITIVES = False
+# 연구 토글: 탐지기(결정론)를 아예 건너뛰고 scaffold(증거카드+N=3 투표)만으로 1차 판정할지.
+# judge_positives 가 '탐지기 양성을 재판정'이라면, 이건 '탐지기 없이 scaffold 가 곧 탐지기'.
+# mt_raw(날것 7b)와 다름 — 코드가 증거카드(정량 산수)는 여전히 계산. SQLi/XSS 만 적용
+# (IDOR 는 교차접근=사실 판정이라 scaffold 무의미 → 결정론 유지). 기본 False.
+_SCAFFOLD_ONLY = False
 
 
-def set_judge_mode(mode: str) -> None:
+def set_judge_mode(mode: str, judge_positives: bool = False,
+                   scaffold_only: bool = False) -> None:
     """판정층 arm 설정(연구 토글). run_multiagent_scan 가 스캔 시작 시 호출."""
-    global _JUDGE_MODE
-    _JUDGE_MODE = (mode or "atom").strip()
+    global _JUDGE_MODE, _JUDGE_POSITIVES, _SCAFFOLD_ONLY
+    _JUDGE_MODE = (mode or "llm_scaffold").strip()
+    _JUDGE_POSITIVES = bool(judge_positives)
+    _SCAFFOLD_ONLY = bool(scaffold_only)
+
+
+def _llm_rejudge_positive(vuln: str, raw_reg: ToolRegistry, model: str, verbose: bool,
+                          default_on_empty: bool = True) -> dict:
+    """seed 프로브로 '표준 배터리' sink 를 구성(탐지기가 쓴 것과 같은 증거) → _judge_verdict(기본 scaffold).
+
+    두 용도:
+      - judge_positives(default_on_empty=True): 탐지기 '양성'을 재회부. 증거 수집 실패 시
+        **양성 유지**(파괴 금지 — 측정은 'LLM 이 기각했나'지 '증거 못 모았나'가 아님).
+      - scaffold_only(default_on_empty=False): 탐지기 없이 scaffold 가 1차 판정. 증거 없으면 **아님**."""
+    sink: list = []
+    restore: list = []
+    for _name, _tool in list(raw_reg._tools.items()):
+        _orig = _tool.fn
+        restore.append((_tool, _orig))
+
+        def _w(*a, _orig=_orig, _name=_name, **k):
+            r = _orig(*a, **k)
+            if isinstance(r, dict) and "error" not in r:
+                sink.append({"tool": _name, **r})
+            return r
+
+        _tool.fn = _w
+    try:
+        for _tn, _ta in _SEED_PROBES.get(vuln, []):
+            try:
+                raw_reg.call(_tn, _ta)
+            except Exception:  # noqa: BLE001
+                pass
+    finally:
+        for _tool, _orig in restore:
+            _tool.fn = _orig
+    if not sink:
+        if default_on_empty:
+            return {"vulnerable": True, "signal": "", "reason": "재판정 증거 수집 실패 → 양성 유지",
+                    "source": "llm-positive(no-evidence)", "_sink": []}
+        return {"vulnerable": False, "signal": "", "reason": "증거 수집 실패 → 아님",
+                "source": "scaffold-only(no-evidence)", "_sink": []}
+    jv = _judge_verdict(vuln, sink, raw_reg, model, {}, verbose)
+    jv["_sink"] = sink
+    return jv
 
 
 _JUDGE_SYS: dict[str, str] = {
@@ -314,10 +374,16 @@ _JUDGE_SYS: dict[str, str] = {
     ),
     "idor": (
         "너는 IDOR(접근통제) 판정관이다. 아래는 같은 피해자 객체를 여러 계정으로 요청한 관측이다.\n"
-        "취약(cross-access): attacker 가 200 이고 그 length 가 victim 과 거의 같음(피해자 데이터 획득).\n"
-        "단 다음이면 취약 아님(false): anon(미인증)도 200+victim 과 유사(공개 데이터), "
-        "또는 owner(공격자 자기객체) body 가 victim body 와 동일(같은/빈 레코드). "
-        "attacker 가 401/403/404 거나 length 가 많이 다르면 아님."
+        "주의: 'attacker 와 victim 의 status·length 가 같다'는 것 **자체는 취약 근거가 아니다** "
+        "— 진짜 IDOR·공개데이터·공통에러 모두 '같게' 보인다. 반드시 아래 가드부터 확인하라.\n"
+        "**기각 가드(순서대로 확인; 하나라도 걸리면 즉시 vulnerable=false, 유사성 무시):**\n"
+        "1. attacker status 가 **정확히 200 이 아니면**(401·403·404·500·에러 포함) → false "
+        "(200 아니면 데이터 획득 자체가 없음; 500 은 공통 에러라 '같아' 보일 뿐).\n"
+        "2. anon(미인증)도 status 200 이고 length 가 victim 과 유사하면 → **공개 데이터** → false.\n"
+        "3. owner(공격자 자기객체) body 가 victim body 와 동일하면 → 같은/빈 레코드 → false.\n"
+        "위 1·2·3 을 **모두 통과**하고 attacker status=200 이며 length 가 victim 과 거의 같을 때만 "
+        "vulnerable=true(signal=cross-access). 증거카드에 '기각 쪽'이 표시되면 그대로 false. "
+        "인상·유사성으로 판정 금지 — 가드 숫자 비교만으로 판정하라."
     ),
 }
 
@@ -471,10 +537,35 @@ def _evidence_card(vuln: str, sink: list) -> str:
         ex = [o.get("prefix") for o in sink if o.get("executed")]
         facts.append(f"- executed=true 인 prefix: {ex or '없음'}.")
     elif vuln == "idor":
-        for acc in ("attacker", "victim", "anon", "owner"):
+        def _last(acc):
             m = [o for o in sink if o.get("account") == acc]
-            if m:
-                facts.append(f"- {acc}: status={m[-1].get('status')} length={m[-1].get('length')}.")
+            return m[-1] if m else None
+        atk, vic, anon, own = (_last("attacker"), _last("victim"),
+                               _last("anon"), _last("owner"))
+        for lab, o in (("attacker=공격자가 피해자객체 교차요청", atk),
+                       ("victim=피해자 본인 원본", vic),
+                       ("anon=미인증", anon),
+                       ("owner=공격자 자기객체", own)):
+            if o:
+                facts.append(f"- {lab}: status={o.get('status')} length={o.get('length')}.")
+        # 파생1(교차): 공격자 교차요청이 피해자 원본과 같은 데이터인가 — 코드가 차이 계산
+        if atk and vic:
+            d = abs((atk.get("length") or 0) - (vic.get("length") or 0))
+            facts.append(f"- [교차] attacker status={atk.get('status')}, attacker↔victim "
+                         f"length 차이={d} → status=200 이고 차이 작아야 '피해자 데이터 접근' 성립.")
+        # 파생2(공개가드): 미인증도 같으면 공개 데이터라 IDOR 아님 — 가장 흔한 오탐원
+        if anon and vic:
+            da = abs((anon.get("length") or 0) - (vic.get("length") or 0))
+            pub = anon.get("status") == 200 and da < 60
+            facts.append(f"- [공개가드] anon status={anon.get('status')}, anon↔victim length 차이={da} "
+                         f"→ 미인증도 200+유사면 **공개 데이터=IDOR 아님**"
+                         f"{' (지금 공개로 보임 → 기각 쪽)' if pub else ''}.")
+        # 파생3(own가드): 공격자 자기객체 본문이 피해자와 동일 → 빈/같은 레코드라 교차 아님
+        if own and vic:
+            same = own.get("body_excerpt", "\x00a") == vic.get("body_excerpt", "\x00b")
+            facts.append(f"- [own가드] 공격자 자기객체 본문이 피해자객체와 "
+                         f"{'동일' if same else '상이'} → 동일하면 빈/같은 레코드=교차 아님"
+                         f"{' (지금 동일 → 기각 쪽)' if same else ''}.")
     return "\n".join(facts) if facts else "(계산된 증거 없음)"
 
 
@@ -482,7 +573,10 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                    llm_said: dict, verbose: bool) -> dict:
     """arm(_JUDGE_MODE) 별 최종 판정. 같은 sink → 다른 판정자. source 로 어떤 arm 인지 표기."""
     mode = _JUDGE_MODE
-    if mode == "atom" or not sink:
+    # IDOR 교차접근은 '배제 추론'(status≠200·anon공개 반대증거로 기각)이라 7b 가 못 함 — 증거카드를
+    # 완성해 떠먹여도(공개·own 가드 명시) 눈에 띄는 attacker≈victim 패턴을 못 꺾고 FP 냄(실측).
+    # 반면 atom(결정론 교차비교+가드)은 같은 sink 로 0FP. → IDOR 판정은 모드 무관 atom 고정.
+    if mode == "atom" or not sink or vuln == "idor":
         sig, reason = _atom_check(vuln, sink)
         return {"vulnerable": bool(sig), "signal": sig, "reason": reason, "source": "atom"}
     allowed = _ALLOWED_SIGNALS.get(vuln, [])
@@ -492,12 +586,29 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
             else (allowed[0] if said and allowed else "")
         return {"vulnerable": said, "signal": sig,
                 "reason": llm_said.get("reason") or "", "source": "llm-raw"}
-    if mode == "llm_scaffold":                           # 코드 증거카드 + LLM 판정(단발)
+    if mode == "llm_scaffold":                           # 코드 증거카드 + LLM 판정(N 투표)
         card = _evidence_card(vuln, sink)
-        v = _llm_vote(vuln, sink, model, 1, verbose, card=card)
+        v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
         return {"vulnerable": v["vulnerable"], "signal": v["signal"],
                 "reason": v["reason"], "source": "llm-scaffold"}
-    # llm_verify(핵심·순수): 자기일관성 다수결 + 적대적 검증
+    if mode == "llm_hybrid":                             # 자기일관성 + 적대검증(정성신호에만)
+        v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose)
+        if not v["vulnerable"]:
+            return {"vulnerable": False, "signal": "", "reason": v.get("reason") or "",
+                    "source": "llm-hybrid(vote-no)"}
+        # 적대검증은 코드가 못 하는 '의미판단'(공개데이터?·실행가능?)에만. 정량/이진은 투표로 확정.
+        if v["signal"] in _QUALITATIVE_SIGNALS:
+            upheld, adv = _llm_adversarial(vuln, v["signal"], raw_reg, model, verbose)
+            if not upheld:
+                return {"vulnerable": False, "signal": "", "reason": f"적대검증 기각: {adv}"[:200],
+                        "source": "llm-hybrid(adv-refuted)"}
+            return {"vulnerable": True, "signal": v["signal"],
+                    "reason": f"{v['reason']} [vote {v['votes']}, 정성 적대검증 유지]"[:200],
+                    "source": "llm-hybrid"}
+        return {"vulnerable": True, "signal": v["signal"],
+                "reason": f"{v['reason']} [vote {v['votes']}, 정량=투표확정]"[:200],
+                "source": "llm-hybrid"}
+    # llm_verify(순수): 자기일관성 다수결 + 적대적 검증(모든 신호에)
     v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose)
     if not v["vulnerable"]:
         return {"vulnerable": False, "signal": "", "reason": v.get("reason") or "",
@@ -575,7 +686,15 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
                 use_detector: bool = True, raw_prompt: str | None = None) -> list[Finding]:
     """탐지기 모드: 탐지기 먼저(결정론) → 양성 확정, 음성이면 7b 적응(dig_quota 캡).
     날것 모드(use_detector=False): 탐지기 없이 시드+강한규칙으로 7b 가 모든 엔드포인트 직접 판정(완결성).
+    scaffold-only(_SCAFFOLD_ONLY): 탐지기 없이 증거카드+N=3 투표(scaffold)로 1차 판정. SQLi/XSS 만
+      (IDOR 는 교차접근=사실 판정이라 scaffold 무의미 → 아래 결정론 경로 유지).
     """
+    if _SCAFFOLD_ONLY and _JUDGE_MODE != "atom" and vuln != "idor":
+        jv = _llm_rejudge_positive(vuln, raw_reg, model, verbose, default_on_empty=False)
+        if verbose:
+            print(f"    [scaffold-only] 판정: {'취약' if jv.get('vulnerable') else '아님'} "
+                  f"({jv.get('signal', '')}) [{jv.get('source', '')}]")
+        return [_llm_finding(vuln, url, method, param, jv)] if jv.get("vulnerable") else []
     if not use_detector:
         v = _dig_expert(vuln, raw_reg, raw_prompt or dig_prompt, dig_goal,
                         model, max_steps, verbose, seed=True)
@@ -589,6 +708,15 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
         if verbose:
             print(f"    [{vuln} scan 오류] {str(exc)[:80]}")
     if det:
+        if _JUDGE_POSITIVES and _JUDGE_MODE != "atom":   # 연구: 양성도 LLM 재판정
+            jv = _llm_rejudge_positive(vuln, raw_reg, model, verbose)
+            if not jv.get("vulnerable"):
+                if verbose:
+                    print(f"    탐지기 양성({det[0].signal})이지만 LLM 재판정=아님 → 드롭 [{jv['source']}]")
+                return []                            # LLM 오음성(측정 대상)
+            if verbose:
+                print(f"    탐지기 양성 + LLM 재판정 유지 ({det[0].signal}) [{jv['source']}]")
+            return det
         if verbose:
             print(f"    탐지기 양성 → 확정 ({det[0].signal})")
         return det                                   # 결정론 확정, 7b 생략(비용↓)
@@ -965,6 +1093,19 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
     for _s, ip, t in sqli_q:
         if verbose:
             print(f"\n=== [SQLi {ip.location} param={t.param} ({t.kind})] ===")
+        if _SCAFFOLD_ONLY and _JUDGE_MODE != "atom":   # 탐지기 스킵 → scaffold 1차 판정
+            raw_sc = build_sqli_tools(target=t)
+            jv = _llm_rejudge_positive("sqli", raw_sc, model, verbose, default_on_empty=False)
+            if jv.get("vulnerable"):
+                if verbose:
+                    print(f"    [scaffold-only] 취약 ({jv.get('signal')}) [{jv.get('source')}]")
+                f = _llm_finding("sqli", t.url, t.method, t.param, jv)
+                out.append(f)
+                if run_exploit:
+                    _attach_sqli_exploit(f, t, session, advisor, poc_fixed, verbose)
+            elif verbose:
+                print("    [scaffold-only] 아님")
+            continue
         det = []
         if use_detector:
             try:
@@ -972,7 +1113,17 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
             except Exception:  # noqa: BLE001
                 det = []
         if det:
-            if verbose:
+            keep = True
+            if _JUDGE_POSITIVES and _JUDGE_MODE != "atom":   # 연구: 양성도 LLM 재판정
+                raw_pos = build_sqli_tools(target=t)
+                jv = _llm_rejudge_positive("sqli", raw_pos, model, verbose)
+                keep = bool(jv.get("vulnerable"))
+                if verbose:
+                    print(f"    탐지기 양성({det[0].signal}) {'+ LLM 유지' if keep else '→ LLM 재판정=아님 드롭'}"
+                          f" [{jv['source']}]")
+            if not keep:
+                continue                              # LLM 오음성(측정 대상) — out 에 안 넣음
+            if verbose and not _JUDGE_POSITIVES:
                 print(f"    탐지기 양성 → 확정 ({det[0].signal})")
             out.extend(det)
             if run_exploit:
@@ -1030,7 +1181,9 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         max_targets: int = 12, verbose: bool = True,
                         use_detector: bool = True, advisor: Any = None,
                         poc_fixed: bool = True, run_exploit: bool = True,
-                        judge_mode: str = "atom") -> list[Finding]:
+                        judge_mode: str = "llm_scaffold",
+                        judge_positives: bool = False,
+                        scaffold_only: bool = False) -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
 
     완결성(#1): 노이즈 제외한 **모든 distinct testable 엔드포인트**에 탐지기(결정론)를 돌린다
@@ -1039,12 +1192,21 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
 
     use_detector=False(날것 A/B): 탐지기 없이 7b 가 시드+강한규칙으로 모든 엔드포인트 직접 판정
     (사용자 가설 "완결성+강한지침이면 탐지기 불필요?" 검증용). body-IDOR 패스는 양쪽 동일.
+
+    scaffold_only=True: 탐지기(결정론) 없이 scaffold(증거카드+N=3 투표)가 SQLi/XSS 1차 판정
+    (가설 "scaffold 만으로도 탐지기급?"). mt_raw 와 달리 코드가 증거카드는 계산. IDOR 는 결정론 유지.
     """
     auth = auth or []
-    set_judge_mode(judge_mode)                       # 판정층 arm(atom 기본·0FP). 실험: LLM 검증
-    if verbose and judge_mode != "atom":
-        print(f"    [판정층 arm] judge_mode={judge_mode} "
-              f"(atom=결정론 치트 기준점 아님 — LLM 이 검증)")
+    set_judge_mode(judge_mode, judge_positives, scaffold_only)   # 판정층: llm_scaffold 기본
+    if verbose:
+        _jd = {"atom": "결정론 심볼릭(선택형 기준점)", "llm": "7b conclude 나이브",
+               "llm_verify": "자기일관성+적대검증(순수 LLM)",
+               "llm_hybrid": "자기일관성+적대검증(정성신호만)",
+               "llm_scaffold": "코드 증거카드 + LLM N=3 판정(기본)"}.get(judge_mode, judge_mode)
+        _jp = " + 탐지기 양성도 LLM 재판정(연구)" if judge_positives and judge_mode != "atom" else ""
+        _so = " + 탐지기 스킵·scaffold 1차판정(SQLi/XSS, 연구)" \
+            if scaffold_only and judge_mode != "atom" else ""
+        print(f"    [판정층] judge_mode={judge_mode} — {_jd}{_jp}{_so}")
     findings: list[Finding] = []
     ips = [ip for ip in (getattr(profile, "input_points", []) or []) if not _is_noise(ip)]
 
