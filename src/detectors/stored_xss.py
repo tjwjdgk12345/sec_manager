@@ -51,9 +51,14 @@ class StoredXSSTarget:
 class StoredXSSDetector(Detector):
     vuln_type = VULN_XSS
 
-    def __init__(self, timeout: float = 10.0, settle: float = 0.6) -> None:
+    def __init__(self, timeout: float = 10.0, settle: float = 0.6,
+                 spa_settle: float = 2.0, spa_polls: int = 4) -> None:
         self.timeout = timeout
         self.settle = settle
+        # SPA 해시라우트 조회 뷰(#/about 등)는 라우팅→비동기 렌더라 단발 관찰로는 저장 콘텐츠를
+        # 놓친다. 공용 오라클(observe_urls)이 구조(‘#/’)로 이런 뷰만 구동·폴링한다(앱 무관).
+        self.spa_settle = spa_settle
+        self.spa_polls = spa_polls
 
     def _cookies(self, session) -> dict:
         try:
@@ -62,10 +67,13 @@ class StoredXSSDetector(Detector):
             return {}
 
     def _write(self, target: StoredXSSTarget, payload: str, cookies: dict) -> None:
+        # 인증 헤더(Bearer 등)는 모든 쓰기 종류에 함께 실어, 쓰기가 인증을 요구하는
+        # 앱(주스숍 등)에서도 '저장'이 실제로 일어나게 한다(미인증이면 저장 실패→미탐).
+        auth_headers = {k: v for k, v in dict(target.write_headers or {}).items()}
         if target.write_kind == "header":
             # 헤더 벡터: 지정 헤더(write_param)에 페이로드 주입(True-Client-IP 류).
             # 저장 트리거가 본문/인증을 요구할 수 있어 body_template·고정 헤더도 함께 보낸다.
-            headers = {target.write_param: payload, **dict(target.write_headers or {})}
+            headers = {target.write_param: payload, **auth_headers}
             kwargs: dict = {"headers": headers, "cookies": cookies, "timeout": self.timeout}
             if target.body_template:
                 kwargs["json"] = dict(target.body_template)
@@ -74,11 +82,19 @@ class StoredXSSDetector(Detector):
             body = dict(target.body_template)
             body[target.write_param] = payload
             requests.request((target.method or "POST").upper(), target.write_url,
-                            json=body, cookies=cookies, timeout=self.timeout)
+                            json=body, cookies=cookies, headers=auth_headers,
+                            timeout=self.timeout)
+        elif target.write_kind == "form_body":
+            # urlencoded 폼 POST(전통 MPA: 블로그/댓글 등). body_template 로 형제 필드 유지.
+            body = dict(target.body_template)
+            body[target.write_param] = payload
+            requests.request((target.method or "POST").upper(), target.write_url,
+                            data=body, cookies=cookies, headers=auth_headers,
+                            timeout=self.timeout)
         else:  # query
             from ..core.urls import set_query_param
             requests.get(set_query_param(target.write_url, target.write_param, payload),
-                        cookies=cookies, timeout=self.timeout)
+                        cookies=cookies, headers=auth_headers, timeout=self.timeout)
 
     def run(self, session, target: StoredXSSTarget) -> list[Finding]:  # type: ignore[override]
         probe = make_probe()
@@ -97,7 +113,8 @@ class StoredXSSDetector(Detector):
 
         # 2) 읽기: 조회 뷰(들)를 순회 로드해 공용 오라클로 실행/파싱 확인
         #    (저장된 값이 어느 화면에서 터질지 모를 수 있어 여러 뷰를 본다 — 실행>파싱 우선)
-        hit_url, res = observe_urls(session.driver, probe, target.views(), settle=self.settle)
+        hit_url, res = observe_urls(session.driver, probe, target.views(), settle=self.settle,
+                                    spa_settle=self.spa_settle, spa_polls=self.spa_polls)
         if res.executed:
             signal, confidence = "stored-executed", 0.95
         elif res.parsed:

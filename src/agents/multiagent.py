@@ -762,6 +762,77 @@ def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool) -> l
     return out
 
 
+def _stored_xss_pass(profile: Any, base_url: str, session: Any, auth: list,
+                     verbose: bool, content_fields: list | None = None) -> list[Finding]:
+    """저장형 XSS(쓰기지점→조회뷰 실행) — 입력점에 안 묶이는 흐름 공격면 별도 1패스.
+
+    오라클(StoredXSSDetector)은 이미 0-FP(write→read-back→브라우저 실행)인데 그간 agent
+    경로에 **배선 안 돼 통째로 미탐**이었다(다양성 천장의 실체). 여기서 쓰기표면 타깃을 구성해
+    확정한다. 인증 헤더를 실어 '저장이 실제로 일어나게' 하고, content_fields(LLM 추론·코드검증)로
+    쓰기 필드를 앱적응적으로 넓힌다. 브라우저(session) 필요.
+    """
+    out: list[Finding] = []
+    if session is None:
+        return out
+    try:
+        from ..detectors.stored_xss import StoredXSSDetector
+        from ..recon.write_surface import build_stored_xss_targets
+        hdr = dict(getattr(auth[0], "headers", {}) or {}) if auth else {}
+        targets = build_stored_xss_targets(profile, base_url, auth_headers=hdr,
+                                           content_fields=content_fields)
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [저장형XSS 구성 오류] {str(exc)[:80]}")
+        return out
+    if verbose:
+        print(f"    [저장형XSS] 쓰기표면 타깃 {len(targets)}개 검사 "
+              f"(content_fields={(content_fields or [])[:5]})")
+    det = StoredXSSDetector(settle=0.6)
+    for t in targets:
+        try:
+            for f in det.run(session, t):
+                if f.signal != "error":          # 0-FP: 실행/파싱 실측만(error=쓰기/프로브 실패)
+                    out.append(f)
+                    if verbose:
+                        print(f"    [저장형XSS] 취약 ({f.signal}) write={getattr(t,'write_param','')}")
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _param_pollution_pass(profile: Any, base_url: str, auth: list,
+                          verbose: bool) -> list[Finding]:
+    """파라미터 오염(HPP) 쓰기 IDOR(Manipulate Basket 류) — '검사=첫값/사용=끝값' 서버에서
+    중복 파라미터로 피해자 객체에 쓰는 결함. 확정은 탐지기의 리드백 차등 게이트(0-FP).
+
+    이 역시 오라클은 구현돼 있으나 agent 경로에 배선 안 됐었다. 2계정 필요.
+    """
+    out: list[Finding] = []
+    if len(auth) < 2:
+        return out
+    try:
+        from ..detectors.param_pollution_idor import ParamPollutionIDORDetector
+        from ..recon.write_surface import build_param_pollution_targets
+        targets = build_param_pollution_targets(profile, base_url, auth)
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [HPP 쓰기IDOR 구성 오류] {str(exc)[:80]}")
+        return out
+    if verbose:
+        print(f"    [HPP 쓰기IDOR] 쓰기표면 타깃 {len(targets)}개 검사")
+    det = ParamPollutionIDORDetector(timeout=10.0)
+    for t in targets:
+        try:
+            for f in det.run(None, t):
+                if f.signal != "error":
+                    out.append(f)
+                    if verbose:
+                        print(f"    [HPP 쓰기IDOR] 취약 ({f.signal}) write={getattr(t,'write_url','')}")
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
 def _query_idor_pass(profile: Any, attacker: Any, victim: Any, ref_params: list,
                      model: str, dig_quota: list, verbose: bool) -> list[Finding]:
     """쿼리 기반 IDOR(…?username=victim, …?account=7) — path_id 가정 밖의 객체참조.
@@ -873,7 +944,11 @@ _STRUCTURE_SYS = (
     "(여러 URL에서 반복되며 값만 바뀌는 그 파라미터). path 면 null.\n"
     "- idor_ref_params: 남의 레코드를 가리킬 수 있는 '객체 참조' 파라미터 이름들 "
     "(id·uid·user·username·account·cid·order·doc·file 류). 라우팅·검색·표시용은 제외.\n"
-    'JSON 스키마: {"routing":"query|path","route_param":"<name>|null","idor_ref_params":["..."]}'
+    "- content_fields: 사용자가 자유 텍스트(HTML 가능)를 저장하고 그 값이 **다른 화면에 다시 "
+    "표시**되는 '내용' 필드 이름들(comment·message·review·feedback·blog·post·title·body·"
+    "description·note 류). 저장형 XSS 의 쓰기 필드 후보다. 인증·숫자·토큰·검색·라우팅 필드는 제외.\n"
+    'JSON 스키마: {"routing":"query|path","route_param":"<name>|null",'
+    '"idor_ref_params":["..."],"content_fields":["..."]}'
 )
 
 
@@ -933,14 +1008,29 @@ def _observed_query_keys(profile: Any) -> set[str]:
     return keys
 
 
+def _observed_field_names(profile: Any) -> set[str]:
+    """관측된 모든 입력점의 param/필드 이름(쓰기 필드 검증용 — 쿼리·본문·폼 전부)."""
+    names: set[str] = set()
+    for ip in (getattr(profile, "input_points", []) or []):
+        p = getattr(ip, "param", "") or ""
+        if p:
+            names.add(p)
+        for k in (getattr(ip, "body_example", None) or {}):
+            names.add(str(k))
+    return names
+
+
 def _structure_fallback(profile: Any) -> dict:
     """LLM 불가/실패 시 결정론 폴백 — 하드코딩 라우팅 param + 이름 휴리스틱."""
     keys = _observed_query_keys(profile)
     route_param = next((rp for rp in _ROUTE_PARAMS if rp in keys), None)
+    from ..recon.write_surface import _is_content_field
     return {
         "routing": "query" if route_param else "path",
         "route_param": route_param,
         "idor_ref_params": sorted(k for k in keys if _REF_RE.match(k)),
+        "content_fields": sorted(n for n in _observed_field_names(profile)
+                                 if _is_content_field(n)),
         "source": "fallback",
     }
 
@@ -975,8 +1065,18 @@ def _infer_structure(profile: Any, model: str, verbose: bool = False) -> dict:
         if rp and keys and rp not in keys:
             rp = fb["route_param"]
         idor = [str(x) for x in (data.get("idor_ref_params") or []) if x]
+        # content_fields(저장형 XSS 쓰기 후보): LLM 추론 → 코드 검증(관측된 필드명만 유지, 환각 차단).
+        cfields = [str(x) for x in (data.get("content_fields") or []) if x]
+        obs = _observed_field_names(profile)
+        if obs:
+            verified_cf = [c for c in cfields if c in obs]
+        else:
+            verified_cf = cfields
+        # 폴백(정규식)도 합쳐 리콜↑ — 둘 다 '관측된 필드'라 과대제안 안전(없는 쓰기면 타깃 0)
+        merged_cf = list(dict.fromkeys(verified_cf + fb["content_fields"]))
         struct = {"routing": routing, "route_param": rp,
-                  "idor_ref_params": idor[:10], "source": "llm"}
+                  "idor_ref_params": idor[:10], "content_fields": merged_cf[:10],
+                  "source": "llm"}
     except Exception as exc:  # noqa: BLE001
         if verbose:
             print(f"    [구조분석기 LLM 실패→폴백] {str(exc)[:70]}")
@@ -991,7 +1091,8 @@ def _infer_structure(profile: Any, model: str, verbose: bool = False) -> dict:
                                  if p.lower() not in _NON_REF and p.lower() != rp_lo]
     if verbose:
         print(f"[구조분석기({struct['source']})] routing={struct['routing']} "
-              f"route_param={struct['route_param']} idor_ref={struct['idor_ref_params'][:6]}")
+              f"route_param={struct['route_param']} idor_ref={struct['idor_ref_params'][:6]} "
+              f"content_fields={(struct.get('content_fields') or [])[:6]}")
     return struct
 
 
@@ -1254,6 +1355,14 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                 t.url, "GET", t.param, model, 6, dig_quota, verbose,
                 use_detector=use_detector, raw_prompt=_XSS_RAW))
 
+        # 저장형 XSS(쓰기지점→조회뷰 실행) — 반사형 루프가 못 보는 흐름 공격면(결정론 0-FP 1패스)
+        sx = _stored_xss_pass(profile, base_url, session, auth, verbose,
+                              content_fields=struct.get("content_fields"))
+        if sx:
+            if verbose:
+                print(f"    [저장형XSS 1패스] +{len(sx)}건")
+            findings.extend(sx)
+
     # --- IDOR: 모든 distinct path_id 엔드포인트 + 2계정 ---
     if len(auth) >= 2:
         attacker, victim = auth[0], auth[1]
@@ -1293,6 +1402,13 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             if verbose:
                 print(f"    [body-IDOR 1패스] +{len(bf)}건")
             findings.extend(bf)
+
+        # HPP 쓰기 IDOR(Manipulate Basket 류) — 입력점에 안 묶임 → 별도 결정론 1패스
+        pp = _param_pollution_pass(profile, base_url, auth, verbose)
+        if pp:
+            if verbose:
+                print(f"    [HPP 쓰기IDOR 1패스] +{len(pp)}건")
+            findings.extend(pp)
 
     if verbose:
         print(f"\n[멀티에이전트] 취약 판정 {len(findings)}건 (7b dig {dig0 - dig_quota[0]}회 사용)")

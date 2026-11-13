@@ -15,6 +15,7 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 @dataclass
@@ -82,10 +83,69 @@ def observe(driver, probe: XssProbe, span: int = 80) -> OracleResult:
     )
 
 
-def observe_urls(driver, probe: XssProbe, urls, settle: float = 0.6):
+def _is_spa_route(url: str) -> bool:
+    """URL 이 Angular/React 류 해시 라우트(#/...)인가 — 순수 구조 판정(앱 무관, 과적합 아님)."""
+    return urlsplit(url).fragment.startswith("/")
+
+
+def drive_and_observe(driver, url: str, probe: XssProbe, settle: float = 0.6,
+                      spa_settle: float = 2.0, spa_polls: int = 4) -> "OracleResult":
+    """조회 뷰 하나를 열어 관찰 — SPA 해시라우트면 라우터 구동+비동기 렌더 폴링, 아니면 단발.
+
+    반사형·저장형이 공유하는 '뷰 관찰' primitive. 저장형이 그동안 단발 driver.get 만 써서
+    **SPA 가 라우트로 비동기 렌더하는 저장 콘텐츠를 못 봤다**(정적 page_source 는 쉘만 보임).
+    해시라우트 구동은 구조(‘#/’)로만 트리거하므로 특정 앱에 과적합되지 않는다.
+    """
+    if _is_spa_route(url):
+        return _drive_spa_route(driver, url, probe, settle, spa_settle, spa_polls)
+    try:
+        driver.get(url)
+    except Exception:  # noqa: BLE001 - 못 여는 뷰는 '신호 없음'
+        return OracleResult(executed=False, parsed_count=0, reflected_raw=False, excerpt="")
+    if settle:
+        time.sleep(settle)
+    return observe(driver, probe)
+
+
+def _drive_spa_route(driver, url: str, probe: XssProbe, settle: float,
+                     spa_settle: float, spa_polls: int) -> "OracleResult":
+    """SPA 해시 라우트 뷰를 구동하고 비동기 렌더를 폴링하며 관찰(반사형 _drive_spa 와 동일 로직).
+
+    1) 앱 문서(해시 제거 URL) 로드 → 라우터/번들 초기화. 2) location.href 로 해시 라우트 설정
+    (hashchange 가 라우팅 트리거). 3) 총 spa_settle 초를 나눠 폴링: 실행 즉시 확정, 없으면 파싱 보관.
+    """
+    base_doc = url.split("#", 1)[0]
+    try:
+        driver.get(base_doc)
+    except Exception:  # noqa: BLE001
+        pass
+    if settle:
+        time.sleep(settle)
+    try:
+        driver.execute_script("window.location.href = arguments[0];", url)
+    except Exception:  # noqa: BLE001 - JS 불가 시 일반 내비게이트로 폴백
+        try:
+            driver.get(url)
+        except Exception:  # noqa: BLE001
+            pass
+    step = max(0.2, spa_settle / max(1, spa_polls))
+    best = None
+    for _ in range(spa_polls):
+        time.sleep(step)
+        r = observe(driver, probe)
+        if r.executed:
+            return r
+        if r.hit and best is None:
+            best = r
+    return best or observe(driver, probe)
+
+
+def observe_urls(driver, probe: XssProbe, urls, settle: float = 0.6,
+                 spa_settle: float = 2.0, spa_polls: int = 4):
     """여러 조회 뷰를 차례로 열어 관찰하고, 최선의 결과와 그 URL 을 돌려준다.
 
     저장형 XSS: 주입지점과 다른 여러 화면 중 어디서 실행되는지 모를 때 쓴다.
+    각 뷰는 drive_and_observe 로 열어 **SPA 해시라우트면 라우터 구동+폴링**(정적 뷰는 단발).
     실행(executed) 이 보이면 즉시 그 URL 로 확정, 없으면 파싱(parsed) 최초 발견을
     보관했다가 반환. 아무 데서도 안 뜨면 (None, 마지막 관찰) 반환.
     반환: (hit_url | None, OracleResult)
@@ -93,13 +153,7 @@ def observe_urls(driver, probe: XssProbe, urls, settle: float = 0.6):
     best = None       # 최초 parsed 결과 보관
     last = None
     for url in urls:
-        try:
-            driver.get(url)
-        except Exception:  # noqa: BLE001 - 못 여는 뷰는 건너뜀
-            continue
-        if settle:
-            time.sleep(settle)
-        res = observe(driver, probe)
+        res = drive_and_observe(driver, url, probe, settle, spa_settle, spa_polls)
         last = (url, res)
         if res.executed:
             return url, res            # 실행 확인 → 최우선 확정

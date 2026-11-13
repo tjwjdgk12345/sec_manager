@@ -136,38 +136,9 @@ class XSSDetector(Detector):
     # --- SPA 해시 라우트 구동 ----------------------------------------------
 
     def _drive_spa(self, driver, url: str, probe):
-        """SPA 해시 라우트 뷰를 구동하고 비동기 렌더를 폴링하며 오라클로 관찰.
-
-        1) 앱 문서(해시 제거 URL)를 먼저 로드 — 라우터/번들이 초기화되게.
-        2) location.href 로 해시 라우트를 설정 — 같은 문서 내 hashchange 가 라우팅을
-           트리거하므로 driver.get(동일문서+해시) 이 무반응인 드라이버에서도 동작한다.
-        3) 총 spa_settle 초를 나눠 폴링: 실행(executed) 즉시 확정, 없으면 파싱 보관.
-        반환: 최선의 OracleResult (실행 > 파싱 > 마지막 관찰).
-        """
-        base_doc = url.split("#", 1)[0]
-        try:
-            driver.get(base_doc)
-        except Exception:  # noqa: BLE001 - 문서 로드 실패는 폴링에서 '신호 없음'으로 귀결
-            pass
-        if self.settle:
-            time.sleep(self.settle)
-        try:
-            driver.execute_script("window.location.href = arguments[0];", url)
-        except Exception:  # noqa: BLE001 - JS 불가 시 일반 내비게이트로 폴백
-            try:
-                driver.get(url)
-            except Exception:  # noqa: BLE001
-                pass
-        step = max(0.2, self.spa_settle / max(1, self.spa_polls))
-        best = None
-        for _ in range(self.spa_polls):
-            time.sleep(step)
-            r = observe(driver, probe)
-            if r.executed:
-                return r
-            if r.hit and best is None:
-                best = r
-        return best or observe(driver, probe)
+        """SPA 해시 라우트 뷰 구동+폴링 — 공용 오라클 로직에 위임(저장형과 단일 구현 공유)."""
+        return xss_oracle._drive_spa_route(
+            driver, url, probe, self.settle, self.spa_settle, self.spa_polls)
 
     # --- 폼 주입 (best-effort) ---------------------------------------------
 

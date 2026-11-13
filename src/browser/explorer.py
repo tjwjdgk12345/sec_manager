@@ -18,6 +18,8 @@
 
 from __future__ import annotations
 
+import heapq
+import re
 import time
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, field
@@ -26,6 +28,35 @@ from urllib.parse import urlsplit, urlunsplit
 
 from ..core.urls import query_pairs
 from .session import BrowserSession
+
+# 기능면 우선 크롤(best-first) 어휘 — 앱 하드코딩이 아니라 '범용 웹 관례 토큰'이다.
+# 얕은 예산(max_pages)에서 chrome(home/about/css…)보다 '주입 가능·상태변경' 기능면을
+# 먼저 방문하게 해, 지원하는 취약점 클래스를 '도달 실패'로 놓치는 것을 막는다.
+_FUNC_KEYWORDS = (
+    "user", "account", "profile", "admin", "login", "signin", "register", "signup",
+    "search", "view", "show", "detail", "edit", "update", "delete", "remove",
+    "comment", "review", "feedback", "message", "post", "blog", "note", "reply",
+    "order", "invoice", "cart", "basket", "checkout", "upload", "file", "doc",
+    "item", "product", "report", "info", "data", "setting", "config", "add",
+)
+_CHROME_KEYWORDS = (
+    "home", "about", "contact", "help", "faq", "credit", "logout", "signout",
+    "privacy", "terms", "license", "favicon", "robots", "sitemap",
+    ".css", ".js", ".png", ".jpg", ".gif", ".svg", ".ico", ".woff", ".pdf",
+)
+
+# 숫자/해시 id 값(?id=5, UUID, 긴 hex) — '같은 엔드포인트의 다른 객체'(max_per_endpoint 로 캡).
+_ID_VALUE_RE = re.compile(r"^(\d+|[0-9a-fA-F]{16,}|[0-9a-fA-F-]{32,})$")
+
+
+def _route_like_value(v: str) -> bool:
+    """값이 '라우팅성 토큰'(다른 기능면)인가 — 글자를 포함하고 숫자/해시 id 가 아니면 True.
+
+    예: 'user-info.php'·'login' → True(기능면 분리). '5'·UUID·긴 hex → False(객체 캡 유지).
+    """
+    if not v or _ID_VALUE_RE.match(v):
+        return False
+    return bool(re.search(r"[a-zA-Z]", v))
 
 # 페이지에서 링크/폼/버튼/입력을 한 번에 뽑아오는 브라우저측 스크립트.
 # JS 렌더링이 끝난 최종 DOM을 기준으로 하므로 SPA에도 어느 정도 대응된다.
@@ -164,6 +195,7 @@ class PageExplorer:
         settle: float = 0.8,
         verbose: bool = True,
         after_visit: Callable[["PageProfile"], None] | None = None,
+        prioritize: bool = True,
     ) -> None:
         """
         max_per_endpoint : 같은 (경로+파라미터이름) 조합을 몇 개까지 방문할지
@@ -190,6 +222,9 @@ class PageExplorer:
         # 각 페이지 방문 직후 호출되는 훅 (예: NetworkCollector.collect()).
         # 크롤과 네트워크 수집을 한 번의 정찰로 묶을 때 사용한다.
         self.after_visit = after_visit
+        # 기능면 우선(best-first) 프론티어. True 면 주입 가능·기능성 링크를 먼저 방문
+        # (얕은 예산에서 핵심 기능 도달 보장). False 면 기존 FIFO BFS(문서순).
+        self.prioritize = prioritize
 
     def _log(self, *a: Any) -> None:
         if self.verbose:
@@ -232,11 +267,52 @@ class PageExplorer:
             return True
         return False
 
-    def _endpoint_key(self, url: str) -> tuple[str, tuple[str, ...], str]:
+    def _endpoint_key(self, url: str):
+        """엔드포인트 식별 키 — path + 파라미터 이름 + '라우팅성 값'.
+
+        쿼리라우팅 앱(…?page=user-info.php vs …?page=home.php)은 경로·파라미터 이름이
+        같아 이름만으로 키를 잡으면 **서로 다른 기능면이 한 엔드포인트로 뭉쳐** max_per_endpoint
+        로 몇 개만 크롤되고 나머지(예: user-info.php)를 통째로 놓친다(Mutillidae 누수의 실체).
+        → 라우팅성 값(비숫자·비해시 토큰, 예: 'user-info.php')은 키에 포함해 분리하고,
+        숫자/해시 id 값(?id=5, UUID)은 '같은 엔드포인트의 다른 객체'로 보고 캡을 유지한다.
+        """
         p = urlsplit(url)
-        params = tuple(sorted(k for k, _ in query_pairs(url)))
+        pairs = query_pairs(url)
+        names = tuple(sorted(k for k, _ in pairs))
+        route_vals = tuple(sorted(f"{k}={v}" for k, v in pairs if _route_like_value(v)))
         route = p.fragment if self.keep_fragment else ""
-        return (p.path or "/", params, route)
+        return (p.path or "/", names, route_vals, route)
+
+    # --- best-first 우선순위 ------------------------------------------------
+
+    @staticmethod
+    def _route_sig(url: str) -> str:
+        """커버리지 분산용 시그니처 — 경로 + 첫 쿼리 '값'(쿼리라우팅 앱의 페이지 구분).
+
+        /index.php?page=user-info.php 와 ?page=home.php 는 경로가 같아도 서로 다른
+        기능면이다. 첫 쿼리 값을 시그니처에 넣어, 같은 기능을 반복 방문하는 것만
+        후순위로 누르고 서로 다른 page=* 는 각각 독립 기능으로 센다.
+        """
+        p = urlsplit(url)
+        pairs = query_pairs(url)
+        first_val = pairs[0][1] if pairs else ""
+        return f"{p.path}|{first_val}" if first_val else (p.path or "/")
+
+    def _score_link(self, url: str, text: str, depth: int, sig_counts: Counter) -> int:
+        """기능면 우선 점수(높을수록 먼저). 범용 어휘·주입면·분산만 쓴다(앱 무관)."""
+        p = urlsplit(url)
+        has_params = bool(p.query)
+        low = f"{p.path} {p.query} {text}".lower()
+        has_func = any(k in low for k in _FUNC_KEYWORDS)
+        has_chrome = any(k in low for k in _CHROME_KEYWORDS)
+        seen = sig_counts.get(self._route_sig(url), 0)
+        score = 0
+        score += 4 if has_params else 0      # 쿼리 파라미터=직접 주입면
+        score += 3 if has_func else 0        # 기능/상태변경 어휘
+        score -= 3 if has_chrome else 0      # 네비 chrome(주입면 아님)
+        score -= 2 * seen                    # 같은 기능면 반복 방문 억제(분산)
+        score -= depth                       # 얕은 쪽 약한 선호(breadth 유지)
+        return score
 
     # --- 탐색 --------------------------------------------------------------
 
@@ -247,13 +323,34 @@ class PageExplorer:
         result = CrawlResult(seed=seed_norm, scope_host=self.scope_host)
         visited: set[str] = set()
         endpoint_count: Counter[tuple[str, tuple[str, ...], str]] = Counter()
-        queue: deque[tuple[str, int]] = deque([(seed_norm, 0)])
+        sig_counts: Counter[str] = Counter()     # 방문한 기능면 시그니처 수(분산 점수용)
+        # 프론티어: best-first 면 (-score, seq, url, depth) 최소힙(=최고점 먼저),
+        # 아니면 FIFO. seq 는 동점 안정 정렬(+url 비교 회피).
+        seq = 0
+        frontier: list = []
+        fifo: deque[tuple[str, int]] = deque()
+        if self.prioritize:
+            heapq.heappush(frontier, (0, seq, seed_norm, 0))
+        else:
+            fifo.append((seed_norm, 0))
 
-        while queue and len(result.pages) < self.max_pages:
-            url, depth = queue.popleft()
+        def _pop() -> tuple[str, int] | None:
+            if self.prioritize:
+                if not frontier:
+                    return None
+                _s, _q, u, d = heapq.heappop(frontier)
+                return (u, d)
+            return fifo.popleft() if fifo else None
+
+        while (frontier or fifo) and len(result.pages) < self.max_pages:
+            popped = _pop()
+            if popped is None:
+                break
+            url, depth = popped
             if url in visited:
                 continue
             visited.add(url)
+            sig_counts[self._route_sig(url)] += 1
 
             profile = self._visit(url, depth)
             result.pages[url] = profile
@@ -288,7 +385,12 @@ class PageExplorer:
                 if endpoint_count[key] >= self.max_per_endpoint:
                     continue
                 endpoint_count[key] += 1
-                queue.append((nurl, depth + 1))
+                if self.prioritize:
+                    seq += 1
+                    score = self._score_link(nurl, link.text, depth + 1, sig_counts)
+                    heapq.heappush(frontier, (-score, seq, nurl, depth + 1))
+                else:
+                    fifo.append((nurl, depth + 1))
 
             time.sleep(self.delay)
 

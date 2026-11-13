@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..detectors.base import _base_of
 from ..detectors.body_idor import BodyIDORTarget
@@ -49,6 +50,34 @@ def _abs(base_url: str, path: str) -> str:
     if path.startswith("http"):
         return path
     return base + (path if path.startswith("/") else "/" + path)
+
+
+def _write_url_with_context(base_url: str, ip: Any) -> str:
+    """쓰기 URL에 '라우팅 컨텍스트'(?page=add-to-your-blog.php 등)를 복원.
+
+    쿼리라우팅 MPA(Mutillidae 류)에서 form_body 쓰기의 action 은 /index.php 뿐이라, 그대로
+    POST 하면 라우터가 기본 핸들러로 보내 **저장이 안 일어난다**(저장형 XSS 가 통째로 미탐).
+    ip.source('page:<발견 URL>')에 담긴 라우팅 쿼리(page=…)를 write_url 에 되살려 올바른
+    핸들러에 도달시킨다. json_body(SPA/REST)는 source 가 'api-json:…'이라 컨텍스트 없음 → 무영향.
+    """
+    url = _abs(base_url, ip.location)
+    src = getattr(ip, "source", "") or ""
+    if not src.startswith("page:"):
+        return url
+    page = src[len("page:"):].split(" ")[0].strip()
+    if not page:
+        return url
+    pq = urlsplit(page)
+    ctx = [(k, v) for k, v in parse_qsl(pq.query, keep_blank_values=True)
+           if k != getattr(ip, "param", "")]
+    if not ctx:
+        return url
+    tp = urlsplit(url)
+    tq = dict(parse_qsl(tp.query, keep_blank_values=True))
+    for k, v in ctx:                 # 기존 target 값 우선, 라우팅 컨텍스트만 보충
+        tq.setdefault(k, v)
+    return urlunsplit((tp.scheme or pq.scheme, tp.netloc or pq.netloc, tp.path,
+                       urlencode(tq), tp.fragment))
 
 
 def _first_text_field(body: dict) -> str | None:
@@ -181,44 +210,60 @@ def _candidate_views(profile: Any, base_url: str, max_views: int = 25) -> list[s
 
 def build_stored_xss_targets(profile: Any, base_url: str,
                              specs: list[StoredXSSSpec] | None = None,
-                             max_auto: int = 6) -> list[StoredXSSTarget]:
+                             max_auto: int = 8,
+                             auth_headers: dict | None = None,
+                             content_fields: list[str] | None = None) -> list[StoredXSSTarget]:
     """정찰 프로파일(+spec) → StoredXSSTarget 목록.
 
     두 경로:
       - spec(정확): 앱별 쓰기↔렌더 뷰·필드를 명시.
-      - 자동(마커 짝맞춤): 자유 텍스트 json_body 쓰기 필드(message/comment/…)마다, 크롤된
-        모든 뷰를 view_urls 로 묶은 대상을 만든다. 어느 뷰에서 터지는지는 탐지기의 실행/파싱
-        오라클(observe_urls)이 결정론으로 고른다 — 과대제안은 안전(escape 뷰는 미탐).
-        (인증/숫자 필드는 _is_content_field 로 걸러 페이로드 살포를 최소화한다.)
+      - 자동(마커 짝맞춤): 자유 텍스트 쓰기 필드(message/comment/…)마다, 크롤된 모든 뷰를
+        view_urls 로 묶은 대상을 만든다. 어느 뷰에서 터지는지는 탐지기의 실행/파싱 오라클
+        (observe_urls)이 결정론으로 고른다 — 과대제안은 안전(escape 뷰는 미탐).
+
+    확장:
+      - json_body(SPA/REST) + form_body(전통 MPA urlencoded POST, 예: 블로그/댓글) 둘 다 저장
+        후보로 본다(이전엔 json_body 만 → MPA 저장형 XSS 구조적 미탐).
+      - auth_headers: 쓰기가 인증을 요구하는 앱에서 저장이 실제로 일어나게 Bearer 등을 실어줌.
+      - content_fields: 구조분석층(LLM)이 추론한 '렌더되는 자유텍스트 필드' 이름들(코드가 검증한
+        것). 정규식 관례명(_is_content_field)과 OR 로 합쳐 앱적응적으로 쓰기 필드를 넓힌다.
     """
     out: list[StoredXSSTarget] = []
+    hdr = dict(auth_headers or {})
+    cf = {c.lower() for c in (content_fields or [])}
+
+    def _is_content(name: str) -> bool:
+        return _is_content_field(name) or (name or "").lower() in cf
+
     for s in specs or []:
         out.append(StoredXSSTarget(
             write_url=_abs(base_url, s.write_path), write_param=s.write_param,
             view_url=_abs(base_url, s.view_paths[0]) if s.view_paths else _abs(base_url, s.write_path),
             view_urls=[_abs(base_url, v) for v in s.view_paths],
             write_kind=s.write_kind, method=s.method, body_template=dict(s.body_template),
-            write_headers=dict(s.write_headers)))
+            write_headers=dict(s.write_headers) or dict(hdr)))
 
-    # 자동: 자유 텍스트 json_body 쓰기 필드 × 크롤된 뷰들 (spec 로 이미 준 쓰기는 중복 생략)
+    # 자동: 자유 텍스트 쓰기 필드 × 크롤된 뷰들 (spec 로 이미 준 쓰기는 중복 생략)
     views = _candidate_views(profile, base_url)
     if views:
         spec_writes = {(s.write_path, s.write_param) for s in (specs or [])}
         n = 0
         for ip in getattr(profile, "input_points", []) or []:
-            if ip.kind != "json_body":
+            # 저장 가능한 쓰기 종류: json_body(SPA) + form_body(MPA urlencoded POST)
+            if ip.kind not in ("json_body", "form_body"):
                 continue
             if (ip.method or "POST").upper() not in ("POST", "PUT", "PATCH"):
                 continue
-            if not _is_content_field(ip.param or ""):
+            if not _is_content(ip.param or ""):
                 continue
             if (ip.location, ip.param) in spec_writes:
                 continue
             out.append(StoredXSSTarget(
-                write_url=_abs(base_url, ip.location), write_param=ip.param,
+                write_url=_write_url_with_context(base_url, ip), write_param=ip.param,
                 view_url=views[0], view_urls=list(views),
-                write_kind="json_body", method=(ip.method or "POST").upper(),
-                body_template=dict(ip.body_example or {})))
+                write_kind=ip.kind, method=(ip.method or "POST").upper(),
+                body_template=dict(ip.body_example or {}),
+                write_headers=dict(hdr)))
             n += 1
             if n >= max_auto:
                 break
