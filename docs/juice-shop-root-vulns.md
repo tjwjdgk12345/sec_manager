@@ -27,11 +27,19 @@
 | # | 근본 결함 (싱크) | 낳는 챌린지 | 상태 |
 |---|---|---|---|
 | R3 | **검색 결과 DOM 렌더** — `q`를 trusted-HTML bypass(클라이언트) | DOM XSS, Client-side XSS Protection | ✅ 확정 (reflected-executed, conf 0.95) |
-| R4 | **주문추적 반사** — `#/track-result?id=` 등 미인코딩 반사 | Reflected XSS, Bonus Payload | ○ 미발견 |
-| R5 | **제품 필드 저장형** — REST로 심은 제품명/설명을 미정화 렌더 | API-only XSS, Server-side XSS Protection | ○ 미발견 |
-| R6 | **헤더 기반 저장형** — `True-Client-IP` 저장→last-login-ip 렌더 | HTTP-Header XSS | ○ 미발견 |
+| R4 | **주문추적 반사** — `#/track-result?id=` 등 미인코딩 반사 | Reflected XSS, Bonus Payload | ⛔ **disabledEnv=Docker**(재현불가) |
+| R5 | **제품 필드 저장형** — REST로 심은 제품명/설명을 미정화 렌더 | API-only XSS, Server-side XSS Protection | ⛔ **disabledEnv=Docker**(재현불가) |
+| R6 | **헤더 기반 저장형** — `GET /rest/saveLoginIp`+`True-Client-IP` 저장→last-login-ip 렌더 | HTTP-Header XSS | ⛔ **disabledEnv=Docker**(재현불가) |
 
 > "…XSS Protection" 챌린지들은 새 싱크가 아니라 **같은 싱크의 약한 정화기 우회** = 같은 root.
+>
+> ⛔ **중대(2026-11-16 실측):** R4·R5·R6 챌린지는 전부 `/api/Challenges` 에서 **`disabledEnv: 'Docker'`** —
+> 이 Docker 인스턴스(v20.4.0)에선 `security.sanitizeSecure` 경로가 활성이라 **탐지기 성능과 무관하게
+> 재현 불가**(앱이 취약코드를 환경으로 끔). 실측: True-Client-IP 로 `9.9.9.9`·`<b>X</b>`는 저장되나
+> `<img onerror>`·`<iframe>`은 빈 문자열로 제거. R6 쓰기지점은 로그인이 아니라 **별도 `GET /rest/saveLoginIp`**
+> (인증 세션 필요, 소스 `routes/saveLoginIp.ts` 확인). → 이 루트들은 npm(비Docker) 주스숍에서만 실재.
+> 우리 **크로스-서피스 저장형 XSS 오라클**(content 필드 + **헤더 자동배선**, `build_header_stored_xss_targets`)은
+> 결정론 테스트서버로 검증 완료(0-FP); Docker 인스턴스에선 "실행 안 됨→취약 아님" 정확 판정. [[juiceshop-xss-docker-disabled]]
 
 ## Broken Access Control / IDOR — 근본 ~6곳
 
@@ -49,7 +57,7 @@
 ## 확정 요약 (2026-11-15 갱신)
 
 - **확정 8건 = 서로 다른 근본 결함 8곳** (R1·R2·R3·R7·R8·R9·R11·R12). 중복 없음, 0 FP.
-- 스코프 내 근본 ~12곳 중 **8곳(2/3) 확정**. 남은 미발견 = **R4·R5·R6**(반사/저장형 XSS).
+- 스코프 내 근본 ~12곳 중 **8곳(2/3) 확정**. 남은 **R4·R5·R6 = disabledEnv=Docker** → 이 인스턴스 재현 불가(탐지갭 아님, 환경이 취약코드 off). 비Docker 주스숍에서만 실재.
 - **R10**: 취약 실재(주입 UserId 신뢰)·엔진 작동하나 Feedbacks **캡차 게이트** → 자동확정 미달(캡차 자동해결은 `/rest/captcha` 하드코딩=과적합이라 안 함).
 - 2차 배치로 추가된 근본(2026-11-15):
   - **R8**: 익명 크롤이 못 밟던 `POST /api/BasketItems`(anon 401)를 **인증 능동크롤**(UI 로그인→add-to-basket)로 표면화 + **참조값 복구**(죽은 상품 id 관측 시 유효값으로 교체) → HPP 리드백 차등 확정.
