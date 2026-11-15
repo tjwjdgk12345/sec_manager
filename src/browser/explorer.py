@@ -196,6 +196,9 @@ class PageExplorer:
         verbose: bool = True,
         after_visit: Callable[["PageProfile"], None] | None = None,
         prioritize: bool = True,
+        adaptive: bool = False,
+        patience: int = 10,
+        min_pages: int = 12,
     ) -> None:
         """
         max_per_endpoint : 같은 (경로+파라미터이름) 조합을 몇 개까지 방문할지
@@ -225,6 +228,12 @@ class PageExplorer:
         # 기능면 우선(best-first) 프론티어. True 면 주입 가능·기능성 링크를 먼저 방문
         # (얕은 예산에서 핵심 기능 도달 보장). False 면 기존 FIFO BFS(문서순).
         self.prioritize = prioritize
+        # 적응형 예산: max_pages 를 '고정 상한'이 아니라 '안전 상한'으로 쓰고, 새 주입면이
+        # patience 회 연속 안 나오면 조기 종료(best-first 라 가치면이 먼저 소진 → 꼬리 정체=안전).
+        # 얕은 앱(SPA)은 프론티어가 금방 마르고, 메뉴 많은 MPA 는 신규 주입면이 있는 한 확장.
+        self.adaptive = adaptive
+        self.patience = patience
+        self.min_pages = min_pages
 
     def _log(self, *a: Any) -> None:
         if self.verbose:
@@ -324,6 +333,8 @@ class PageExplorer:
         visited: set[str] = set()
         endpoint_count: Counter[tuple[str, tuple[str, ...], str]] = Counter()
         sig_counts: Counter[str] = Counter()     # 방문한 기능면 시그니처 수(분산 점수용)
+        surface: set = set()                     # 발견한 주입면(엔드포인트키+폼시그) — 적응종료 novelty
+        stale = 0                                # 신규 주입면 없이 연속 방문한 횟수
         # 프론티어: best-first 면 (-score, seq, url, depth) 최소힙(=최고점 먼저),
         # 아니면 FIFO. seq 는 동점 안정 정렬(+url 비교 회피).
         seq = 0
@@ -370,6 +381,33 @@ class PageExplorer:
                 f"forms={len(profile.forms)} links={len(profile.links)} {url}"
                 + (f"  ERROR: {profile.error}" if profile.error else "")
             )
+
+            # 적응형 조기종료: 이 방문이 '새 **주입면**'을 더했나?
+            #   주입면 = 폼 시그니처 / 파라미터 있는 엔드포인트 / 폼밖 단독입력.
+            #   쿼리·폼·입력이 전혀 없는 페이지(chrome/정적)는 주입면 0 → 정체로 센다
+            #   (단순 '새 경로'를 novelty 로 쓰면 about/credits 같은 정적 경로가 종료를 막음).
+            if self.adaptive:
+                new_surface = False
+                for fm in profile.forms:
+                    fsig = ("form", urlsplit(fm.action).path,
+                            tuple(sorted(i.name for i in fm.inputs if i.name)))
+                    if fsig not in surface:
+                        surface.add(fsig); new_surface = True
+                if urlsplit(url).query:                      # 파라미터 있는 엔드포인트
+                    ek = ("q",) + tuple(self._endpoint_key(url))
+                    if ek not in surface:
+                        surface.add(ek); new_surface = True
+                for inp in profile.inputs:                   # 폼 밖 단독 입력
+                    if inp.name:
+                        isig = ("input", urlsplit(url).path, inp.name)
+                        if isig not in surface:
+                            surface.add(isig); new_surface = True
+                stale = 0 if new_surface else stale + 1
+                # best-first 라 가치면이 먼저 소진 — 최소 방문 후 patience 회 정체면 종료.
+                if len(result.pages) >= self.min_pages and stale >= self.patience:
+                    self._log(f"    [적응종료] 신규 주입면 {self.patience}회 정체 "
+                              f"→ {len(result.pages)}페이지에서 중단(상한 {self.max_pages})")
+                    break
 
             if profile.error or depth >= self.max_depth:
                 time.sleep(self.delay)

@@ -169,7 +169,13 @@ def main() -> None:
     ap.add_argument("--exploit", action=_OnOff, default=True,
                     help="SQLi 완성형 익스플로잇 부착(UNION 추출/인증우회) [기본 ON]")
     ap.add_argument("--delay", type=float, default=0.0, help="요청 간 간격(젠틀)")
-    ap.add_argument("--max-pages", type=int, default=15)
+    ap.add_argument("--max-pages", type=int, default=None,
+                    help="크롤 페이지 예산. 적응형(기본)에선 '안전 상한'(미지정 시 100), "
+                    "--no-adaptive-pages 에선 '고정 예산'(미지정 시 15)")
+    ap.add_argument("--adaptive-pages", default=True, action=argparse.BooleanOptionalAction,
+                    help="적응형 크롤 예산 [기본 ON]: 고정 페이지수 대신, 새 주입면(엔드포인트/폼)이 "
+                    "patience 회 정체되면 조기종료하고 상한까지 확장(메뉴 많은 MPA 커버리지↑, SPA 무영향). "
+                    "--no-adaptive-pages 로 고정 예산")
     ap.add_argument("--accounts", help="IDOR용 'e1:p1,e2:p2'")
     ap.add_argument("--admin-account", dest="admin_account",
                     help="수직 IDOR(권한상승)용 관리자 계정 'email:pass' — 권한 전용 리소스 발견 오라클")
@@ -274,8 +280,12 @@ def main() -> None:
         _seed_urls = [u.strip() for u in args.seed_urls.split(",") if u.strip()] if args.seed_urls else None
         if _auto_seeds:                      # 드롭다운 자동 시드 합류(수동 --seed-urls 와 병합)
             _seed_urls = list(dict.fromkeys((_seed_urls or []) + _auto_seeds))
+        # 적응형이면 max_pages 는 '안전 상한'(기본 100), 고정형이면 '예산'(기본 15).
+        _max_pages = args.max_pages if args.max_pages is not None else (
+            100 if args.adaptive_pages else 15)
         _runner = ReconRunner(
-            headless=args.headless, max_depth=1, max_pages=args.max_pages,
+            headless=args.headless, max_depth=1, max_pages=_max_pages,
+            adaptive_pages=args.adaptive_pages,
             keep_fragment=args.spa,            # None → explorer 가 시드 보고 자동 결정
             login_creds=_crawl_login,
             seed_urls=_seed_urls,

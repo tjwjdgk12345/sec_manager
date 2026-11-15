@@ -400,6 +400,7 @@ class ReconRunner:
         headless: bool = True,
         max_depth: int = 2,
         max_pages: int = 30,
+        adaptive_pages: bool = False,
         keep_fragment: bool | None = False,
         include_subdomains: bool = False,
         login: LoginConfig | None = None,
@@ -416,6 +417,8 @@ class ReconRunner:
         self.headless = headless
         self.max_depth = max_depth
         self.max_pages = max_pages
+        # 적응형 예산: max_pages 를 안전 상한으로만 쓰고 신규 주입면 정체 시 조기종료.
+        self.adaptive_pages = adaptive_pages
         self.keep_fragment = keep_fragment
         self.include_subdomains = include_subdomains
         self.login = login
@@ -533,6 +536,7 @@ class ReconRunner:
                 session,
                 max_depth=self.max_depth,
                 max_pages=self.max_pages,
+                adaptive=self.adaptive_pages,
                 keep_fragment=self.keep_fragment,
                 include_subdomains=self.include_subdomains,
                 verbose=self.verbose,
