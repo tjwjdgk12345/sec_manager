@@ -84,8 +84,11 @@ _SEED_PROBES: dict[str, list] = {
         "1 AND SLEEP(2)", "1 AND SLEEP(0)",          # 시간기반(MySQL 숫자) + 대조군
         "1' AND SLEEP(2)-- -", "1' AND SLEEP(0)-- -",  # 시간기반(MySQL 문자열) + 대조군
         "1 AND pg_sleep(2)", "1' AND pg_sleep(2)-- -")],  # 시간기반(Postgres)
+    # 컨텍스트 다양성(접두)만 변주 — 실행 벡터 다양성(img/svg/input/script)은 페이로드가 자동.
+    # 마지막은 '만능 종료' 접두: 특수 요소 컨텍스트(title/textarea/script/option/…)를 모두 닫고 탈출.
     "xss": [("xss_probe", {"prefix": p}) for p in (
-        "", "\"'>", "</title>", "\"'><svg onload=1>")],
+        "", "\"'>",
+        "</title></textarea></script></option></noscript></style>\"'>")],
     "idor": [("http_as", {"account": a}) for a in ("attacker", "victim", "anon", "owner")],
 }
 
@@ -201,19 +204,45 @@ def _idor_raw_tools(victim_url: str, attacker: Any, victim: Any,
     return reg
 
 
+# atom(결정론 코드 판정)이 확정한 신호는 '관측된 사실'이므로, 결정론 탐지기와 동일한
+# 신호명·신뢰도로 정규화한다 → triage 의 SIGNAL_BONUS·severity 가 탐지기 발견과 같은 등급이
+# 되도록(예: window 마커 HIT 실행형 XSS = reflected-executed 0.95 → high, 신규 db_error =
+# error-based 0.9 → high). 사용자 설계: "탐지기 양성은 결정론 유지, 음성 longtail 만 scaffold /
+# 수치 비교는 코드". atom 음성 longtail(LLM scaffold/raw 판정)은 그대로 낮은 신뢰도.
+_ATOM_SIGNAL_GRADE: dict[tuple[str, str], tuple[str, float]] = {
+    ("xss", "executed"):      ("reflected-executed", 0.95),
+    ("sqli", "db_error"):     ("error-based", 0.9),
+    ("sqli", "boolean-diff"): ("boolean-based", 0.8),
+    ("sqli", "time-delay"):   ("time-based", 0.85),
+    ("idor", "cross-access"): ("horizontal-idor", 0.9),
+    ("idor", "vertical-idor"): ("vertical-idor", 0.9),
+}
+
+
 def _llm_finding(vuln: str, url: str, method: str, param: str, verdict: dict) -> Finding:
-    """전문가(7b)가 raw 적응으로 찾은 longtail → Finding (LLM 판정, conf 낮게)."""
+    """판정 결과 → Finding. atom(결정론 코드 확정) 신호는 결정론 탐지기급 신호명·신뢰도로,
+    그 외(scaffold/raw longtail = LLM 판정)는 낮은 신뢰도로 기록한다."""
+    sig_in = verdict.get("signal") or ""
+    src = verdict.get("source") or ""
+    graded = _ATOM_SIGNAL_GRADE.get((vuln, sig_in)) if src == "atom" else None
+    if graded:
+        signal, confidence = graded
+        judged = "atom(결정론 코드 확정·탐지기급)"
+    else:
+        signal = sig_in or f"llm-{vuln}"
+        confidence = 0.7 if src == "atom" else 0.5
+        judged = "expert-raw-longtail(atom확증)"
     return Finding(
         vuln_type=vuln,
         location={"url": url, "method": method, "param": param},
-        signal=verdict.get("signal") or f"llm-{vuln}",
-        confidence=0.7 if verdict.get("source") == "atom" else 0.5,
+        signal=signal,
+        confidence=confidence,
         evidence=Evidence(
             request=f"{method} {url} [{param}]",
             response_excerpt=(verdict.get("reason") or "")[:300],
-            detail={"llm_verdict": verdict, "judged_by": "expert-raw-longtail(atom확증)"},
+            detail={"llm_verdict": verdict, "judged_by": judged},
         ),
-        repro_steps=[verdict.get("reason") or f"{vuln} 전문가가 비표준 컨텍스트에서 취약 판정"],
+        repro_steps=[verdict.get("reason") or f"{vuln} {signal} 판정"],
     )
 
 
@@ -592,7 +621,16 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
             else (allowed[0] if said and allowed else "")
         return {"vulnerable": said, "signal": sig,
                 "reason": llm_said.get("reason") or "", "source": "llm-raw"}
-    if mode == "llm_scaffold":                           # 코드 증거카드 + LLM 판정(N 투표)
+    if mode == "llm_scaffold":                           # 탐지기 양성=결정론 유지, 음성 longtail 만 scaffold
+        # 코드(atom)가 확정 신호(executed/db_error/boolean-diff/time-delay)를 내면 그 '사실'을
+        # 그대로 확정 — 수치 비교는 코드 몫(window 마커 HIT·기준엔 없던 신규 db_error 등은
+        # 판단이 아니라 관측). 이렇게 해야 결정론 탐지기와 같은 신호·신뢰도 등급이 된다.
+        sig, reason = _atom_check(vuln, sink)
+        if sig:
+            if verbose:
+                print(f"    [scaffold] atom 확정 신호 → 결정론 유지: {sig}")
+            return {"vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}
+        # atom 음성(longtail): 증거카드 + N=3 자기일관성 투표로 LLM 이 1차 판정.
         card = _evidence_card(vuln, sink)
         v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
         return {"vulnerable": v["vulnerable"], "signal": v["signal"],
@@ -797,6 +835,115 @@ def _stored_xss_pass(profile: Any, base_url: str, session: Any, auth: list,
                         print(f"    [저장형XSS] 취약 ({f.signal}) write={getattr(t,'write_param','')}")
         except Exception:  # noqa: BLE001
             pass
+    return out
+
+
+def _vertical_candidates(profile: Any, base_url: str) -> list[str]:
+    """수직 IDOR 후보 = 관측된 GET API 엔드포인트(정적 자원 제외, path 기준 중복 제거).
+
+    권한 전용 리소스(관리자 전용 컬렉션/설정/타사용자 데이터)는 대개 GET API 다. 쿼리/프래그먼트
+    는 떼고 path 그대로 요청(관측값 기반, 앱별 하드코딩 없음)."""
+    out: list[str] = []
+    seen: set = set()
+    _STATIC = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+               ".woff", ".woff2", ".ttf", ".map", ".json.map")
+    try:
+        eps = profile.network.api_endpoints()
+    except Exception:  # noqa: BLE001
+        eps = []
+    for ep in eps:
+        if (ep.get("method") or "GET").upper() != "GET":
+            continue
+        path = ep.get("path") or ""
+        if not path or path.lower().endswith(_STATIC):
+            continue
+        url = _abs(base_url, path)
+        key = urlsplit(url)._replace(query="", fragment="").geturl()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return out[:40]   # 비용 상한(각 후보당 최대 3요청)
+
+
+def _vertical_idor_check(anon: dict, admin: dict, attacker: dict) -> tuple[str, str]:
+    """수직 IDOR(권한상승) 원자 판정 — 호출부가 anon∈{401,403}·admin==200 을 이미 보장.
+
+    저권한 사용자(attacker)가 **200** 이고 응답 본문이 admin 과 **거의 동일**(권한 데이터 획득)해야
+    확정. attacker 가 401/403 이면 정상 접근통제(음성). 길이 유사는 '저권한이 자기 스코프가 아니라
+    admin 과 같은 특권 데이터를 받았다'는 신호(스코프별 응답이면 길이가 달라짐 → 음성).
+    """
+    if attacker.get("status") != 200:
+        return "", ""                       # 저권한 거부됨 → 정상 접근통제
+    la, ld = admin.get("length", 0), attacker.get("length", 0)
+    if la < 50:
+        return "", ""                       # 본문이 사소 → 에러/빈응답 매칭 방지
+    tol = max(60, int(la * 0.10))           # admin 대비 10%(최소 60B) 이내 = 동일 특권 데이터
+    if abs(la - ld) <= tol:
+        return "vertical-idor", (f"anon {anon.get('status')}(보호)·admin 200(권한리소스)인데 "
+                                 f"저권한 사용자 200·본문 admin 과 유사(len {ld}~{la}) → 권한상승")
+    return "", ""
+
+
+def _vertical_idor_pass(profile: Any, base_url: str, auth: list, admin: Any,
+                        verbose: bool) -> list[Finding]:
+    """수직 IDOR(권한상승) — admin 계정을 '권한 오라클'로 써서 저권한 사용자의 권한 전용 리소스 접근 탐지.
+
+    앱별 관리자 엔드포인트를 하드코딩하지 않는다: 각 GET 엔드포인트에 anon·admin 을 보내
+    'anon 거부(401/403) + admin 허용(200)' = 권한 전용 리소스를 **발견**하고, 그 리소스를
+    저권한 사용자(attacker=auth[0])로 요청해 200+본문 유사면 권한상승으로 확정(결정론 atom)."""
+    out: list[Finding] = []
+    if admin is None or not auth:
+        return out
+    attacker = auth[0]
+
+    def _probe(url: str, ctx: Any) -> dict | None:
+        hdr = dict(getattr(ctx, "headers", {}) or {}) if ctx is not None else {}
+        try:
+            r = requests.get(url, headers=hdr, timeout=10)
+        except Exception:  # noqa: BLE001
+            return None
+        return {"status": r.status_code, "length": len(r.text)}
+
+    # 후보 = 익명 관측 GET(_vertical_candidates) ∪ 관리자 인증 재크롤 관측 GET(admin recon).
+    # 익명 크롤은 보호 라우트/관리자 네비를 못 밟아 admin 전용 엔드포인트를 관측 못 한다 →
+    # 관리자 토큰을 주입해 재크롤하면 관리자 UI 가 발사하는 XHR 로 그 표면이 드러난다(범용).
+    cands = list(_vertical_candidates(profile, base_url))
+    anon_set = set(cands)
+    try:
+        from ..recon.authed_recon import admin_recon_endpoints
+        scope = getattr(profile, "scope_host", "") or None
+        for url in admin_recon_endpoints(base_url, admin, scope_host=scope, verbose=verbose):
+            # path 기준 정규화는 admin recon 이 이미 수행(query/fragment 제거). 중복만 제거.
+            if url not in anon_set:
+                cands.append(url)
+                anon_set.add(url)
+    except Exception as exc:  # noqa: BLE001 - 관리자 recon 실패가 수직 패스를 막지 않도록
+        if verbose:
+            print(f"    [수직IDOR] 관리자 recon 생략: {str(exc)[:80]}")
+    cands = cands[:60]
+    if verbose:
+        print(f"    [수직IDOR] 권한 전용 리소스 후보 {len(cands)}개 검사 (admin={getattr(admin,'email','')})")
+    seen: set = set()
+    for url in cands:
+        if url in seen:
+            continue
+        seen.add(url)
+        an = _probe(url, None)
+        if an is None or an["status"] not in (401, 403):
+            continue                        # 공개/비보호 → 권한 전용 아님
+        ad = _probe(url, admin)
+        if ad is None or ad["status"] != 200:
+            continue                        # admin 도 못 봄 → 권한 리소스 아님
+        at = _probe(url, attacker)
+        if at is None:
+            continue
+        sig, reason = _vertical_idor_check(an, ad, at)
+        if sig:
+            if verbose:
+                print(f"    [수직IDOR] 취약 ({sig}) {url}")
+            out.append(_llm_finding("idor", url, "GET", "", {
+                "vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}))
     return out
 
 
@@ -1290,7 +1437,8 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         poc_fixed: bool = True, run_exploit: bool = True,
                         judge_mode: str = "llm_scaffold",
                         judge_positives: bool = False,
-                        scaffold_only: bool = True) -> list[Finding]:
+                        scaffold_only: bool = True,
+                        admin: Any = None) -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
 
     완결성(#1): 노이즈 제외한 **모든 distinct testable 엔드포인트**에 탐지기(결정론)를 돌린다
@@ -1409,6 +1557,14 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             if verbose:
                 print(f"    [HPP 쓰기IDOR 1패스] +{len(pp)}건")
             findings.extend(pp)
+
+    # 수직 IDOR(권한상승) — admin 계정(권한 오라클)이 있을 때만. 저권한 1계정으로도 가능.
+    if admin is not None and auth:
+        vf = _vertical_idor_pass(profile, base_url, auth, admin, verbose)
+        if vf:
+            if verbose:
+                print(f"    [수직 IDOR 1패스] +{len(vf)}건")
+            findings.extend(vf)
 
     if verbose:
         print(f"\n[멀티에이전트] 취약 판정 {len(findings)}건 (7b dig {dig0 - dig_quota[0]}회 사용)")

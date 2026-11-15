@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from ..core.finding import VULN_XSS, Evidence, Finding
 from ..core.urls import set_query_param
 from .base import Detector, InjectionTarget
-from .xss_oracle import make_probe, observe
+from .xss_oracle import make_probe, make_probe_battery, drive_battery, observe
 from . import xss_oracle
 
 
@@ -54,17 +54,18 @@ class XSSDetector(Detector):
         payload = probe.payload
 
         res = None  # SPA 라우트 경로는 구동 중 폴링으로 res 를 직접 채운다
+        where = target.url
         try:
             if target.kind == "query":
-                inject_url = set_query_param(target.url, target.param, payload)
-                where = inject_url
-                if _is_spa_route(inject_url):
-                    # SPA 라우트 뷰 구동 + 비동기 렌더 폴링 (서버 반영형과 달리 라우팅 필요)
-                    res = self._drive_spa(session.driver, inject_url, probe)
-                else:
-                    session.get(inject_url)
-                    if self.settle:
-                        time.sleep(self.settle)
+                # 컨텍스트 배터리를 증거 기반으로 순차 구동(반영되나 실행 안 되면 다른 접두 시도).
+                # drive_and_observe 가 SPA 해시라우트는 라우터 구동+폴링, 아니면 단발 — 자동.
+                def _build(p):
+                    return set_query_param(target.url, target.param, p.payload)
+                res, won = drive_battery(session.driver, _build, make_probe_battery(),
+                                         self.settle, self.spa_settle, self.spa_polls)
+                if won is not None:
+                    probe, payload = won, won.payload
+                where = _build(probe)
             elif target.kind == "form":
                 where = self._submit_form(session, target, payload)
                 if self.settle:

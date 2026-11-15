@@ -22,6 +22,7 @@ ReconRunner 는 세션 하나에서 크롤 + 네트워크 수집 + 프로파일 
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -459,6 +460,16 @@ class ReconRunner:
                         exerciser.exercise_current_page(session.driver, profile.url)
                     except Exception:  # noqa: BLE001 - 폼 조작 실패가 크롤을 막지 않도록
                         pass
+                    # 상호작용 확장: 막는 오버레이를 걷어내고, 폼 없는 '쓰기 액션 버튼'
+                    # (Add to Cart·Save·Post 류)을 안전하게 클릭해 숨은 쓰기 XHR 을 발사.
+                    # 선택은 라벨 의미(쓰기 동사)+파괴 veto 로만 — 앱 비과적합. 발견 전용.
+                    # A/B 토글(기본 ON): INTERACT_EXERCISE=0 이면 이 단계만 끈다(ablation용).
+                    if os.environ.get("INTERACT_EXERCISE", "1") != "0":
+                        try:
+                            exerciser.dismiss_overlays(session.driver)
+                            exerciser.exercise_action_buttons(session.driver, profile.url)
+                        except Exception:  # noqa: BLE001 - 액션 실패가 크롤을 막지 않도록
+                            pass
                     collector.collect()
                 # SPA 검색 하베스터: 검색창에 양성 마커 제출 → 생긴 해시 라우트를 수집.
                 # "auto" 면 explorer 의 SPA 자동감지 결과를 따른다(일반 사이트면 건너뜀).

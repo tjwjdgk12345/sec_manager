@@ -171,6 +171,8 @@ def main() -> None:
     ap.add_argument("--delay", type=float, default=0.0, help="요청 간 간격(젠틀)")
     ap.add_argument("--max-pages", type=int, default=15)
     ap.add_argument("--accounts", help="IDOR용 'e1:p1,e2:p2'")
+    ap.add_argument("--admin-account", dest="admin_account",
+                    help="수직 IDOR(권한상승)용 관리자 계정 'email:pass' — 권한 전용 리소스 발견 오라클")
     ap.add_argument("--idor-paths", help="IDOR 검사할 객체 엔드포인트 템플릿(쉼표구분), "
                     "예: '/rest/basket/{id}'. recon 이 못 찾은 것을 보강")
     ap.add_argument("--login-path", default="/rest/user/login", help="로그인 엔드포인트")
@@ -222,7 +224,7 @@ def main() -> None:
 
     try:
         # 1) 정찰
-        _hr("[1/7] 정찰 (recon) — 공격 표면 수집" +
+        _hr("[1/6] 정찰 (recon) — 공격 표면 수집" +
             (" + 능동 크롤" if (args.exercise_forms or args.llm_crawl) else ""))
         # SPA 처리: args.spa 는 None(자동감지)/True(강제)/False(끔). 검색 하베스터는 능동 크롤
         # 수준에서만, 그리고 SPA 일 때만 — None 이면 "auto"(explorer 의 자동감지 결과를 따름).
@@ -259,7 +261,7 @@ def main() -> None:
 
         # 2) 인증 컨텍스트 (IDOR용)
         auth = []
-        _hr("[2/7] 인증 컨텍스트 (IDOR용)")
+        _hr("[2/6] 인증 컨텍스트 (IDOR용)")
         if args.accounts:
             for pair in args.accounts.split(","):
                 email, _, pw = pair.partition(":")
@@ -273,6 +275,17 @@ def main() -> None:
         else:
             print("    (계정 미지정 — IDOR 생략)")
             stages.append({"name": "인증", "detail": "계정 없음 (IDOR 생략)"})
+
+        # 관리자 계정(수직 IDOR 권한 오라클) — 선택
+        admin_ctx = None
+        if args.admin_account:
+            email, _, pw = args.admin_account.partition(":")
+            admin_ctx = login_http(f"{origin}{args.login_path}", email.strip(), pw.strip())
+            if admin_ctx:
+                admin_ctx.role = "admin"
+                print(f"    관리자 로그인 OK: {email.strip()} (수직 IDOR 오라클)")
+            else:
+                print(f"    관리자 로그인 실패: {email.strip()} — 수직 IDOR 생략")
 
         # 3) 라우팅 + 탐지 + IDOR + 완성형 익스플로잇 (오케스트레이터 통합)
         router = None
@@ -312,7 +325,7 @@ def main() -> None:
             from src.agent.orchestrator import ScanReport
             from src.agent.poc_advisor import LLMPoCAdvisor
             from src.agents.multiagent import run_multiagent_scan
-            _hr("[3/7] 오케스트레이션 [멀티에이전트 — 취약점별 전문가] — 전문가가 적응형 조사·판정")
+            _hr("[3/6] 오케스트레이션 [멀티에이전트 — 취약점별 전문가] — 전문가가 적응형 조사·판정")
             # LLM PoC(①닫기 제안·②테이블/컬럼 선별)를 SQLi finding 완성형 부착에 사용(기본 ON)
             poc_adv = LLMPoCAdvisor(model=args.model, verbose=True) if args.exploit else None
             with BrowserSession(headless=args.headless) as session:   # XSS 전문가용
@@ -323,7 +336,7 @@ def main() -> None:
                     advisor=poc_adv, poc_fixed=not args.poc_llm_only,
                     run_exploit=args.exploit, judge_mode=args.judge,
                     judge_positives=args.judge_positives,
-                    scaffold_only=args.scaffold_only)
+                    scaffold_only=args.scaffold_only, admin=admin_ctx)
             report = ScanReport(findings=a_find, near_misses=[])
             print(f"    멀티에이전트: 취약 판정 {len(a_find)}")
             stages.append({"name": "멀티에이전트(전문가)", "detail": f"판정 {len(a_find)}"})
@@ -333,7 +346,7 @@ def main() -> None:
             from src.agent.orchestrator import ScanReport
             from src.agents.guided_runner import run_guided
             from src.llm.client import OllamaClient
-            _hr("[3/7] 오케스트레이션 [하이브리드 멀티에이전트] — LLM 운전 + 결정론 측정/가드")
+            _hr("[3/6] 오케스트레이션 [하이브리드 멀티에이전트] — LLM 운전 + 결정론 측정/가드")
             with BrowserSession(headless=args.headless) as session:   # XSS 전문가용
                 g_find, g_near, cres = run_guided(
                     profile, origin, OllamaClient(model=args.model),
@@ -353,7 +366,7 @@ def main() -> None:
                            "detail": f"확정 {len(g_find)}, 검토 {len(g_near)}, 안전 {cres.safe}"})
             _lap("하이브리드 멀티에이전트")
         else:
-            _hr("[3/7] 오케스트레이션 [결정론] — 탐지(XSS/SQLi) + IDOR + 저장형XSS/본문IDOR + 완성형")
+            _hr("[3/6] 오케스트레이션 [결정론] — 탐지(XSS/SQLi) + IDOR + 저장형XSS/본문IDOR + 완성형")
             orch = ScanOrchestrator(
                 detectors={"xss": XSSDetector(),
                            "sqli": SQLiDetector(delay=args.delay, payload_advisor=payload_advisor)},
@@ -373,13 +386,13 @@ def main() -> None:
                        "detail": "완성형 부착" if args.exploit else "생략"})
 
         # 4) 통합/우선순위화
-        _hr("[4/7] 통합/우선순위화 (triage)")
+        _hr("[4/6] 통합/우선순위화 (triage)")
         rep = triage(report.findings)
         for c in rep.candidates:
             print(f"    {c.severity.upper():6} p={c.priority} {c.finding.summary_line()}")
 
         # 5) 검증 (탐지 단계에서 실행/추출/교차접근으로 재현 확인)
-        _hr("[5/7] 검증 (verify)")
+        _hr("[5/6] 검증 (verify)")
         for c in rep.candidates:
             f = c.finding
             det = f.evidence.detail or {}
@@ -412,8 +425,8 @@ def main() -> None:
             else:
                 print("    🔎 LLM 트리아지: near-miss 없음(검토할 미확정 반응 없음)")
 
-        # 6) 리포트(MD)
-        _hr("[6/7] 리포트 (Markdown)")
+        # 6) 리포트(Markdown + HTML + run-export) — MD/HTML 를 한 단계로 통합
+        _hr("[6/6] 리포트 (Markdown + HTML)")
         stages.append({"name": "검증", "detail": f"확정 {sum(1 for c in rep.candidates if c.finding.verified)}"})
         stages.append({"name": "리포트", "detail": "MD + HTML"})
         report_advisor = None
@@ -426,8 +439,8 @@ def main() -> None:
         Path(args.out).write_text(md, encoding="utf-8")
         print(f"    저장: {args.out} ({len(md)} bytes)")
 
-        # 7) 리포트(HTML 시각)
-        _hr("[7/7] 리포트 (HTML 시각)")
+        # 6b) 리포트(HTML 시각) — [6/6] 안의 같은 단계(별도 헤더 없음)
+        print("    — HTML 시각 리포트 생성 —")
         htmlr = generate_html(rep.candidates, target=base, stages=stages,
                               near_misses=report_near_misses)
         Path(args.html).write_text(htmlr, encoding="utf-8")

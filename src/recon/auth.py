@@ -32,6 +32,7 @@ class AuthContext:
     owned_id: str                         # 이 계정이 소유한 객체 id (응답에서 추출)
     headers: dict = field(default_factory=dict)   # {"Authorization": "Bearer <token>"}
     raw: dict = field(default_factory=dict)        # 로그인 응답 원본(디버그)
+    role: str = "user"                    # 권한 등급: "user"(저권한) | "admin"(수직 IDOR 오라클)
 
     @property
     def ok(self) -> bool:

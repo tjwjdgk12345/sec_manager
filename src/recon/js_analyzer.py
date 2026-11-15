@@ -48,7 +48,8 @@ _TMPL_VARBASE_SUBCOLL = re.compile(r"""\$\{[^}]+\}/\$\{[^}]+\}(/[A-Za-z0-9_\-]+)
 _ROOT_LITERAL = re.compile(r"/(?:rest|api|graphql)/[A-Za-z0-9_]+")
 _VARBASE_WINDOW = 300    # 템플릿 직전 이 범위 안의 리터럴 루트만 후보(같은 서비스 근접)
 # SPA 라우트 정의(Angular routes 배열): path: '...'
-_SPA_ROUTE = re.compile(r"""\bpath\s*:\s*['"]([^'"]+)['"]""")
+# 신형 번들러(rolldown/esbuild)는 백틱 템플릿 리터럴로 방출한다(path:`administration`) → 백틱도 수용.
+_SPA_ROUTE = re.compile(r"\bpath\s*:\s*[\"'`]([^\"'`]+)[\"'`]")
 
 _MAX_FILES = 20
 _MAX_BYTES = 2_000_000

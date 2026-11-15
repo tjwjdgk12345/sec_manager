@@ -13,13 +13,13 @@
 from __future__ import annotations
 
 import time
-import uuid
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import requests
 
 from ..agent.tools import ToolRegistry
+from ..detectors import xss_oracle
 from ..detectors.sqli import _DB_ERRORS, _summarize_response
 
 
@@ -77,34 +77,31 @@ def _observe(r, value: str) -> dict[str, Any]:
 
 # --- XSS 전문가 도구 --------------------------------------------------------
 
-def _xss_observe(session: Any, inject_url: str, marker: str, tag: str,
-                 prop: str, prefix: str) -> dict[str, Any]:
+def _xss_observe(session: Any, inject_url: str, probe, prefix: str) -> dict[str, Any]:
+    """공용 XSS 오라클(drive_and_observe)로 관찰 — SPA 해시라우트면 라우터 구동+폴링, 아니면 단발.
+
+    이전엔 단발 session.get 만 써서 SPA 비동기 렌더(예: `#/search?q=`)를 놓칠 수 있었다.
+    반사형 탐지기(XSSDetector)와 **같은 오라클**을 타므로 판정 일관·SPA 리콜 동일.
+    """
     try:
-        session.get(inject_url)
-        time.sleep(0.5)
-        d = session.driver
-        parsed = d.execute_script(f"return document.getElementsByTagName('{tag}').length;")
-        executed = d.execute_script(f"return window.{prop}||0;")
-        src = d.page_source or ""
+        res = xss_oracle.drive_and_observe(session.driver, inject_url, probe)
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)[:160]}
     return {
         "prefix": prefix,
-        "reflected": marker in src or tag in src,
-        "dom_parsed": bool(parsed),
-        "executed": bool(executed),
+        "reflected": bool(res.reflected_raw or res.parsed or res.executed),
+        "dom_parsed": res.parsed,
+        "executed": res.executed,
     }
 
 
 def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
-    """XSS 관측 도구. target 을 주면 그 타깃(url/param)에 바인딩된 xss_probe(prefix) 노출."""
-    reg = ToolRegistry()
+    """XSS 관측 도구. target 을 주면 그 타깃(url/param)에 바인딩된 xss_probe(prefix) 노출.
 
-    def _payload(prefix: str):
-        marker = uuid.uuid4().hex[:8]
-        tag = "xp" + marker
-        prop = "__" + marker
-        return marker, tag, prop, f"{prefix}<{tag}></{tag}><img src=x onerror=window.{prop}=1>"
+    각 prefix 로 **다중 실행 벡터**(img/svg/input/script, 모두 같은 window 마커) 페이로드를
+    만들어 한 번에 주입 → 단일 벡터(img onerror) 필터에도 실행형 리콜 유지(xss_oracle.build_probe).
+    """
+    reg = ToolRegistry()
 
     if target is not None:
         @reg.register(
@@ -123,9 +120,9 @@ def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
             },
         )
         def xss_probe(prefix: str) -> dict[str, Any]:
-            marker, tag, prop, payload = _payload(prefix)
-            return _xss_observe(session, _url_with_param(target.url, target.param, payload),
-                                marker, tag, prop, prefix)
+            probe = xss_oracle.build_probe(prefix)
+            return _xss_observe(session, _url_with_param(target.url, target.param, probe.payload),
+                                probe, prefix)
 
         return reg
 
@@ -148,9 +145,9 @@ def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
         },
     )
     def xss_probe(url: str, param: str, prefix: str) -> dict[str, Any]:
-        marker, tag, prop, payload = _payload(prefix)
-        return _xss_observe(session, _url_with_param(url, param, payload),
-                            marker, tag, prop, prefix)
+        probe = xss_oracle.build_probe(prefix)
+        return _xss_observe(session, _url_with_param(url, param, probe.payload),
+                            probe, prefix)
 
     return reg
 

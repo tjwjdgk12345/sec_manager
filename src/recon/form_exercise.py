@@ -41,6 +41,21 @@ _DESTRUCTIVE = [
 _SUBMIT_HINTS = ("login", "log in", "sign in", "signin", "search", "submit",
                  "go", "apply", "filter", "로그인", "검색", "적용")
 
+# 폼 없이 '버튼 클릭만으로' 발사되는 쓰기 액션 동사 — add-to-cart·save·post 류.
+# 앱 특정 셀렉터가 아니라 '라벨 의미'로만 고른다(범용). 파괴적(_DESTRUCTIVE)은 항상 거부.
+_WRITE_ACTIONS = (
+    "add", "save", "create", "post", "submit", "apply", "update", "upload",
+    "insert", "like", "comment", "review", "write", "attach", "append", "put in",
+    "추가", "저장", "등록", "작성", "올리기", "좋아요", "담기",
+)
+
+# 상호작용을 막는 동의/쿠키 오버레이를 걷어낼 때 누를 라벨 — **비필수 거절/닫기만**.
+# accept/agree/allow(동의)는 누르지 않는다(안전규칙: 쿠키·동의는 비필수 거절, 개인정보 보존).
+_DISMISS = (
+    "reject", "decline", "necessary only", "only necessary", "dismiss", "close",
+    "no thanks", "거부", "거절", "닫기",
+)
+
 # 안전한 테스트값 (입력 type 별)
 _PROBE_VALUES = {
     "email": "probe@example.com",
@@ -96,12 +111,14 @@ def _has_destructive(text: str) -> bool:
 
 class FormExerciser:
     def __init__(self, advisor: Any = None, verbose: bool = False,
-                 post_submit_settle: float = 1.0) -> None:
+                 post_submit_settle: float = 1.0, max_actions: int = 3) -> None:
         # advisor: LLMFormAdvisor 또는 None(결정론 규칙만)
         self.advisor = advisor
         self.verbose = verbose
         # 제출 후 비동기 XHR(로그인 POST 등)이 발사·캡처될 시간을 준다(공유 타깃도 소량).
         self.post_submit_settle = post_submit_settle
+        # 페이지당 클릭할 '쓰기 액션 버튼' 상한(부작용·비용 바운드).
+        self.max_actions = max_actions
 
     def _log(self, *a: Any) -> None:
         if self.verbose:
@@ -177,6 +194,77 @@ class FormExerciser:
                   f"(필드 {len(filled)}개, 버튼='{decision.submit_label}') @ {page_url}")
         return [ExerciseAction(page_url, decision.intent, True, filled,
                                f"[{decision.source}] 제출: {decision.submit_label}")]
+
+    # --- 상호작용 확장: 오버레이 제거 + 액션버튼 클릭(폼 없는 쓰기 발사) -------
+    # 얕은 크롤(폼 제출)이 못 보는 '버튼 액션형 쓰기'(Add to Cart·Save·Post)를 사람처럼
+    # 클릭해 그 XHR 을 발사시킨다 → NetworkCollector 가 입력점으로 수집. 선택 근거는 '라벨
+    # 의미(쓰기 동사)+안전 veto'뿐이라 앱에 과적합되지 않는다. 판정은 하지 않음(발견만).
+
+    def dismiss_overlays(self, driver) -> int:
+        """상호작용을 막는 동의/쿠키 오버레이를 '비필수 거절/닫기'로 걷어낸다(개인정보 보존).
+
+        accept/agree/allow(동의)는 누르지 않는다 — 안전규칙(비필수 거절) 준수. 범용.
+        반환: 닫은 오버레이 수.
+        """
+        import time
+        n = 0
+        try:
+            rich = self._candidate_buttons(driver)
+        except Exception:  # noqa: BLE001
+            return 0
+        for el, label, _is, _in in rich:
+            low = (label or "").lower()
+            if not low or _has_destructive(low):
+                continue
+            if any(k in low for k in _DISMISS):
+                try:
+                    el.click()
+                    time.sleep(0.3)
+                    n += 1
+                except Exception:  # noqa: BLE001 - 못 닫는 배너는 건너뜀
+                    continue
+                if n >= 2:
+                    break
+        if n and self.verbose:
+            self._log(f"      [능동/오버레이] 동의·배너 {n}개 닫음(비필수 거절)")
+        return n
+
+    def exercise_action_buttons(self, driver, page_url: str) -> list[ExerciseAction]:
+        """폼 입력 없이 버튼 클릭만으로 발사되는 쓰기 XHR(예: Add to Cart)을 유발한다.
+
+        안전: 파괴적 라벨 거부(_DESTRUCTIVE), '쓰기 동사' 라벨만, 페이지당 max_actions 개까지.
+        폼 안의 제출버튼(type=submit)은 폼 경로(exercise_current_page)가 담당하므로 제외해
+        중복/오동작을 피한다. 앱 특정 셀렉터 없음 — 라벨 의미로만(범용, 비과적합).
+        """
+        import time
+        out: list[ExerciseAction] = []
+        try:
+            rich = self._candidate_buttons(driver)
+        except Exception:  # noqa: BLE001
+            return out
+        cands: list[tuple[Any, str]] = []
+        for el, label, is_submit, in_form in rich:
+            low = (label or "").lower()
+            if not low or _has_destructive(low):
+                continue
+            if in_form and is_submit:        # 폼 제출은 폼 경로가 처리
+                continue
+            if any(v in low for v in _WRITE_ACTIONS):
+                cands.append((el, label))
+        clicked = 0
+        for el, label in cands:
+            if clicked >= self.max_actions:
+                break
+            try:
+                el.click()
+            except Exception:  # noqa: BLE001 - 오버레이/stale 로 막히면 다음 후보
+                continue
+            time.sleep(self.post_submit_settle)
+            clicked += 1
+            out.append(ExerciseAction(page_url, "action", True,
+                                      reason=f"쓰기 액션 클릭: {label}"))
+            self._log(f"      [능동/액션] 쓰기 액션 클릭 '{label}' @ {page_url}")
+        return out
 
     # --- 결정: 결정론 규칙 -------------------------------------------------
 

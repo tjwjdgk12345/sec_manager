@@ -1,0 +1,195 @@
+"""관리자(권한 오라클) 인증 상태로 재크롤해 '관리자 전용' API 표면을 관측 (수직 IDOR 후보 확장).
+
+익명 크롤은 보호 라우트/관리자 네비게이션을 밟지 못해 admin GET 엔드포인트(사용자 목록·인증
+상세·관리 설정 등)를 **관측하지 못한다**. 그래서 수직 IDOR 패스가 검사할 '권한 전용 리소스'
+후보가 비어 전체 스캔에선 0건이 됐다(로직은 정상, 표면 커버리지 한계).
+
+해결: 관리자 베어러 토큰을 브라우저 스토리지에 주입하고 **같은 크롤러**로 재방문하면, 관리자
+UI 가 스스로 발사하는 XHR 로 그 표면이 드러난다. 발견된 GET API 경로를 수직 IDOR 후보로 넘긴다.
+
+범용(앱 비과적합):
+  - 관리자 라우트를 하드코딩하지 않는다 — PageExplorer 가 로그인 상태에서 '보이게 된' 관리자
+    네비게이션 링크를 따라가며 자연히 관리자 뷰를 밟는다.
+  - 토큰 저장 키도 앱마다 달라 흔한 JWT 키 다수에 주입(SPA 베어러 토큰 관례).
+
+안전: **수동적 관측만** — 관리자 세션으로 폼을 제출하거나 액션 버튼을 누르거나 상태를 바꾸지
+않는다(FormExerciser/액션버튼 미실행 → 파괴 안전). **인가된 테스트 대상에만** 사용한다.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+from ..browser.explorer import PageExplorer
+from ..browser.network import NetworkCollector
+from ..browser.session import BrowserSession
+
+# 정적 자원(주입면 아님) — 후보에서 제외.
+_STATIC = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+           ".woff", ".woff2", ".ttf", ".map", ".json")
+
+# 흔한 JWT 저장 키(범용) — 앱마다 키가 달라 다수 후보에 주입(SPA 베어러 토큰 관례).
+_TOKEN_KEYS = ("token", "access_token", "jwt", "id_token", "auth_token",
+               "bearer", "bToken", "authentication")
+
+# 토큰을 local/sessionStorage 양쪽의 여러 관례 키에 심는다(앱 부팅 때 읽도록).
+_INJECT_JS = """
+var t = arguments[0], keys = arguments[1];
+for (var i = 0; i < keys.length; i++) {
+  try { window.localStorage.setItem(keys[i], t); } catch (e) {}
+  try { window.sessionStorage.setItem(keys[i], t); } catch (e) {}
+}
+return true;
+"""
+
+
+def _token_of(admin: Any) -> str:
+    """admin 컨텍스트에서 베어러 토큰 추출(.token 우선, 없으면 Authorization 헤더)."""
+    token = getattr(admin, "token", "") or ""
+    if token:
+        return str(token)
+    hdr = getattr(admin, "headers", {}) or {}
+    auth = hdr.get("Authorization") or hdr.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth.split(" ", 1)[1]
+    return auth or ""
+
+
+def _norm_candidates(base_url: str, api_endpoints: list[dict], scope_host: str) -> list[str]:
+    """관측된 GET API 엔드포인트 → 정규화된 절대 URL 후보(정적/소켓 제외, 중복 제거).
+
+    _vertical_candidates 와 동일 규약: query/fragment 제거, path 기준 유일. 순수 함수(테스트용)."""
+    base = urlsplit(base_url)
+    netloc = base.netloc or ((base.hostname or "") + (f":{base.port}" if base.port else ""))
+    seen: set = set()
+    out: list[str] = []
+    for ep in api_endpoints:
+        if (ep.get("method") or "GET").upper() != "GET":
+            continue
+        path = ep.get("path") or ""
+        if not path or path.lower().endswith(_STATIC) or "socket.io" in path:
+            continue
+        url = urlunsplit((base.scheme, netloc,
+                          path if path.startswith("/") else "/" + path, "", ""))
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append(url)
+    return out
+
+
+def _declared_routes(session: Any, base_url: str, scope: str) -> list[str]:
+    """앱이 JS 번들에 선언한 SPA 라우트 경로 목록(범용 — 앱의 라우트 테이블에서 수확).
+
+    브라우저에 로드된 스크립트 URL을 모아 본문을 내려받고 harvest_js 로 `path:'...'` 라우트를
+    추출한다. 관리자 라우트 하드코딩 없이 '그 앱이 실제로 가진 뷰'만 방문 대상으로 삼는다.
+    """
+    try:
+        from .js_analyzer import fetch_js, harvest_js
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        urls = session.driver.execute_script(
+            "return performance.getEntriesByType('resource')"
+            ".map(function(e){return e.name;}).filter(function(u){return /\\.js(\\?|$)/.test(u);});")
+    except Exception:  # noqa: BLE001
+        urls = []
+    urls = [u for u in (urls or []) if (urlsplit(u).hostname or "").lower() == scope]
+    if not urls:
+        return []
+    cookies = {}
+    try:
+        cookies = {c["name"]: c["value"] for c in session.driver.get_cookies()}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        texts = fetch_js(urls[:12], cookies=cookies, scope_host=scope)
+        routes = sorted(harvest_js(texts).routes)
+    except Exception:  # noqa: BLE001
+        return []
+    # 파라미터/보간 토큰이 박힌 라우트는 제외(구체 값 없이는 뷰가 안 뜸): ':id', '*', '${..}'. 상한.
+    _BAD = (":", "*", "$", "{", "}", "(", ")", "?")
+    return [r for r in routes if not any(c in r for c in _BAD)][:30]
+
+
+def _drive_declared_routes(session: Any, col: Any, base_url: str, scope: str,
+                           settle: float, verbose: bool) -> None:
+    """선언된 SPA 라우트들을 admin 상태로 직접 방문해 각 뷰의 XHR을 관측(수동)."""
+    routes = _declared_routes(session, base_url, scope)
+    if not routes:
+        return
+    if verbose:
+        print(f"    [admin recon] 선언된 SPA 라우트 {len(routes)}개 admin 방문")
+    root = base_url.rstrip("/")
+    for route in routes:
+        url = f"{root}/#{route if route.startswith('/') else '/' + route}"
+        try:
+            session.driver.get(url)
+            time.sleep(min(settle, 2.0))
+            col.collect()
+        except Exception:  # noqa: BLE001 - 한 라우트 실패가 전체를 막지 않도록
+            continue
+
+
+def admin_recon_endpoints(
+    base_url: str,
+    admin: Any,
+    scope_host: str | None = None,
+    max_pages: int = 14,
+    max_depth: int = 2,
+    settle: float = 2.0,
+    headless: bool = True,
+    verbose: bool = True,
+) -> list[str]:
+    """관리자 토큰을 주입하고 재크롤해 관측된 관리자 GET API 엔드포인트(절대 URL)를 반환.
+
+    관측만 하므로 FormExerciser/액션버튼은 돌리지 않는다. 실패(토큰 없음/크롤 예외) 시 빈 리스트.
+    """
+    token = _token_of(admin)
+    if not token:
+        if verbose:
+            print("    [admin recon] 관리자 토큰 없음 → 건너뜀")
+        return []
+    scope = (scope_host or urlsplit(base_url).hostname or "").lower()
+    try:
+        with BrowserSession(headless=headless) as session:
+            col = NetworkCollector(session, scope_host=scope)
+            # 토큰을 origin 스토리지에 심고(앱이 부팅 때 읽도록) 재크롤.
+            try:
+                session.get(base_url)
+                time.sleep(min(settle, 2.0))
+                session.driver.execute_script(_INJECT_JS, token, list(_TOKEN_KEYS))
+            except Exception:  # noqa: BLE001 - 주입 실패해도 크롤은 시도
+                pass
+
+            def _after(profile: Any) -> None:
+                # 각 방문 직후 네트워크만 수집(수동 관측). 안착 대기로 지연 XHR 포착.
+                try:
+                    time.sleep(min(settle, 2.0))
+                    col.collect()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            explorer = PageExplorer(
+                session, max_depth=max_depth, max_pages=max_pages,
+                keep_fragment=None, include_subdomains=False,
+                verbose=False, after_visit=_after,
+            )
+            explorer.crawl(base_url)
+            prof = col.snapshot()
+            # 링크follow 크롤은 메뉴 뒤 관리자 네비(Angular routerLink)를 못 열 수 있다.
+            # 앱이 **자기 JS 번들에 선언한 라우트**를 수확해 admin 상태로 직접 방문하면,
+            # 각 관리자 뷰가 스스로 발사하는 XHR(사용자 목록·인증상세 등)이 드러난다(범용·신뢰성).
+            _drive_declared_routes(session, col, base_url, scope, settle, verbose)
+            prof = col.snapshot()
+    except Exception as exc:  # noqa: BLE001 - 관리자 recon 실패가 스캔을 막지 않도록
+        if verbose:
+            print(f"    [admin recon] 크롤 실패: {str(exc)[:80]}")
+        return []
+
+    cands = _norm_candidates(base_url, prof.api_endpoints(), scope)
+    if verbose:
+        print(f"    [admin recon] 관리자 인증 크롤 관측 GET 엔드포인트 {len(cands)}개")
+    return cands[:60]
