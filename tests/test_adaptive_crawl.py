@@ -95,6 +95,23 @@ def test_adaptive_keeps_going_while_novel():
     assert len(res.pages) == 9, len(res.pages)   # 전부 신규 → 조기종료 없음
 
 
+def test_crawl_skips_logout_links():
+    """로그아웃 링크는 크롤하지 않아야(따라가면 인증 세션 파괴 → 이후 보호페이지 전멸).
+
+    회귀 방지: bWAPP 포털의 logout 링크를 크롤이 따라가 세션이 날아가고, 시드한 sqli_N.php
+    가 전부 login.php 로 리다이렉트돼 주입면이 1개로 붕괴하던 실제 버그."""
+    seed = _static_page(f"{_H}/", [f"{_H}/logout.php", f"{_H}/a", f"{_H}/b",
+                                   f"{_H}/sign-out", f"{_H}/user/logoff"])
+    pages = {f"{_H}/": seed, f"{_H}/a": _form_page(f"{_H}/a", []),
+             f"{_H}/b": _form_page(f"{_H}/b", [])}
+    ex = _explorer(adaptive=False)
+    _wire(ex, pages)
+    res = ex.crawl(f"{_H}/")
+    assert f"{_H}/logout.php" not in res.pages, "logout 방문됨(세션파괴)"
+    assert f"{_H}/sign-out" not in res.pages and f"{_H}/user/logoff" not in res.pages, res.pages.keys()
+    assert f"{_H}/a" in res.pages and f"{_H}/b" in res.pages, "정상 폼페이지는 방문해야"
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]

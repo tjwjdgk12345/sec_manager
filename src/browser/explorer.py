@@ -48,6 +48,12 @@ _CHROME_KEYWORDS = (
 # 숫자/해시 id 값(?id=5, UUID, 긴 hex) — '같은 엔드포인트의 다른 객체'(max_per_endpoint 로 캡).
 _ID_VALUE_RE = re.compile(r"^(\d+|[0-9a-fA-F]{16,}|[0-9a-fA-F-]{32,})$")
 
+# 세션 파괴 링크(로그아웃/로그오프) — 인증 크롤이 따라가면 자기 세션을 날려 이후 모든
+# 인증 페이지가 로그인으로 리다이렉트된다(authed 크롤 자기보호). URL 경로/링크텍스트로 매칭.
+_LOGOUT_RE = re.compile(
+    r"log[\s\-_]?out|sign[\s\-_]?out|log[\s\-_]?off|sign[\s\-_]?off|deauth|destroy[\s\-_]?session",
+    re.I)
+
 
 def _route_like_value(v: str) -> bool:
     """값이 '라우팅성 토큰'(다른 기능면)인가 — 글자를 포함하고 숫자/해시 id 가 아니면 True.
@@ -418,6 +424,12 @@ class PageExplorer:
                     continue
                 nurl = self._normalize(link.url)
                 if nurl in visited:
+                    continue
+                # 로그아웃 링크는 절대 크롤하지 않음 — 따라가면 인증 세션이 파괴돼
+                # 이후 보호 페이지가 전부 로그인으로 리다이렉트(주입면 전멸). 범용 자기보호.
+                if _LOGOUT_RE.search(urlsplit(nurl).path) or _LOGOUT_RE.search(link.text or ""):
+                    if self.verbose:
+                        self._log(f"    [로그아웃 가드] 세션보호 위해 건너뜀: {nurl}")
                     continue
                 key = self._endpoint_key(nurl)
                 if endpoint_count[key] >= self.max_per_endpoint:
