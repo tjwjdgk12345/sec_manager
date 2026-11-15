@@ -51,6 +51,7 @@ class BodyIDORTarget:
     attacker_headers: dict = field(default_factory=dict)
     # --- 읽기-확인(선택, 강한 확정) ---
     verify_url: str | None = None        # 쓴/바꾼 레코드가 나타나는 조회(GET) 엔드포인트
+    verify_urls: list = field(default_factory=list)  # 리드백 후보 전수(단일 verify_url 미상 시 스윕 — id/마커 출현 역추적)
     verify_cookies: dict = field(default_factory=dict)   # 조회 세션(피해자 B 또는 공개)
     verify_headers: dict = field(default_factory=dict)
     marker_field: str | None = None      # [create] 고유 마커를 담을 본문 필드(없으면 owner echo만)
@@ -189,15 +190,22 @@ class BodyIDORDetector(Detector):
 
         read_owner_field = target.read_owner_field or target.owner_field
 
-        # 2) 읽기-확인(강): 마커 레코드를 찾아 소유자가 실제로 피해자인지
-        if target.verify_url and target.marker_field:
-            try:
-                _rst, rjs, _rtx = self._read(target.verify_url, target.verify_cookies,
-                                             target.verify_headers)
-            except Exception:  # noqa: BLE001
-                rjs = None
-            rec = _find_record_with_marker(rjs, marker) if rjs is not None else None
-            if rec is not None:
+        # 2) 읽기-확인(강): 마커 레코드를 찾아 소유자가 실제로 피해자인지.
+        #    verify_url(단일)이 있으면 그걸, 없고 verify_urls(후보 전수)가 있으면 **스윕**해
+        #    쓴 마커가 '어느' 피해자 조회에 나타나는지 역추적(id/마커 출현 기반, 엔드포인트 쌍
+        #    하드코딩 불필요 — 범용 링킹). 둘 중 하나라도 있으면 echo 로 떨어지지 않음(0-FP).
+        readback_urls = ([target.verify_url] if target.verify_url
+                         else list(target.verify_urls or []))
+        if readback_urls and target.marker_field:
+            for u in readback_urls:
+                try:
+                    _rst, rjs, _rtx = self._read(u, target.verify_cookies,
+                                                 target.verify_headers)
+                except Exception:  # noqa: BLE001
+                    continue
+                rec = _find_record_with_marker(rjs, marker) if rjs is not None else None
+                if rec is None:
+                    continue                       # 이 조회엔 안 나타남 → 다음 후보
                 stored_owner = _find_field(rec, read_owner_field)
                 if str(stored_owner) == str(target.victim_id):
                     return [self._finding(
@@ -206,9 +214,9 @@ class BodyIDORDetector(Detector):
                         note=("공격자 A 세션으로 쓴 레코드가 조회에서 피해자 소유로 확인됨 "
                               f"({read_owner_field}={stored_owner}=피해자). 서버가 클라이언트가 "
                               "보낸 소유자 필드를 그대로 신뢰함."))]
-                # 세션 사용자로 교정됐으면(=attacker) safe
+                # 마커 레코드가 '세션 사용자(attacker)로 교정'돼 저장됨 → safe(확정적 음성)
                 return []
-            # 마커 레코드를 못 찾음 → 확정 불가(과탐 방지: finding 없음)
+            # 모든 후보에서 마커 레코드 미발견 → 확정 불가(과탐 방지: finding 없음)
             return []
 
         # 3) 읽기-확인 불가 → 응답 echo 차등(약): 응답의 소유자가 피해자로 되돌아오면 의심

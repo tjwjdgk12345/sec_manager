@@ -216,6 +216,8 @@ _ATOM_SIGNAL_GRADE: dict[tuple[str, str], tuple[str, float]] = {
     ("sqli", "time-delay"):   ("time-based", 0.85),
     ("idor", "cross-access"): ("horizontal-idor", 0.9),
     ("idor", "vertical-idor"): ("vertical-idor", 0.9),
+    ("idor", "vertical-write-idor"): ("vertical-write-idor", 0.9),
+    ("idor", "unauth-write"): ("unauth-write", 0.9),
 }
 
 
@@ -886,12 +888,14 @@ def _vertical_idor_check(anon: dict, admin: dict, attacker: dict) -> tuple[str, 
 
 
 def _vertical_idor_pass(profile: Any, base_url: str, auth: list, admin: Any,
-                        verbose: bool) -> list[Finding]:
+                        verbose: bool, admin_urls: list | None = None) -> list[Finding]:
     """수직 IDOR(권한상승) — admin 계정을 '권한 오라클'로 써서 저권한 사용자의 권한 전용 리소스 접근 탐지.
 
     앱별 관리자 엔드포인트를 하드코딩하지 않는다: 각 GET 엔드포인트에 anon·admin 을 보내
     'anon 거부(401/403) + admin 허용(200)' = 권한 전용 리소스를 **발견**하고, 그 리소스를
-    저권한 사용자(attacker=auth[0])로 요청해 200+본문 유사면 권한상승으로 확정(결정론 atom)."""
+    저권한 사용자(attacker=auth[0])로 요청해 200+본문 유사면 권한상승으로 확정(결정론 atom).
+
+    admin_urls: 관리자 인증 recon 관측 GET(호출측에서 1회 계산해 공유). None 이면 여기서 계산."""
     out: list[Finding] = []
     if admin is None or not auth:
         return out
@@ -910,17 +914,10 @@ def _vertical_idor_pass(profile: Any, base_url: str, auth: list, admin: Any,
     # 관리자 토큰을 주입해 재크롤하면 관리자 UI 가 발사하는 XHR 로 그 표면이 드러난다(범용).
     cands = list(_vertical_candidates(profile, base_url))
     anon_set = set(cands)
-    try:
-        from ..recon.authed_recon import admin_recon_endpoints
-        scope = getattr(profile, "scope_host", "") or None
-        for url in admin_recon_endpoints(base_url, admin, scope_host=scope, verbose=verbose):
-            # path 기준 정규화는 admin recon 이 이미 수행(query/fragment 제거). 중복만 제거.
-            if url not in anon_set:
-                cands.append(url)
-                anon_set.add(url)
-    except Exception as exc:  # noqa: BLE001 - 관리자 recon 실패가 수직 패스를 막지 않도록
-        if verbose:
-            print(f"    [수직IDOR] 관리자 recon 생략: {str(exc)[:80]}")
+    for url in (admin_urls or []):
+        if url not in anon_set:   # admin recon 은 이미 정규화(query/fragment 제거). 중복만 제거.
+            cands.append(url)
+            anon_set.add(url)
     cands = cands[:60]
     if verbose:
         print(f"    [수직IDOR] 권한 전용 리소스 후보 {len(cands)}개 검사 (admin={getattr(admin,'email','')})")
@@ -943,6 +940,147 @@ def _vertical_idor_pass(profile: Any, base_url: str, auth: list, admin: Any,
             if verbose:
                 print(f"    [수직IDOR] 취약 ({sig}) {url}")
             out.append(_llm_finding("idor", url, "GET", "", {
+                "vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}))
+    return out
+
+
+_OBJ_SEG_RE = re.compile(r"^(\d+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{20,}|[0-9a-fA-F]{16,})$")
+
+
+def _endpoint_template(url: str) -> str:
+    """구체 객체 URL → 엔드포인트 템플릿(끝 객체 세그먼트를 {id}로). 같은 근본 결함(엔드포인트)의
+    서로 다른 객체(/Products/1, /52 …)를 한 결함으로 접기 위함 — '챌린지≠취약점' 원칙을 출력에도."""
+    p = urlsplit(url)
+    segs = p.path.rstrip("/").split("/")
+    if segs and _OBJ_SEG_RE.match(segs[-1]):
+        segs[-1] = "{id}"
+    return urlunsplit((p.scheme, p.netloc, "/".join(segs), "", ""))
+
+
+def _vertical_write_candidates(profile: Any, base_url: str, admin_urls: list | None) -> list[str]:
+    """수직 '쓰기' 후보 = 구체적 객체 URL(관측 GET 중 끝 세그먼트가 id) + path_id 템플릿(프로브 id).
+
+    쓰기(PUT)의 권한검사 누락을 보려면 '단일 객체' URL 이 필요하다. 컬렉션(/api/Users)이 아니라
+    /x/{id} 형태를 고른다. 앱별 경로 하드코딩 없음 — 관측/템플릿에서 발현."""
+    out: list[str] = []
+    seen: set = set()
+
+    def _add(url: str) -> None:
+        key = urlsplit(url)._replace(query="", fragment="").geturl()
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+
+    observed = list(admin_urls or []) + _vertical_candidates(profile, base_url)
+    for url in observed:
+        seg = urlsplit(url).path.rstrip("/").split("/")[-1]
+        if _OBJ_SEG_RE.match(seg):
+            _add(url)
+    # path_id 템플릿(/x/{id})을 프로브 id '1'로 채운다(보편적 첫 id — 앱별 값 아님)
+    for ip in getattr(profile, "input_points", []) or []:
+        if getattr(ip, "kind", "") == "path_id" and "/{id}" in (getattr(ip, "location", "") or ""):
+            _add(_abs(base_url, ip.location.replace("{id}", "1")))
+    return out[:30]
+
+
+def _writeback_verdict(anon_persisted: bool, attacker_persisted: bool) -> str:
+    """무단 쓰기 원자 판정 — 리드백 persistence 기반(상태코드 아님).
+
+    anon 이 공개 자원을 **실제로 변경**(센티넬이 리드백에 반영)하면 가장 심각한 missing-auth
+    (unauth-write). anon 은 막혔으나 저권한이 변경하면 권한상승 쓰기(vertical-write-idor).
+    상태 200 ≠ 실제 쓰기(no-op 가능) → persistence 로만 확정(0-FP)."""
+    if anon_persisted:
+        return "unauth-write"
+    if attacker_persisted:
+        return "vertical-write-idor"
+    return ""
+
+
+def _vertical_write_pass(profile: Any, base_url: str, auth: list, admin: Any,
+                         admin_urls: list | None, verbose: bool) -> list[Finding]:
+    """무단/수직 쓰기 IDOR(Product Tampering 류) — **공개 공유 자원**에 권한 없이 쓰는지.
+
+    오라클(결정론·안전): 공개(anon 읽기 가능) 기존 객체의 문자열 필드에 **고유 센티넬을 써** 보고,
+    리드백에 반영되면(=실제 persist) 무단 쓰기 확정 → **즉시 원복**(센티넬 제거). 상태코드가 아니라
+    '실제 반영'으로 판정해 no-op 200 오탐을 배제. anon 성공=unauth-write(critical), anon 막힘+저권한
+    성공=vertical-write-idor. 범용: 객체/필드/엔드포인트 하드코딩 없음(관측·템플릿·응답에서 발현).
+
+    FP 가드: **anon 이 읽을 수 있는 공개 공유 자원만**(attacker 자기소유 사적 객체 배제 — 그건
+    anon 이 못 읽음). 변경 대상은 문자열 필드(append+원복으로 안전), id/타임스탬프 필드 제외."""
+    import uuid
+    out: list[Finding] = []
+    if not auth:
+        return out
+    attacker = auth[0]
+    _OK = (200, 201, 204)
+    _SKIP_FIELDS = ("id", "createdat", "updatedat", "deletedat", "slug", "image")
+
+    def _get(url: str, ctx: Any):
+        hdr = dict(getattr(ctx, "headers", {}) or {}) if ctx is not None else {}
+        try:
+            r = requests.get(url, headers=hdr, timeout=10)
+            return r.status_code, (r.json() if r.status_code == 200 else None)
+        except Exception:  # noqa: BLE001
+            return 0, None
+
+    def _obj(js: Any) -> dict | None:
+        if isinstance(js, dict):
+            inner = js.get("data")
+            return inner if isinstance(inner, dict) else js
+        return None
+
+    def _put(url: str, ctx: Any, body: dict) -> int:
+        hdr = dict(getattr(ctx, "headers", {}) or {}) if ctx is not None else {}
+        try:
+            return requests.put(url, json=body, headers=hdr, timeout=10).status_code
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _persists(url: str, ctx: Any, obj: dict, field: str, sentinel: str) -> bool:
+        """센티넬을 field 에 써 보고 리드백에 반영됐는지(실제 persist). 성공·실패 무관 원복."""
+        st = _put(url, ctx, {**obj, field: f"{obj.get(field, '')}{sentinel}"})
+        if st not in _OK:
+            return False
+        _s, jb = _get(url, None)
+        back = _obj(jb)
+        persisted = isinstance(back, dict) and sentinel in str(back.get(field, ""))
+        _put(url, ctx, {**obj, field: obj.get(field, "")})   # 원복(센티넬 제거)
+        return persisted
+
+    cands = _vertical_write_candidates(profile, base_url, admin_urls)
+    if verbose:
+        print(f"    [무단쓰기IDOR] 공개 객체 후보 {len(cands)}개 검사 (persistence 오라클)")
+    seen: set = set()
+    done_tmpl: set = set()          # 이미 확정한 엔드포인트 템플릿(같은 근본 결함 중복 방지)
+    for url in cands:
+        if url in seen:
+            continue
+        seen.add(url)
+        tmpl = _endpoint_template(url)
+        if tmpl in done_tmpl:        # 같은 쓰기 엔드포인트의 다른 객체 = 같은 root → 스킵(프로브도 생략)
+            continue
+        st, js = _get(url, None)              # **공개 자원만**(anon 읽기 가능) → 사적/소유 객체 배제
+        if st != 200:
+            continue
+        obj = _obj(js)
+        if not isinstance(obj, dict):
+            continue
+        field = next((k for k, v in obj.items()
+                      if isinstance(v, str) and v and k.lower() not in _SKIP_FIELDS), None)
+        if not field:
+            continue                          # 안전하게 쓸 문자열 필드 없음 → 스킵
+        sent = "zz" + uuid.uuid4().hex[:10]
+        anon_ok = _persists(url, None, obj, field, sent)
+        atk_ok = False if anon_ok else _persists(url, attacker, obj, field, sent)
+        sig = _writeback_verdict(anon_ok, atk_ok)
+        if sig:
+            done_tmpl.add(tmpl)      # 이 엔드포인트는 확정 → 다른 객체는 같은 결함이므로 보고 안 함
+            who = "anon(미인증)" if sig == "unauth-write" else "저권한 사용자"
+            reason = (f"{who} 가 공개 자원(엔드포인트 {tmpl})의 '{field}' 를 변경→리드백 반영(persist) "
+                      f"확인 후 원복. 상태코드 아닌 실제 쓰기로 확정 → 쓰기 권한검사 누락(BAC). 예: {url}")
+            if verbose:
+                print(f"    [무단쓰기IDOR] 취약 ({sig}) PUT {tmpl} (예: {url}) field={field}")
+            out.append(_llm_finding("idor", url, "PUT", field, {
                 "vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}))
     return out
 
@@ -1559,12 +1697,27 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             findings.extend(pp)
 
     # 수직 IDOR(권한상승) — admin 계정(권한 오라클)이 있을 때만. 저권한 1계정으로도 가능.
+    # 관리자 인증 recon(브라우저 재크롤)은 비싸므로 1회만 돌려 읽기·쓰기 패스가 공유한다.
     if admin is not None and auth:
-        vf = _vertical_idor_pass(profile, base_url, auth, admin, verbose)
+        admin_urls: list = []
+        try:
+            from ..recon.authed_recon import admin_recon_endpoints
+            scope = getattr(profile, "scope_host", "") or None
+            admin_urls = admin_recon_endpoints(base_url, admin, scope_host=scope, verbose=verbose)
+        except Exception as exc:  # noqa: BLE001 - 관리자 recon 실패가 수직 패스를 막지 않도록
+            if verbose:
+                print(f"    [수직IDOR] 관리자 recon 생략: {str(exc)[:80]}")
+        vf = _vertical_idor_pass(profile, base_url, auth, admin, verbose, admin_urls=admin_urls)
         if vf:
             if verbose:
                 print(f"    [수직 IDOR 1패스] +{len(vf)}건")
             findings.extend(vf)
+        # 수직 '쓰기' IDOR(Product Tampering 류) — 저권한이 관리자 전용 객체에 쓰는지(멱등 write-back)
+        vw = _vertical_write_pass(profile, base_url, auth, admin, admin_urls, verbose)
+        if vw:
+            if verbose:
+                print(f"    [수직 쓰기IDOR 1패스] +{len(vw)}건")
+            findings.extend(vw)
 
     if verbose:
         print(f"\n[멀티에이전트] 취약 판정 {len(findings)}건 (7b dig {dig0 - dig_quota[0]}회 사용)")

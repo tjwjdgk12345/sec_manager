@@ -88,6 +88,37 @@ def _first_text_field(body: dict) -> str | None:
     return None
 
 
+_STATIC_EXT = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+               ".woff", ".woff2", ".ttf", ".map", ".json")
+
+
+def victim_read_urls(profile: Any, base_url: str, max_urls: int = 20) -> list[str]:
+    """피해자 세션이 **관측한 GET API 엔드포인트**(절대 URL) — 범용 리드백 후보 전수.
+
+    쓴 레코드가 '어느' 조회에 나타나는지 모를 때(엔드포인트 쌍 미상), 이 후보들을 스윕해
+    쓴 마커/센티넬의 출현으로 리드백을 역추적한다(id-출현 링킹 — 앱별 경로 매칭 불필요).
+    정적 자원·소켓 제외, path 기준 중복 제거."""
+    out: list[str] = []
+    seen: set = set()
+    try:
+        eps = profile.network.api_endpoints()
+    except Exception:  # noqa: BLE001
+        eps = []
+    for ep in eps:
+        if (ep.get("method") or "GET").upper() != "GET":
+            continue
+        path = ep.get("path") or ""
+        if not path or path.lower().endswith(_STATIC_EXT) or "socket.io" in path:
+            continue
+        url = _abs(base_url, path)
+        key = urlsplit(url)._replace(query="", fragment="").geturl()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(key)
+    return out[:max_urls]
+
+
 # ---------------- spec (앱별 명시) ----------------
 
 @dataclass
@@ -149,9 +180,17 @@ def build_body_idor_targets(profile: Any, base_url: str, auth_contexts: list[Any
             object_id_field=s.object_id_field, object_id=s.victim_object_id,
             content_field=s.content_field, read_id_field=s.read_id_field))
 
-    # 2) 자동: json_body 쓰기 입력지점의 소유자처럼 보이는 필드 → create 후보(echo 경로)
+    # 2) 자동: json_body 쓰기 입력지점의 '소유자 필드' → create 위조 후보.
+    #    소유자 필드 판정 2경로(둘 다 범용):
+    #      (a) 이름 관례(_is_owner_field): user/owner/account/basket/…_id, author/owner.
+    #      (b) 데이터 기반: **관측 본문의 값이 공격자 자신의 owned_id 와 같은 필드** → 그 필드가
+    #          '호출자 신원/소유 참조'임을 값으로 입증(필드명 불문 → 이름 과적합 제거). 능동크롤이
+    #          A 세션으로 그 쓰기를 관측했을 때 본문에 A 의 id 가 박혀 있음을 이용.
+    #    리드백은 피해자 관측 GET 전수(verify_urls)로 역추적 → echo(0.6) 대신 verified(0.9) 가능.
     if a is not None and b is not None:
         seen: set[tuple[str, str]] = set()
+        read_urls = victim_read_urls(profile, base_url)
+        a_oid = str(getattr(a, "owned_id", "") or "")
         for ip in profile.input_points:
             if ip.kind != "json_body":
                 continue
@@ -159,7 +198,9 @@ def build_body_idor_targets(profile: Any, base_url: str, auth_contexts: list[Any
                 continue
             body = dict(ip.body_example or {})
             for key in list(body.keys()):
-                if not _is_owner_field(key):
+                name_owner = _is_owner_field(key)
+                data_owner = bool(a_oid) and str(body.get(key)) == a_oid and not _is_content_field(key)
+                if not (name_owner or data_owner):
                     continue
                 k = (ip.location, key)
                 if k in seen:
@@ -171,7 +212,9 @@ def build_body_idor_targets(profile: Any, base_url: str, auth_contexts: list[Any
                     body_template={kk: vv for kk, vv in body.items() if kk != key},
                     method=(ip.method or "POST").upper(), mode="create",
                     attacker_headers=a.headers,
-                    marker_field=_first_text_field(body), verify_url=None))
+                    marker_field=_first_text_field(body),
+                    verify_url=None, verify_urls=read_urls, verify_headers=dict(b.headers or {}),
+                    read_owner_field=key))
                 if len(seen) >= max_auto:
                     break
             if len(seen) >= max_auto:
@@ -315,6 +358,7 @@ def build_param_pollution_targets(profile: Any, base_url: str,
         return []
     read_tpls = [ip.location for ip in getattr(profile, "input_points", []) or []
                  if ip.kind == "path_id" and re.match(r"^(.*)/\{id\}$", ip.location or "")]
+    sweep = victim_read_urls(profile, base_url)   # 범용 리드백 후보 전수(관측 GET)
     out: list = []
     seen: set = set()
     for ip in getattr(profile, "input_points", []) or []:
@@ -322,21 +366,29 @@ def build_param_pollution_targets(profile: Any, base_url: str,
             continue
         if not _is_owner_field(ip.param or "") or ip.location in seen:
             continue
+        # 관측된 본문만 사용(앱별 기본 본문 하드코딩 제거) — 없으면 리드백 대상값을 특정 못해
+        # 0-FP 확정 불가 → 정직하게 스킵(과적합 대신 미발견).
+        body = {k: v for k, v in dict(ip.body_example or {}).items() if k != ip.param}
+        match_field = _match_field(body)
+        if not body or not match_field:
+            continue
+        seen.add(ip.location)
+        # 리드백: (빠른 경로) 필드명→자원 키워드로 path_id 템플릿을 피해자 id 로 채운 단일 조회 +
+        #         (범용) 피해자 관측 GET 전수 스윕. 키워드 매칭은 '있으면 보너스'지 필수 아님
+        #         (없다고 스킵하지 않음 → 이름 매칭 과적합 제거). 확정은 리드백 차등(0-FP).
         kw = _resource_keyword(ip.param)
         verify_tpl = next((t for t in read_tpls if kw and kw in t.lower()), None)
-        if not verify_tpl:
-            continue   # 리드백 조회 없음 → 0-FP 확정 불가 → 스킵
-        seen.add(ip.location)
-        body = {k: v for k, v in dict(ip.body_example or {}).items() if k != ip.param}
-        if not body and kw == "basket":      # 바스켓 쓰기 기본 필드(관측 본문 없을 때)
-            body = {"ProductId": 1, "quantity": 1}
+        verify_single = (_abs(base_url, verify_tpl.replace("{id}", str(b.owned_id)))
+                         if verify_tpl else None)
+        if not verify_single and not sweep:
+            continue   # 리드백 소스 전무(단일도 스윕도) → 0-FP 확정 불가 → 정직하게 스킵
         out.append(ParamPollutionIDORTarget(
             write_url=_abs(base_url, ip.location), pollute_param=ip.param,
             attacker_value=str(a.owned_id), victim_value=str(b.owned_id),
             body_fields=body, attacker_headers=dict(a.headers or {}),
-            verify_url=_abs(base_url, verify_tpl.replace("{id}", str(b.owned_id))),
+            verify_url=verify_single, verify_urls=sweep,
             verify_headers=dict(b.headers or {}),
-            match_value_field=_match_field(body) or "ProductId", item_id_field="id",
+            match_value_field=match_field, item_id_field="id",
             delete_url_template=_abs(base_url, ip.location) + "/{id}"))
         if len(out) >= max_targets:
             break

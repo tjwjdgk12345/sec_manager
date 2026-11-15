@@ -94,6 +94,34 @@ def test_cleanup_deletes_added_item():
     assert det.deleted, "추가 레코드를 정리(DELETE)해야 함"
 
 
+class _SweepJuice(_FakeJuice):
+    """리드백 URL이 '피해자 바스켓'일 때만 실제 내용을 주고, 다른 후보엔 무관 데이터."""
+    def _read(self, url, headers):
+        if url == f"http://t/rest/basket/{B_BID}":
+            return super()._read(url, headers)
+        return 200, {"data": []}          # 다른 후보 조회엔 우리 상품이 안 나타남
+
+
+def test_confirms_via_sweep_without_single_verify():
+    # verify_url 없음, verify_urls(후보 전수)만 → 쓴 상품이 '어느 조회'에 새로 나타나나 역추적
+    det = _SweepJuice()
+    t = _target()
+    t.verify_url = None
+    t.verify_urls = ["http://t/api/Users", f"http://t/rest/basket/{B_BID}",
+                     "http://t/rest/feedback"]
+    out = det.run(None, t)
+    assert len(out) == 1 and out[0].signal == "param-pollution-idor", out
+    assert out[0].evidence.detail["verify_after"] == out[0].evidence.detail["verify_before"] + 1
+
+
+def test_sweep_no_match_no_finding():
+    # 후보 어디에도 안 나타나면(피해자 바스켓 URL이 후보에 없음) 확정 불가 → 미탐(0-FP)
+    det = _SweepJuice()
+    t = _target(); t.verify_url = None
+    t.verify_urls = ["http://t/api/Users", "http://t/rest/feedback"]   # 피해자 바스켓 없음
+    assert det.run(None, t) == []
+
+
 def test_no_finding_when_control_not_rejected():
     # 소유권 검사가 아예 없으면(피해자 단독도 수락) 이 '오염 우회'로 특정 못 함 → 미탐(0-FP)
     det = _FakeJuice(no_ownership_check=True)

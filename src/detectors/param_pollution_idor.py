@@ -55,7 +55,8 @@ class ParamPollutionIDORTarget:
     attacker_headers: dict = field(default_factory=dict)
     method: str = "POST"
     # --- 리드백(강한 확정): 피해자 객체 조회 ---
-    verify_url: str | None = None        # 피해자 객체 조회(GET), 예: /rest/basket/<victim>
+    verify_url: str | None = None        # 피해자 객체 조회(GET) 단일(빠른 경로), 예: /rest/basket/<victim>
+    verify_urls: list = field(default_factory=list)  # 리드백 후보 전수(id-출현 스윕 — 쌍 미상 시)
     verify_headers: dict = field(default_factory=dict)
     match_value_field: str = "ProductId"  # 리드백에서 '우리 레코드'를 표시하는 본문 필드
     # --- 공유서버 예절: 추가 레코드 정리 ---
@@ -125,14 +126,23 @@ class ParamPollutionIDORDetector(Detector):
         if ctl_st not in (401, 403):
             return []  # 거부 안 됨 → 이 '오염 우회'로 특정되는 취약점이 아님(과탐 방지)
 
-        # 2) 리드백 before(피해자 객체에 우리 대상값이 이미 몇 개 있나)
-        before = None
-        if target.verify_url and match_val is not None:
-            try:
-                _st, bjs = self._read(target.verify_url, target.verify_headers)
-                before = _count_value(bjs, match_val) if bjs is not None else None
-            except Exception:  # noqa: BLE001
-                before = None
+        # 리드백 후보: verify_url(빠른 경로) 먼저, 그다음 verify_urls(전수 스윕) — 중복 제거.
+        # 쌍을 하드코딩하지 않고 '쓴 대상값이 어느 피해자 조회에 새로 나타나나'로 역추적(범용).
+        readback_urls: list[str] = []
+        for u in ([target.verify_url] if target.verify_url else []) + list(target.verify_urls or []):
+            if u and u not in readback_urls:
+                readback_urls.append(u)
+
+        # 2) 리드백 before(각 후보 조회에 우리 대상값이 이미 몇 개 있나)
+        before_map: dict[str, int] = {}
+        if match_val is not None:
+            for u in readback_urls:
+                try:
+                    _st, bjs = self._read(u, target.verify_headers)
+                    if bjs is not None:
+                        before_map[u] = _count_value(bjs, match_val)
+                except Exception:  # noqa: BLE001
+                    pass
 
         # 3) 익스플로잇: [내것, …, 피해자] 중복 → 수락돼야 함
         try:
@@ -149,16 +159,23 @@ class ParamPollutionIDORDetector(Detector):
             if isinstance(data, dict):
                 added_id = data.get(target.item_id_field)
 
-        # 4) 리드백 after: 피해자 객체에 우리 대상값이 '새로' 나타났는지(차등)
+        # 4) 리드백 after: 어느 후보 조회든 우리 대상값이 '새로' 나타났는지(차등) → 확정
         confirmed = False
-        after = None
-        if target.verify_url and match_val is not None and before is not None:
-            try:
-                _st, ajs = self._read(target.verify_url, target.verify_headers)
-                after = _count_value(ajs, match_val) if ajs is not None else None
-            except Exception:  # noqa: BLE001
-                after = None
-            confirmed = after is not None and after > before
+        before = after = None
+        if match_val is not None:
+            for u in readback_urls:
+                b = before_map.get(u)
+                if b is None:
+                    continue
+                try:
+                    _st, ajs = self._read(u, target.verify_headers)
+                    a_cnt = _count_value(ajs, match_val) if ajs is not None else None
+                except Exception:  # noqa: BLE001
+                    a_cnt = None
+                if a_cnt is not None and a_cnt > b:
+                    confirmed = True
+                    before, after = b, a_cnt
+                    break
 
         # 5) 공유서버 예절: 추가 레코드 정리(가능 시)
         cleaned = None
