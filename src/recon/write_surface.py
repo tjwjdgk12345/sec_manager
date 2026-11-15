@@ -361,6 +361,85 @@ def build_stored_xss_targets(profile: Any, base_url: str,
     return out
 
 
+# ---------------- 헤더 저장형 XSS (R6 류: True-Client-IP → lastLoginIp 렌더) ----------------
+
+# 앱이 '로깅·표시'용으로 저장했다가 다른 화면에 렌더하기 쉬운 클라이언트 식별/포워딩 헤더.
+# 저장형 XSS 가 흔히 실리는 자리(IP/포워딩 패밀리) — 범용 관례, 앱 하드코딩 아님.
+_STORED_HEADER_CANDIDATES = (
+    "True-Client-IP", "X-Forwarded-For", "X-Real-IP", "X-Client-IP",
+    "Client-IP", "X-Originating-IP",
+)
+# 헤더를 '저장'할 법한 트리거 엔드포인트 우선순위 키워드(IP/로그인/추적/저장/분석).
+_HDR_TRIGGER_KW = ("loginip", "login", "track", "ip", "log", "visit", "save",
+                   "analytic", "whoami", "beacon", "event", "ping")
+
+
+def _header_trigger_paths(profile: Any, max_paths: int = 3) -> list[tuple[str, str]]:
+    """헤더를 저장할 법한 '트리거' 엔드포인트 후보 (path, method) — 관측된 요청 중.
+
+    쓰기 엔드포인트가 뭔지 블랙박스로는 모를 수 있어, 관측된 비정적 요청을 후보로 두고
+    IP/로그인/추적/저장 키워드가 있는 경로를 우선한다(키워드는 '우선'이지 필수 아님 —
+    이름 과적합 회피). 확정은 뷰 스윕의 실행 오라클(0-FP)."""
+    seen: set = set()
+    cands: list[tuple[str, str]] = []
+
+    def _consider(path: str, method: str) -> None:
+        if not path or path.lower().endswith(_STATIC_EXT) or "socket.io" in path:
+            return
+        key = (path, method)
+        if key in seen:
+            return
+        seen.add(key)
+        cands.append((path, method))
+
+    try:
+        for ep in profile.network.api_endpoints():
+            _consider(ep.get("path") or "", (ep.get("method") or "GET").upper())
+    except Exception:  # noqa: BLE001
+        pass
+    for ip in getattr(profile, "input_points", []) or []:
+        if ip.kind in ("json_body", "form_body", "api_param", "query", "path_id"):
+            _consider(ip.location or "", (ip.method or "GET").upper())
+
+    def _score(pm: tuple[str, str]) -> tuple[int, int]:
+        p = (pm[0] or "").lower()
+        return (0 if any(k in p for k in _HDR_TRIGGER_KW) else 1, len(p))
+
+    cands.sort(key=_score)
+    return cands[:max_paths]
+
+
+def build_header_stored_xss_targets(profile: Any, base_url: str,
+                                    auth_headers: dict | None = None,
+                                    max_targets: int = 12) -> list[StoredXSSTarget]:
+    """헤더 저장형 XSS 타깃 자동 생성(R6 류) — spec 없이.
+
+    후보 헤더(IP/포워딩 패밀리) × 트리거 엔드포인트(관측된 상태변경/식별 요청)마다,
+    크롤된 모든 뷰를 view_urls 로 묶은 대상을 만든다. 쓰기(헤더 주입)→렌더(뷰 스윕) 가
+    서로 다른 경로인 '크로스-서피스' 저장형을 자율 커버. 어느 뷰에서 터지는지·실제로 저장·
+    렌더되는지는 탐지기(StoredXSSDetector header 벡터)의 실행 오라클이 결정론 확정(0-FP:
+    sanitize/미도달이면 미탐). 과대제안은 안전(비싼 뿐). auth_headers 로 인증 저장 보장."""
+    views = _candidate_views(profile, base_url)
+    if not views:
+        return []
+    triggers = _header_trigger_paths(profile)
+    if not triggers:
+        return []
+    hdr = dict(auth_headers or {})
+    out: list[StoredXSSTarget] = []
+    for path, method in triggers:
+        # 헤더 저장 트리거는 관측 메서드 유지(예: Juice saveLoginIp=GET, /api/track=POST).
+        m = method if method in ("POST", "PUT", "PATCH", "GET") else "GET"
+        for h in _STORED_HEADER_CANDIDATES:
+            out.append(StoredXSSTarget(
+                write_url=_abs(base_url, path), write_param=h,
+                view_url=views[0], view_urls=list(views),
+                write_kind="header", method=m, write_headers=dict(hdr)))
+            if len(out) >= max_targets:
+                return out
+    return out
+
+
 # ---------------- 파라미터 오염(HPP) 쓰기 IDOR (Manipulate Basket 류) ----------------
 
 def _resource_keyword(owner_field: str) -> str:

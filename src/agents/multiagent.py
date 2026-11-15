@@ -890,10 +890,14 @@ def _stored_xss_pass(profile: Any, base_url: str, session: Any, auth: list,
         return out
     try:
         from ..detectors.stored_xss import StoredXSSDetector
-        from ..recon.write_surface import build_stored_xss_targets
+        from ..recon.write_surface import (build_header_stored_xss_targets,
+                                           build_stored_xss_targets)
         hdr = dict(getattr(auth[0], "headers", {}) or {}) if auth else {}
         targets = build_stored_xss_targets(profile, base_url, auth_headers=hdr,
                                            content_fields=content_fields)
+        # 헤더 저장형(R6 류: True-Client-IP→lastLoginIp 렌더) 자동 타깃 추가 — 쓰기=헤더,
+        # 렌더=다른 뷰의 크로스-서피스 저장형. 자율 발견(spec 불필요). 확정은 실행 오라클(0-FP).
+        targets += build_header_stored_xss_targets(profile, base_url, auth_headers=hdr)
     except Exception as exc:  # noqa: BLE001
         if verbose:
             print(f"    [저장형XSS 구성 오류] {str(exc)[:80]}")
