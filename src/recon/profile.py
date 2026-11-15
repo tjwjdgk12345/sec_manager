@@ -616,7 +616,13 @@ class ReconRunner:
                     pass
             collector.collect()
             if url not in crawl.pages:
-                crawl.pages[url] = PageProfile(url=url, final_url=url, title="", depth=1)
+                from ..browser.explorer import _EXTRACT_JS, profile_from_extract
+                try:
+                    data = session.driver.execute_script(_EXTRACT_JS)
+                    final = session.current_url()
+                except Exception:  # noqa: BLE001
+                    data, final = {}, url
+                crawl.pages[url] = profile_from_extract(url, 1, data, final_url=final)
             if self.verbose:
                 print(f"[내비자문] 방문+제출: {url}")
 
@@ -624,10 +630,11 @@ class ReconRunner:
                     crawl: CrawlResult, urls: list[str]) -> None:
         """운영자 시드 URL(크롤이 못 밟는 알려진 페이지)을 방문 → 폼 제출·네트워크 수집 → 페이지 등록.
 
-        쿼리 파라미터가 있으면 param_names/values 로 보존해 build_web_profile 이 query 입력점으로
-        올린다(쿼리 기반 취약 페이지의 주입면 표면화). 범용 — 앱별 로직 없음."""
+        링크 크롤(_visit)과 **같은 추출**(profile_from_extract: 폼·단독입력·쿼리)을 공유 —
+        시드/드롭다운 열거로 밟은 페이지도 폼 주입면이 표면화된다(이전엔 쿼리 파라미터만
+        올라가 폼기반 GET/POST 취약 페이지를 통째로 놓쳤음). 범용 — 앱별 로직 없음."""
         import time
-        from ..core.urls import query_pairs
+        from ..browser.explorer import _EXTRACT_JS, profile_from_extract
         for url in urls:
             try:
                 session.driver.get(url)
@@ -643,14 +650,18 @@ class ReconRunner:
                 collector.collect()
             except Exception:  # noqa: BLE001
                 pass
-            qp = query_pairs(url)
-            if url not in crawl.pages:
-                crawl.pages[url] = PageProfile(
-                    url=url, final_url=url, title="", depth=1,
-                    param_names=[k for k, _ in qp],
-                    param_values={k: v for k, v in qp})
+            if url in crawl.pages:
+                continue
+            try:
+                data = session.driver.execute_script(_EXTRACT_JS)
+                final = session.current_url()
+            except Exception:  # noqa: BLE001
+                data, final = {}, url
+            # 시드 페이지는 더 크롤하지 않으므로 링크 in_scope 는 무의미(None→False).
+            crawl.pages[url] = profile_from_extract(url, 1, data, final_url=final)
             if self.verbose:
-                print(f"[시드방문] {url}")
+                nf = len(crawl.pages[url].forms)
+                print(f"[시드방문] {url} (폼 {nf}개)")
 
     @staticmethod
     def _add_spa_routes(crawl: CrawlResult, routes: list[str]) -> None:

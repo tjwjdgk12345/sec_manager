@@ -407,41 +407,57 @@ class PageExplorer:
                 url=url, final_url=url, title="", depth=depth, error=str(exc)[:200]
             )
 
-        links = [
-            LinkInfo(
-                url=l["href"],
-                text=l.get("text", ""),
-                in_scope=self._in_scope(l["href"]),
-            )
-            for l in data.get("links", [])
-        ]
-        forms = [
-            FormInfo(
-                action=f.get("action") or url,
-                method=f.get("method", "get"),
-                id=f.get("id"),
-                name=f.get("name"),
-                inputs=[InputField(**_field(i)) for i in f.get("inputs", [])],
-            )
-            for f in data.get("forms", [])
-        ]
-        inputs = [InputField(**_field(i)) for i in data.get("inputs", [])]
-
-        return PageProfile(
-            url=url,
+        return profile_from_extract(
+            url, depth, data,
             final_url=self.session.current_url(),
-            title=data.get("title", ""),
-            depth=depth,
-            param_names=[k for k, _ in query_pairs(url)],
-            param_values={k: v for k, v in query_pairs(url)},
-            links=links,
-            forms=forms,
-            buttons=data.get("buttons", []),
-            inputs=inputs,
+            in_scope=self._in_scope,
         )
 
 
 # --- 작은 유틸 -------------------------------------------------------------
+
+def profile_from_extract(
+    url: str,
+    depth: int,
+    data: dict[str, Any],
+    final_url: str | None = None,
+    in_scope: Any = None,
+) -> PageProfile:
+    """_EXTRACT_JS 결과 dict → **완전한** PageProfile(폼/단독입력/링크 포함).
+
+    링크 크롤 경로(_visit)와 시드/내비 방문 경로(ReconRunner._visit_urls·_nav_visit)가
+    **같은 추출**을 공유하게 하는 단일 지점 — 시드/드롭다운 열거로 밟은 페이지도
+    폼 주입면이 표면화된다(이게 빠지면 쿼리 파라미터만 올라가 폼기반 취약점 미탐).
+    """
+    scope_fn = in_scope if callable(in_scope) else (lambda _u: False)
+    links = [
+        LinkInfo(url=l["href"], text=l.get("text", ""), in_scope=scope_fn(l["href"]))
+        for l in data.get("links", []) if l.get("href")
+    ]
+    forms = [
+        FormInfo(
+            action=f.get("action") or url,
+            method=f.get("method", "get"),
+            id=f.get("id"),
+            name=f.get("name"),
+            inputs=[InputField(**_field(i)) for i in f.get("inputs", [])],
+        )
+        for f in data.get("forms", [])
+    ]
+    inputs = [InputField(**_field(i)) for i in data.get("inputs", [])]
+    return PageProfile(
+        url=url,
+        final_url=final_url or url,
+        title=data.get("title", ""),
+        depth=depth,
+        param_names=[k for k, _ in query_pairs(url)],
+        param_values={k: v for k, v in query_pairs(url)},
+        links=links,
+        forms=forms,
+        buttons=data.get("buttons", []),
+        inputs=inputs,
+    )
+
 
 def _field(raw: dict[str, Any]) -> dict[str, Any]:
     """JS에서 온 필드 dict를 InputField 인자로 정리."""

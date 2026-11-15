@@ -87,6 +87,27 @@ def test_form_points_are_xss_only():
     assert forms and all(ip.vuln_hint == ["xss"] for ip in forms), forms
 
 
+def test_seed_visit_surfaces_form_points():
+    """시드/드롭다운 열거로 밟은 '맨 URL'(쿼리스트링 없음)의 POST 폼이 표면화되는지.
+
+    회귀 방지: 이전 _visit_urls 는 폼을 추출 안 해 쿼리 없는 랜딩 페이지에서 입력점 0개였다.
+    profile_from_extract(_visit 과 공유하는 추출)로 바꾼 뒤 form/form_body 가 올라와야 한다."""
+    from src.browser.explorer import profile_from_extract  # noqa: E402
+    data = {  # _EXTRACT_JS 가 돌려줄 법한 dict(드라이버 없이 시뮬레이션)
+        "title": "t", "links": [], "buttons": ["login"], "inputs": [],
+        "forms": [{"action": "http://h/login.php", "method": "post", "id": None,
+                   "name": None, "inputs": [{"name": "username", "type": "text"},
+                                            {"name": "password", "type": "password"},
+                                            {"name": "login", "type": "submit"}]}],
+    }
+    page = profile_from_extract("http://h/login.php", 1, data)  # 쿼리스트링 없음
+    assert len(page.forms) == 1 and len(page.forms[0].inputs) == 3, page.forms
+    crawl = CrawlResult(seed="http://h/", scope_host="h", pages={page.url: page})
+    prof = build_web_profile("http://h/", crawl, NetworkProfile(scope_host="h", requests=[]))
+    fb = {ip.param for ip in prof.input_points if ip.kind == "form_body"}
+    assert fb == {"username", "password"}, fb   # submit(login)은 타깃 아님
+
+
 def test_target_from_form_body_input_point():
     ip = InputPoint(kind="form_body", method="POST", location="/api/form_login",
                     param="username", vuln_hint=["sqli"],
