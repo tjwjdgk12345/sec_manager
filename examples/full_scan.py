@@ -276,6 +276,26 @@ def main() -> None:
             print("    (계정 미지정 — IDOR 생략)")
             stages.append({"name": "인증", "detail": "계정 없음 (IDOR 생략)"})
 
+        # 인증 상태 능동크롤 — auth-gated 쓰기 엔드포인트(장바구니 담기 등, anon 은 401) 표면화.
+        # 익명 recon 이 못 밟는 쓰기 표면을 보완 → 본문/HPP IDOR 탐지기 구동(R8 등). 범용·발견 전용.
+        # UI 로그인을 쓰므로(앱이 토큰+부가 세션상태를 스스로 세팅) 첫 계정의 email:pw 가 필요.
+        if auth and args.accounts:
+            try:
+                from src.recon.authed_recon import authed_write_endpoints
+                _em0, _, _pw0 = args.accounts.split(",")[0].partition(":")
+                new_ips = authed_write_endpoints(origin, _em0.strip(), _pw0.strip(), verbose=True)
+                existing = {ip.key() for ip in profile.input_points}
+                added = 0
+                for ip in new_ips:
+                    if ip.key() not in existing:
+                        profile.input_points.append(ip)
+                        existing.add(ip.key())
+                        added += 1
+                if added:
+                    print(f"    인증 능동크롤: 쓰기 입력점 +{added}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"    인증 능동크롤 생략: {str(exc)[:80]}")
+
         # 관리자 계정(수직 IDOR 권한 오라클) — 선택
         admin_ctx = None
         if args.admin_account:

@@ -111,9 +111,56 @@ class ParamPollutionIDORDetector(Detector):
                          f"{json.dumps(_jsonable(target.victim_value))}")     # 끝=피해자(서버 사용)
         return "{" + ",".join(parts) + "}"
 
+    def _raw_single(self, target: ParamPollutionIDORTarget, owner_value, body_fields: dict) -> str:
+        """비오염 단일 owner 값 raw JSON(참조값 검증·복구용) — 공격자 자기 쓰기 유효성 확인."""
+        parts = [f"{json.dumps(target.pollute_param)}:{json.dumps(_jsonable(owner_value))}"]
+        for k, v in body_fields.items():
+            parts.append(f"{json.dumps(k)}:{json.dumps(v)}")
+        return "{" + ",".join(parts) + "}"
+
+    def _repair_reference(self, target: ParamPollutionIDORTarget) -> bool:
+        """관측 본문의 참조값이 서버오류(5xx)를 내면(예: 삭제된 상품 id) 작동하는 값으로 교체.
+
+        공격자 **자기 owner 값**으로 비오염 쓰기를 시도 → 2xx 면 본문 유효(그대로). 실패면
+        match 필드(숫자 외래키)값을 [관측값, 1..5]로 바꿔 자기 쓰기가 2xx 되는 값을 찾는다.
+        생성된 항목은 정리. 범용(죽은 참조·잘못된 관측값에 강건, 확정은 자기 쓰기 2xx). 못 찾으면 False."""
+        mf = target.match_value_field
+        observed = target.body_fields.get(mf)
+        tried: list = []
+        cands: list = [observed] + [c for c in (1, 2, 3, 4, 5) if c != observed]
+        for cand in cands:
+            if cand in tried:
+                continue
+            tried.append(cand)
+            bf = dict(target.body_fields)
+            if cand is not None:
+                bf[mf] = cand
+            try:
+                st, js = self._post_raw(target.write_url,
+                                        self._raw_single(target, target.attacker_value, bf),
+                                        target.attacker_headers)
+            except Exception:  # noqa: BLE001
+                continue
+            if st in (200, 201):
+                # 정리: 방금 자기 바스켓에 만든 항목 삭제
+                cid = None
+                if isinstance(js, dict):
+                    data = js.get("data") if isinstance(js.get("data"), dict) else js
+                    if isinstance(data, dict):
+                        cid = data.get(target.item_id_field)
+                if cid is not None and target.delete_url_template:
+                    self._delete(target.delete_url_template.format(id=cid), target.attacker_headers)
+                target.body_fields = bf   # 유효 참조값으로 복구(관측값이면 변화 없음)
+                return True
+        return False   # 자기 쓰기 자체가 안 됨 → 유효 본문 못 구성
+
     def run(self, session, target: ParamPollutionIDORTarget) -> list[Finding]:  # type: ignore[override]
         if str(target.attacker_value) == str(target.victim_value):
             return []  # 두 값이 같으면 교차 성립 안 함
+        # 참조값 검증·복구: 관측 본문이 자기 쓰기에서 실패하면(죽은 상품 등) 작동 값으로 교체.
+        # 복구 불가(자기 쓰기도 안 됨)면 이 타깃으론 확정 불가 → 스킵(과탐 방지).
+        if not self._repair_reference(target):
+            return []
         match_val = target.body_fields.get(target.match_value_field)
 
         # 1) 대조군: 피해자 값 '단독' → 소유권 검사가 거부해야 함(검사 실재 증명)

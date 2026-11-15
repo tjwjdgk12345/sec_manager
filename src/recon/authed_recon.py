@@ -193,3 +193,157 @@ def admin_recon_endpoints(
     if verbose:
         print(f"    [admin recon] 관리자 인증 크롤 관측 GET 엔드포인트 {len(cands)}개")
     return cands[:60]
+
+
+# 로그인 폼을 범용 셀렉터로 채워 제출(앱 자신의 로그인 → 토큰+부가 세션상태를 스스로 저장).
+# 토큰만 주입하면 앱별 추가 상태(예: 장바구니 id)가 없어 쓰기가 실패할 수 있어 UI 로그인이 더 견고.
+_LOGIN_FILL_JS = r"""
+var email = arguments[0], pw = arguments[1];
+function setVal(el, v) {
+  var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype
+                                        : window.HTMLInputElement.prototype;
+  var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+  setter.call(el, v);
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+}
+var ef = document.querySelector('input[type=email],input[name*=email i],input[id*=email i],input[name*=user i]');
+var pf = document.querySelector('input[type=password]');
+if (!ef || !pf) return 'no-fields';
+setVal(ef, email); setVal(pf, pw);
+var btn = document.querySelector('button[type=submit],button[id*=login i]') ||
+  Array.from(document.querySelectorAll('button')).find(function(b){
+    return /log ?in|sign ?in/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')); });
+if (btn) { btn.click(); return 'submitted'; }
+return 'no-button';
+"""
+
+
+def _has_session_token(session: Any) -> bool:
+    """로그인 성공 가늠 — 스토리지에 토큰처럼 보이는 값(흔한 키)이 있나."""
+    try:
+        return bool(session.driver.execute_script(
+            "var ks=arguments[0];for(var i=0;i<ks.length;i++){"
+            "var v=window.localStorage.getItem(ks[i])||window.sessionStorage.getItem(ks[i]);"
+            "if(v&&v.length>20)return true;}return false;", list(_TOKEN_KEYS)))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ui_login(session: Any, base_url: str, scope: str, email: str, password: str,
+              settle: float, verbose: bool) -> bool:
+    """앱 자신의 로그인 폼을 구동해 로그인(범용 — 앱이 토큰+부가 세션상태를 스스로 저장).
+
+    앱이 JS 에 선언한 라우트 중 'login' 류로 이동 → email/password 범용 셀렉터로 채워 제출.
+    라우트를 못 찾으면 흔한 경로(#/login, /login)를 시도. 로그인 폼 셀렉터만 쓰고 앱별 하드코딩 없음."""
+    root = base_url.rstrip("/")
+    routes = _declared_routes(session, base_url, scope)
+    login_routes = [r for r in routes if "login" in r.lower()]
+    candidates = [f"{root}/#{r if r.startswith('/') else '/' + r}" for r in login_routes]
+    candidates += [f"{root}/#/login", f"{root}/login"]   # 흔한 폴백
+    for url in candidates:
+        try:
+            session.driver.get(url)
+            time.sleep(min(settle, 2.0))
+            res = session.driver.execute_script(_LOGIN_FILL_JS, email, password)
+        except Exception:  # noqa: BLE001
+            continue
+        if res == "submitted":
+            time.sleep(min(settle + 1.0, 3.0))
+            if _has_session_token(session):
+                if verbose:
+                    print(f"    [인증 능동크롤] UI 로그인 성공 ({email}) @ {url}")
+                return True
+    return False
+
+
+def authed_write_endpoints(
+    base_url: str,
+    email: str,
+    password: str,
+    scope_host: str | None = None,
+    max_pages: int = 12,
+    max_depth: int = 2,
+    settle: float = 1.5,
+    headless: bool = True,
+    verbose: bool = True,
+) -> list:
+    """인증 상태 **능동크롤** → 관측된 json_body 쓰기 엔드포인트를 InputPoint(json_body)로 반환.
+
+    익명 크롤은 로그인 뒤에만 되는 쓰기(장바구니 담기=POST /api/BasketItems 등, anon 은 401)를
+    못 밟아 그 쓰기 표면을 놓친다. **UI 로그인**(앱 자신의 로그인 폼 구동)으로 완전한 세션상태를
+    세우고, 그 상태로 크롤하면서 FormExerciser 로 쓰기 액션(add-to-…, save, post 류)을 발사하면
+    auth-gated 쓰기 XHR 이 드러난다. 그 엔드포인트를 프로파일 입력점에 합치면 탐지기가 구동된다.
+
+    범용(비과적합): 엔드포인트/셀렉터 하드코딩 없음 — 로그인은 범용 폼 셀렉터, 쓰기 액션은 라벨
+    의미(FormExerciser 쓰기 동사 + 파괴 veto). 발견 전용(판정은 탐지기의 결정론 게이트)."""
+    scope = (scope_host or urlsplit(base_url).hostname or "").lower()
+    from .form_exercise import FormExerciser
+    from .profile import InputPoint
+    try:
+        with BrowserSession(headless=headless) as session:
+            col = NetworkCollector(session, scope_host=scope)
+            try:
+                session.get(base_url)
+                time.sleep(min(settle, 2.0))
+            except Exception:  # noqa: BLE001
+                pass
+            if not _ui_login(session, base_url, scope, email, password, settle, verbose):
+                if verbose:
+                    print(f"    [인증 능동크롤] UI 로그인 실패 ({email}) — 생략")
+                return []
+            ex = FormExerciser(verbose=False)
+
+            def _after(profile: Any) -> None:
+                try:
+                    col.collect()
+                except Exception:  # noqa: BLE001
+                    pass
+                # 능동: 폼 제출 + (오버레이 제거 후) 쓰기 액션버튼 클릭 → 숨은 쓰기 XHR 발사
+                try:
+                    ex.exercise_current_page(session.driver, profile.url)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    ex.dismiss_overlays(session.driver)
+                    ex.exercise_action_buttons(session.driver, profile.url)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    time.sleep(min(settle, 2.0))
+                    col.collect()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            explorer = PageExplorer(
+                session, max_depth=max_depth, max_pages=max_pages,
+                keep_fragment=None, include_subdomains=False,
+                verbose=False, after_visit=_after,
+            )
+            explorer.crawl(base_url)
+            prof = col.snapshot()
+    except Exception as exc:  # noqa: BLE001 - 인증 능동크롤 실패가 스캔을 막지 않도록
+        if verbose:
+            print(f"    [인증 능동크롤] 실패: {str(exc)[:80]}")
+        return []
+
+    out: list = []
+    seen: set = set()
+    for ep in prof.json_post_endpoints():
+        body = ep.get("example_body") or {}
+        for fname in ep.get("fields", []):
+            key = (ep.get("path", ""), fname)
+            if key in seen:
+                continue
+            seen.add(key)
+            fval = body.get(fname)
+            out.append(InputPoint(
+                kind="json_body", method=ep.get("method", "POST"),
+                location=ep.get("path", ""), param=fname,
+                source=f"authed-crawl:{ep.get('method')} {ep.get('path')}",
+                vuln_hint=["sqli"],
+                example_value=(str(fval) if fval is not None else None),
+                body_example=body))
+    if verbose:
+        print(f"    [인증 능동크롤] 쓰기 엔드포인트 관측 → json_body 입력점 {len(out)}개")
+    return out

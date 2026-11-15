@@ -122,6 +122,32 @@ def test_sweep_no_match_no_finding():
     assert det.run(None, t) == []
 
 
+class _DeadProductJuice(_FakeJuice):
+    """특정 ProductId(=58)는 '삭제된 상품'이라 add 시 500. 유효 상품(1)만 작동."""
+    def _post_raw(self, url, raw, headers):
+        pids = self._ids(raw, "ProductId")
+        if pids and pids[-1] == 58:
+            return 500, None            # 죽은 상품 → 서버 오류
+        return super()._post_raw(url, raw, headers)
+
+
+def test_repair_dead_reference_then_confirm():
+    # 관측 본문이 죽은 상품(58)이어도 참조값 복구(→1)로 확정
+    det = _DeadProductJuice()
+    t = _target(); t.body_fields = {"ProductId": 58, "quantity": 1}
+    out = det.run(None, t)
+    assert len(out) == 1 and out[0].signal == "param-pollution-idor", out
+    assert t.body_fields["ProductId"] == 1       # 유효 값으로 복구됨
+
+
+def test_repair_fails_when_self_write_impossible():
+    # 어떤 참조값으로도 자기 쓰기가 안 되면(서버가 다 거부) 확정 불가 → 미탐(0-FP)
+    class _AllReject(_FakeJuice):
+        def _post_raw(self, url, raw, headers):
+            return 500, None
+    assert _AllReject().run(None, _target()) == []
+
+
 def test_no_finding_when_control_not_rejected():
     # 소유권 검사가 아예 없으면(피해자 단독도 수락) 이 '오염 우회'로 특정 못 함 → 미탐(0-FP)
     det = _FakeJuice(no_ownership_check=True)

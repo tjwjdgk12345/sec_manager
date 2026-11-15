@@ -37,6 +37,12 @@ _CONTENT_FIELD_RE = re.compile(
     re.IGNORECASE)
 
 
+# 추정적 owner 필드 주입용 관례명(범용) — 폼이 안 보내지만 서버가 신뢰할 수 있는 숨은 소유 필드.
+# 흔한 표기 변형만(과대제안, 리드백이 확정). _MAX_SPEC 로 비용 상한.
+_SPEC_OWNERS = ("UserId", "userId", "user_id", "ownerId", "owner", "AuthorId")
+_MAX_SPEC = 8
+
+
 def _is_owner_field(name: str) -> bool:
     return bool(_OWNER_RE.match(name or ""))
 
@@ -219,6 +225,43 @@ def build_body_idor_targets(profile: Any, base_url: str, auth_contexts: list[Any
                     break
             if len(seen) >= max_auto:
                 break
+
+        # 2b) 추정적 owner 필드 주입(과대제안): 폼이 안 보내는 '숨은 소유 파라미터'(서버는 신뢰)
+        #     대응 — 관측 본문에 owner 필드가 **없어도** 흔한 관례명(_SPEC_OWNERS)을 speculatively
+        #     추가해 위조 시도. 서버가 그 필드를 신뢰하면 리드백 귀속으로 확정, 무시하면 미탐(0-FP).
+        #     필드명은 범용 관례 클래스(이름 과적합 아님), 확정은 행위(리드백). 비용 상한 max_spec.
+        #     **리드백 소스(피해자 관측 GET)가 있을 때만** 추정 — 없으면 echo(0.6) 약확정으로
+        #     떨어져 FP 위험 → 0-FP 보존 위해 생략(추정은 확정 가능할 때만).
+        spec_n = 0
+        for ip in (profile.input_points if read_urls else []):
+            if spec_n >= _MAX_SPEC:
+                break
+            if ip.kind != "json_body" or (ip.method or "POST").upper() not in ("POST", "PUT", "PATCH"):
+                continue
+            body = dict(ip.body_example or {})
+            if any(_is_owner_field(k) for k in body):
+                continue                         # 관측 owner 이미 있음 → 2) 가 처리
+            mf = _first_text_field(body)
+            if not mf:
+                continue                         # 마커 실을 텍스트 필드 없음 → 확정 불가
+            for spec in _SPEC_OWNERS:
+                if any(k.lower() == spec.lower() for k in body):
+                    continue
+                k = (ip.location, "spec:" + spec)
+                if k in seen:
+                    continue
+                seen.add(k)
+                out.append(BodyIDORTarget(
+                    write_url=_abs(base_url, ip.location), owner_field=spec,
+                    attacker_id=a.owned_id, victim_id=b.owned_id,
+                    body_template=dict(body),    # 관측 본문 전체(spec 필드는 탐지기가 victim 으로 추가)
+                    method=(ip.method or "POST").upper(), mode="create",
+                    attacker_headers=a.headers, marker_field=mf,
+                    verify_url=None, verify_urls=read_urls, verify_headers=dict(b.headers or {}),
+                    read_owner_field=spec))
+                spec_n += 1
+                if spec_n >= _MAX_SPEC:
+                    break
 
     # 3) 자동(update, 객체참조): seed-then-forge 로 Forged Review 류 자율 발견.
     #    레코드 서브컬렉션을 정찰에서 짚어 B가 심고 A가 수정(쓰기는 탐지기). spec 으로 update

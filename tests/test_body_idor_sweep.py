@@ -115,6 +115,27 @@ def test_data_driven_owner_detection():
     assert t.verify_urls and "http://h/api/Things" in t.verify_urls
 
 
+def test_speculative_owner_injection_with_readback():
+    # 본문에 owner 필드가 '없어도'(comment/rating만) 리드백 소스가 있으면 추정 owner 타깃 생성
+    ip = _IP("json_body", "POST", "/api/Feedbacks", "comment", {"comment": "x", "rating": 1})
+    prof = _Prof([ip], [{"method": "GET", "path": "/api/Feedbacks"}])
+    tgts = build_body_idor_targets(prof, "http://h", [_Ctx("10"), _Ctx("20")])
+    spec = [t for t in tgts if t.owner_field in ("UserId", "userId", "user_id", "ownerId", "owner", "AuthorId")]
+    assert spec, "추정 owner 타깃 생성 실패"
+    t = spec[0]
+    assert t.mode == "create" and t.marker_field == "comment"
+    assert t.verify_urls and "http://h/api/Feedbacks" in t.verify_urls   # 리드백 스윕 배선
+
+
+def test_speculative_skipped_without_readback():
+    # 리드백 소스(관측 GET)가 없으면 추정 안 함(echo 0.6 FP 방지)
+    ip = _IP("json_body", "POST", "/api/x", "comment", {"comment": "x"})
+    prof = _Prof([ip], [])      # network.api_endpoints() == [] → sweep 없음
+    tgts = build_body_idor_targets(prof, "http://h", [_Ctx("10"), _Ctx("20")])
+    assert all(t.owner_field not in ("UserId", "userId", "user_id", "ownerId", "owner", "AuthorId")
+               for t in tgts)
+
+
 def test_victim_read_urls_filters():
     prof = _Prof([], [
         {"method": "GET", "path": "/api/Users"},
