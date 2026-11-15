@@ -176,6 +176,17 @@ def main() -> None:
     ap.add_argument("--idor-paths", help="IDOR 검사할 객체 엔드포인트 템플릿(쉼표구분), "
                     "예: '/rest/basket/{id}'. recon 이 못 찾은 것을 보강")
     ap.add_argument("--login-path", default="/rest/user/login", help="로그인 엔드포인트")
+    ap.add_argument("--crawl-login", help="로그인-게이트 앱 인증 크롤용 폼로그인 'LOGINURL,USER,PASS' "
+                    "(bWAPP 류 세션쿠키 MPA — 범용 셀렉터로 자동 로그인 후 보호 페이지까지 크롤)")
+    ap.add_argument("--form-accounts", help="IDOR용 폼(쿠키-세션) 로그인 계정 'LOGINURL|u1:p1,u2:p2' "
+                    "(bWAPP/Mutillidae 류 — JSON 로그인(--accounts) 대신 폼 POST로 세션쿠키 AuthContext)")
+    ap.add_argument("--login", help="자동감지 로그인 'u1:p1[,u2:p2]' — 로그인 URL/폼을 도구가 자동발견해 "
+                    "인증 크롤·탐지·IDOR 계정을 세팅(운영자는 자격증명만, --crawl-login/--form-accounts 불필요)")
+    ap.add_argument("--auto-enumerate", default=True, action=argparse.BooleanOptionalAction,
+                    help="드롭다운/select 네비(bWAPP 포털 류)를 자동 열거해 취약 페이지를 시드로 추가 "
+                    "[기본 ON, --login 과 함께]. --no-auto-enumerate 로 끔")
+    ap.add_argument("--seed-urls", help="크롤이 못 밟는 알려진 페이지를 시드로 추가(쉼표구분 URL). "
+                    "드롭다운 네비(bWAPP 류)·숨은 페이지의 주입면 표면화 — 탐지 측정용")
     ap.add_argument("--out", default="reports/full_report.md")
     ap.add_argument("--html", default="reports/full_report.html")
     ap.add_argument("--json", dest="json_out", default="reports/full_report.json",
@@ -231,9 +242,43 @@ def main() -> None:
         _active_crawl = args.exercise_forms or args.llm_crawl
         _spa_harvest = (False if (args.spa is False or not _active_crawl)
                         else True if args.spa is True else "auto")
+        _crawl_login = None
+        _auto_login_url = None               # --login 자동발견 결과(form-accounts 재사용)
+        _login_pairs = []                    # [(user, pass), ...] (--login)
+        _auto_seeds = []                     # 드롭다운 자동 열거로 발견한 시드 URL
+        _SCOPE_KW = ["sql injection", "injection", "cross-site scripting", "xss",
+                     "html injection", "insecure dor", "direct object", "idor"]
+        if args.login and not args.crawl_login:
+            # 자동감지: 운영자는 자격증명만. 로그인 URL/폼은 도구가 발견(로그인-게이트 앱 자동 인증).
+            from src.recon.authed_recon import auto_login, nav_option_targets
+            _login_pairs = [tuple(p.split(":", 1)) for p in args.login.split(",") if ":" in p]
+            if _login_pairs:
+                _u0, _p0 = _login_pairs[0][0].strip(), _login_pairs[0][1].strip()
+                with BrowserSession(headless=args.headless) as _ls:
+                    _ok, _auto_login_url = auto_login(_ls, origin, _u0, _p0, verbose=True)
+                    if _ok and _auto_login_url:
+                        _crawl_login = (_auto_login_url, _u0, _p0)
+                        # 드롭다운/select 네비 자동 열거(인증 세션 재사용) → 시드. 링크 아닌 네비 취약면.
+                        if args.auto_enumerate:
+                            _auto_seeds = nav_option_targets(_ls, origin, scope_keywords=_SCOPE_KW,
+                                                             verbose=True)
+                            if _auto_seeds:
+                                _est = len(_auto_seeds) * 0.4   # 대략 페이지당 ~0.4분(탐지 기준)
+                                print(f"    [비용추정] 드롭다운 자동발견 {len(_auto_seeds)}개 → 스캔 약 {_est:.0f}분 예상")
+                if not _ok:
+                    print("    (자동로그인 실패 — 익명 크롤로 진행)")
+        if args.crawl_login:
+            _parts = args.crawl_login.split(",")
+            if len(_parts) == 3:
+                _crawl_login = (_parts[0].strip(), _parts[1].strip(), _parts[2].strip())
+        _seed_urls = [u.strip() for u in args.seed_urls.split(",") if u.strip()] if args.seed_urls else None
+        if _auto_seeds:                      # 드롭다운 자동 시드 합류(수동 --seed-urls 와 병합)
+            _seed_urls = list(dict.fromkeys((_seed_urls or []) + _auto_seeds))
         _runner = ReconRunner(
             headless=args.headless, max_depth=1, max_pages=args.max_pages,
             keep_fragment=args.spa,            # None → explorer 가 시드 보고 자동 결정
+            login_creds=_crawl_login,
+            seed_urls=_seed_urls,
             exercise_forms=_active_crawl,
             form_advisor=advisor,
             surface_advisor=surface_advisor,
@@ -262,7 +307,31 @@ def main() -> None:
         # 2) 인증 컨텍스트 (IDOR용)
         auth = []
         _hr("[2/6] 인증 컨텍스트 (IDOR용)")
-        if args.accounts:
+        if args.login and _auto_login_url and _login_pairs:
+            # 자동감지 폼로그인(쿠키-세션) — 발견한 로그인 URL을 재사용해 IDOR 계정 세팅.
+            from src.recon.auth import form_login_http
+            for u, pw in _login_pairs:
+                ctx = form_login_http(_auto_login_url, u.strip(), pw.strip())
+                if ctx:
+                    auth.append(ctx)
+                    print(f"    폼로그인 OK(자동): {u.strip()} (owned_id={ctx.owned_id}, 쿠키세션)")
+                else:
+                    print(f"    폼로그인 실패: {u.strip()}")
+            stages.append({"name": "인증", "detail": f"자동폼계정 {len(auth)}개"})
+        elif args.form_accounts:
+            # 폼(쿠키-세션) 로그인 — bWAPP/Mutillidae 류 MPA. 'LOGINURL|u1:p1,u2:p2'
+            from src.recon.auth import form_login_http
+            _lurl, _, _pairs = args.form_accounts.partition("|")
+            for pair in _pairs.split(","):
+                u, _, pw = pair.partition(":")
+                ctx = form_login_http(_lurl.strip(), u.strip(), pw.strip())
+                if ctx:
+                    auth.append(ctx)
+                    print(f"    폼로그인 OK: {u.strip()} (owned_id={ctx.owned_id}, 쿠키세션)")
+                else:
+                    print(f"    폼로그인 실패: {u.strip()}")
+            stages.append({"name": "인증", "detail": f"폼계정 {len(auth)}개"})
+        elif args.accounts:
             for pair in args.accounts.split(","):
                 email, _, pw = pair.partition(":")
                 ctx = login_http(f"{origin}{args.login_path}", email.strip(), pw.strip())
@@ -369,6 +438,9 @@ def main() -> None:
             # LLM PoC(①닫기 제안·②테이블/컬럼 선별)를 SQLi finding 완성형 부착에 사용(기본 ON)
             poc_adv = LLMPoCAdvisor(model=args.model, verbose=True) if args.exploit else None
             with BrowserSession(headless=args.headless) as session:   # XSS 전문가용
+                if _crawl_login:   # 로그인-게이트 앱: 탐지 세션도 인증 → SQLi(쿠키)·XSS(브라우저)가
+                    from src.recon.authed_recon import form_login   # 보호 취약페이지에 도달(아니면 302)
+                    form_login(session, _crawl_login[0], _crawl_login[1], _crawl_login[2], verbose=True)
                 a_find = run_multiagent_scan(
                     profile, origin, model=args.model,
                     session=session, auth=auth, max_targets=args.guided_max,
@@ -388,6 +460,9 @@ def main() -> None:
             from src.llm.client import OllamaClient
             _hr("[3/6] 오케스트레이션 [하이브리드 멀티에이전트] — LLM 운전 + 결정론 측정/가드")
             with BrowserSession(headless=args.headless) as session:   # XSS 전문가용
+                if _crawl_login:
+                    from src.recon.authed_recon import form_login
+                    form_login(session, _crawl_login[0], _crawl_login[1], _crawl_login[2], verbose=True)
                 g_find, g_near, cres = run_guided(
                     profile, origin, OllamaClient(model=args.model),
                     session=session, auth=auth, max_targets=args.guided_max, verbose=True)

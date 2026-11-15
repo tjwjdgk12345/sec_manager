@@ -267,10 +267,14 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
                  and not _SQLI_SPECIAL.search(str(o.get("value")))]
         base_err = plain[0].get("db_error") if plain else None
         base_ms = plain[0].get("elapsed_ms", 0) if plain else 0
-        # 원자1: db_error 신규(강신호) — 기준(평범값)엔 없던 오류가 변형에서 새로
+        # 원자1: db_error 신규(강신호) — 기준(평범값)과 **다른** 오류가 변형에서 새로 나타남.
+        #   단순 '있음'이 아니라 '기준과 다름'으로 비교 → 페이지 텍스트의 ambient DB 단어
+        #   (예: 'sqlite' 가 힌트에 박힌 페이지)가 기준에도 매칭돼 생기는 사각을 없앤다.
+        #   (기준이 오류 없음이면 base_err=None → 어떤 오류든 신규 = 기존 동작, Juice 무영향.)
         for o in sink:
-            if o.get("db_error") and not base_err:
-                return "db_error", f"db_error={o['db_error']} (value={o.get('value')!r}, 기준엔 없음)"
+            e = o.get("db_error")
+            if e and e != base_err and _SQLI_SPECIAL.search(str(o.get("value", ""))):
+                return "db_error", f"db_error={e} (value={o.get('value')!r}, 기준={base_err})"
         # 원자2: 시간기반 — SLEEP(n) 지연이 baseline·SLEEP(0) 대조군보다 충분히 큼(마진 큼)
         hi = [o.get("elapsed_ms", 0) for o in sink if o.get("value")
               and re.search(r"sleep\(\s*[1-9]", str(o["value"]), re.I)]
@@ -606,6 +610,65 @@ def _evidence_card(vuln: str, sink: list) -> str:
     return "\n".join(facts) if facts else "(계산된 증거 없음)"
 
 
+def _reconfirm_time_delay(raw_reg: ToolRegistry, verbose: bool) -> bool:
+    """time-delay 결정론 재확인 — 단발 측정 노이즈 차단(0-FP).
+
+    SLEEP(0) 대조군과 SLEEP(5)를 **각각 반복** 측정해, 두 SLEEP(5) 모두 대조군보다 지연이
+    sleep 값에 비례(≥3.5s)해 **재현**될 때만 참. 네트워크/부하 스파이크는 한 번만 높아 기각된다.
+    bound sql_probe(value) 도구를 재호출(인증 쿠키는 도구에 이미 바인딩됨)."""
+    def ms(payload: str) -> int:
+        try:
+            r = raw_reg.call("sql_probe", {"value": payload})
+            return int(r.get("elapsed_ms", 0)) if isinstance(r, dict) and "error" not in r else 0
+        except Exception:  # noqa: BLE001
+            return 0
+    ctrl = [ms("1 AND SLEEP(0)"), ms("1' AND SLEEP(0)-- -")]
+    hi = [ms("1 AND SLEEP(5)"), ms("1' AND SLEEP(5)-- -")]
+    c = min([x for x in ctrl if x] or [0])
+    ok = all(h - c >= 3000 for h in hi) and min(hi) >= 3500   # 둘 다 재현 + 5s에 근접
+    if verbose and not ok:
+        print(f"    [time-delay 재확인 실패→기각] SLEEP(5) {hi}ms vs 대조 {c}ms (단발 노이즈)")
+    return ok
+
+
+def _reconfirm_boolean(raw_reg: ToolRegistry, verbose: bool) -> bool:
+    """boolean-diff 결정론 재확인 — 페이지 자연변동(drift/jitter)을 참/거짓 길이차로 오판하는 FP 차단.
+
+    같은 값(1)을 2회 보내 **jitter**(요청마다 변하는 폭 — 타임스탬프·카운터·토큰)를 재고, 참(1=1)·
+    거짓(1=2) 길이차가 jitter 를 **크게(×3, 최소 80) 넘고 2회 재현**될 때만 참. 단조증가/흔들리는
+    페이지는 참거짓차 ≈ jitter 라 기각된다. bound sql_probe(value) 재호출(쿠키 바인딩됨)."""
+    def ln(v: str) -> int:
+        try:
+            r = raw_reg.call("sql_probe", {"value": v})
+            return int(r.get("length", 0)) if isinstance(r, dict) and "error" not in r else 0
+        except Exception:  # noqa: BLE001
+            return 0
+    jitter = abs(ln("1") - ln("1"))
+    plain = ln("1")
+    t1, f1 = ln("1 AND 1=1"), ln("1 AND 1=2")
+    t2, f2 = ln("1 AND 1=1"), ln("1 AND 1=2")
+    d1, d2 = abs(t1 - f1), abs(t2 - f2)
+    # 진짜 SQL boolean: 참(AND 1=1)은 no-op → 평범값과 유사(평범≈참), 거짓만 달라짐. eval/계산/
+    # 템플릿 페이지는 식 전체를 변환해 평범≠참 → 기각. + 참거짓차가 jitter 를 크게 넘고 재현.
+    plain_true_ok = abs(plain - t1) <= max(50, jitter * 2)
+    ok = (plain_true_ok and min(d1, d2) > max(80, jitter * 3)
+          and abs(d1 - d2) <= max(40, jitter))
+    if verbose and not ok:
+        print(f"    [boolean 재확인 실패→기각] 평범={plain} 참={t1} 거짓={f1} (차 {d1}·{d2}, jitter {jitter}) "
+              f"→ {'평범≠참(변환/eval)' if not plain_true_ok else '변동/비재현'}")
+    return ok
+
+
+def _apply_atom(vuln: str, sink: list, raw_reg: ToolRegistry, verbose: bool) -> tuple[str, str]:
+    """_atom_check + 수치신호(time-delay·boolean) 결정론 재확인(노이즈/변동 백스톱). 실패 시 음성."""
+    sig, reason = _atom_check(vuln, sink)
+    if sig == "time-delay" and not _reconfirm_time_delay(raw_reg, verbose):
+        return "", ""        # 단발 SLEEP 노이즈 → 기각(재현 안 됨)
+    if sig == "boolean-diff" and not _reconfirm_boolean(raw_reg, verbose):
+        return "", ""        # 페이지 drift/jitter → 기각(참거짓차가 변동폭과 구분 안 됨)
+    return sig, reason
+
+
 def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                    llm_said: dict, verbose: bool) -> dict:
     """arm(_JUDGE_MODE) 별 최종 판정. 같은 sink → 다른 판정자. source 로 어떤 arm 인지 표기."""
@@ -614,7 +677,7 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
     # 완성해 떠먹여도(공개·own 가드 명시) 눈에 띄는 attacker≈victim 패턴을 못 꺾고 FP 냄(실측).
     # 반면 atom(결정론 교차비교+가드)은 같은 sink 로 0FP. → IDOR 판정은 모드 무관 atom 고정.
     if mode == "atom" or not sink or vuln == "idor":
-        sig, reason = _atom_check(vuln, sink)
+        sig, reason = _apply_atom(vuln, sink, raw_reg, verbose)
         return {"vulnerable": bool(sig), "signal": sig, "reason": reason, "source": "atom"}
     allowed = _ALLOWED_SIGNALS.get(vuln, [])
     if mode == "llm":                                    # 나이브: 7b conclude 그대로
@@ -627,7 +690,7 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
         # 코드(atom)가 확정 신호(executed/db_error/boolean-diff/time-delay)를 내면 그 '사실'을
         # 그대로 확정 — 수치 비교는 코드 몫(window 마커 HIT·기준엔 없던 신규 db_error 등은
         # 판단이 아니라 관측). 이렇게 해야 결정론 탐지기와 같은 신호·신뢰도 등급이 된다.
-        sig, reason = _atom_check(vuln, sink)
+        sig, reason = _apply_atom(vuln, sink, raw_reg, verbose)
         if sig:
             if verbose:
                 print(f"    [scaffold] atom 확정 신호 → 결정론 유지: {sig}")
@@ -635,6 +698,16 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
         # atom 음성(longtail): 증거카드 + N=3 자기일관성 투표로 LLM 이 1차 판정.
         card = _evidence_card(vuln, sink)
         v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
+        # time-delay·boolean 은 순수 수치신호 → LLM 투표로 확정 금지("수치비교는 코드"). 결정론
+        # 재확인(반복·재현)을 통과해야만 유지, 아니면 기각(노이즈/페이지변동 FP 차단).
+        if v.get("vulnerable") and v.get("signal") == "time-delay" \
+                and not _reconfirm_time_delay(raw_reg, verbose):
+            return {"vulnerable": False, "signal": "", "source": "llm-scaffold(time-reject)",
+                    "reason": "LLM 투표 time-delay → 결정론 재확인 실패(단발 노이즈) → 기각"}
+        if v.get("vulnerable") and v.get("signal") in ("boolean-diff", "boolean-based") \
+                and not _reconfirm_boolean(raw_reg, verbose):
+            return {"vulnerable": False, "signal": "", "source": "llm-scaffold(bool-reject)",
+                    "reason": "LLM 투표 boolean → 결정론 재확인 실패(페이지 변동/eval) → 기각"}
         return {"vulnerable": v["vulnerable"], "signal": v["signal"],
                 "reason": v["reason"], "source": "llm-scaffold"}
     if mode == "llm_hybrid":                             # 자기일관성 + 적대검증(정성신호에만)
@@ -1465,9 +1538,17 @@ def _winning_payload(sink: list) -> str | None:
     return None
 
 
-def _probe_sqli(t: Any, values: list) -> list:
+def _session_cookies(session: Any) -> dict:
+    """탐지 브라우저 세션의 쿠키(로그인-게이트 앱에서 SQLi 프로브가 보호 페이지에 도달하도록)."""
+    try:
+        return {c["name"]: c["value"] for c in session.driver.get_cookies()} if session else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _probe_sqli(t: Any, values: list, cookies: dict | None = None) -> list:
     """대상 t 에 주어진 값들을 sql_probe 로 쏴 관측 sink 생성(교차전파 결정론 재검사용)."""
-    reg = build_sqli_tools(target=t)
+    reg = build_sqli_tools(target=t, cookies=cookies)
     sink: list = []
     for v in values:
         try:
@@ -1491,13 +1572,14 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
     """
     out: list[Finding] = []
     negatives: list = []
+    ck = _session_cookies(session)   # 인증 세션 쿠키(로그인-게이트 앱 보호 페이지 도달용)
 
     # 1) 완결성 — 전 엔드포인트 탐지기(결정론)
     for _s, ip, t in sqli_q:
         if verbose:
             print(f"\n=== [SQLi {ip.location} param={t.param} ({t.kind})] ===")
         if _SCAFFOLD_ONLY and _JUDGE_MODE != "atom":   # 탐지기 스킵 → scaffold 1차 판정
-            raw_sc = build_sqli_tools(target=t)
+            raw_sc = build_sqli_tools(target=t, cookies=ck)
             jv = _llm_rejudge_positive("sqli", raw_sc, model, verbose, default_on_empty=False)
             if jv.get("vulnerable"):
                 if verbose:
@@ -1518,7 +1600,7 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
         if det:
             keep = True
             if _JUDGE_POSITIVES and _JUDGE_MODE != "atom":   # 연구: 양성도 LLM 재판정
-                raw_pos = build_sqli_tools(target=t)
+                raw_pos = build_sqli_tools(target=t, cookies=ck)
                 jv = _llm_rejudge_positive("sqli", raw_pos, model, verbose)
                 keep = bool(jv.get("vulnerable"))
                 if verbose:
@@ -1550,7 +1632,7 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
         if verbose:
             print(f"\n=== [SQLi 클러스터 {fam}] DIG 대표={rep_ip.location} "
                   f"(siblings {len(members) - 1}) ===")
-        raw = build_sqli_tools(target=rep_t)
+        raw = build_sqli_tools(target=rep_t, cookies=ck)
         goal = f"주입 지점 {rep_t.url} [{rep_t.param}] 이 SQL Injection 에 취약한지 판정하라."
         v = _dig_expert("sqli", raw, prompt, goal, model, 8, verbose, seed=True)
         if v["vulnerable"]:
@@ -1566,7 +1648,7 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
             if verbose:
                 print(f"    ↻ 교차전파 payload={wp!r} → siblings {len(members) - 1}")
             for sib_ip, sib_t in members[1:]:
-                sig, reason = _atom_check("sqli", _probe_sqli(sib_t, ["1", wp]))
+                sig, reason = _atom_check("sqli", _probe_sqli(sib_t, ["1", wp], cookies=ck))
                 if sig:
                     if verbose:
                         print(f"      ↻ {sib_ip.location}: 취약 ({sig})")

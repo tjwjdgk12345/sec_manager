@@ -189,13 +189,19 @@ def build_web_profile(
         src = f"page:{fm.get('page','')} form#{fm.get('id') or '-'}"
 
         # 값을 담는 필드 전체로 urlencoded 본문 틀을 구성(주입 시 나머지 필드 정상값 유지).
+        # submit/image 버튼은 **value 와 함께 포함** — 쿼리라우팅 PHP MPA(Mutillidae·bWAPP 류)는
+        # 핸들러가 isset($_POST['...submit-button']) 로 게이트해, 버튼이 본문에 없으면 취약 코드가
+        # 아예 실행 안 된다(폼기반 SQLi/XSS 통째 미탐). reset/일반 button/file 은 제외(비제출/특수).
         body_example: dict[str, str] = {}
         for i in fm.get("inputs", []):
             name = i.get("name")
             itype = (i.get("type") or "").lower()
-            if not name or itype in ("submit", "button", "reset", "image", "file"):
+            if not name or itype in ("reset", "button", "file"):
                 continue
-            body_example[name] = _benign_form_value(name, itype, i.get("value"))
+            if itype in ("submit", "image"):
+                body_example[name] = i.get("value") or "submit"   # 핸들러 게이트 통과용
+            else:
+                body_example[name] = _benign_form_value(name, itype, i.get("value"))
 
         # GET 폼 '제출형 URL': 페이지 라우팅(?page=X) + 모든 필드(제출버튼 포함) benign 값.
         # query 입력점 source 에 실어, 타깃 구성이 '깨끗한 baseline'(형제 필드 유효)을 만들게 한다.
@@ -397,6 +403,8 @@ class ReconRunner:
         keep_fragment: bool | None = False,
         include_subdomains: bool = False,
         login: LoginConfig | None = None,
+        login_creds: tuple | None = None,
+        seed_urls: list[str] | None = None,
         exercise_forms: bool = False,
         form_advisor: Any = None,
         analyze_js: bool = True,
@@ -411,6 +419,11 @@ class ReconRunner:
         self.keep_fragment = keep_fragment
         self.include_subdomains = include_subdomains
         self.login = login
+        # 범용 폼 로그인 자격(login_url, user, pass) — 로그인-게이트 앱(bWAPP 류)의 인증 크롤용.
+        # LoginConfig(명시 셀렉터)와 달리 범용 셀렉터로 자동 로그인(authed_recon.form_login).
+        self.login_creds = login_creds
+        # 운영자 시드 URL — 드롭다운/링크없는 네비로 크롤이 못 밟는 알려진 페이지 보강.
+        self.seed_urls = seed_urls or []
         # 능동 크롤: 로그인/검색 폼을 테스트값으로 제출해 숨은 쓰기 API(POST/JSON) 유발.
         # 인가된 대상에만 사용 (기본 off). FormExerciser 의 안전 게이트가 적용된다.
         self.exercise_forms = exercise_forms
@@ -442,6 +455,11 @@ class ReconRunner:
                 session.login_form(**self.login.as_login_kwargs())
                 if self.login.success_selector:
                     session.wait_for(self.login.success_selector, timeout=10)
+            # 범용 폼 로그인(로그인-게이트 MPA) — 범용 셀렉터로 자동 로그인 후 인증 상태로 크롤.
+            elif self.login_creds:
+                from .authed_recon import form_login
+                form_login(session, self.login_creds[0], self.login_creds[1],
+                           self.login_creds[2], verbose=self.verbose)
 
             collector = NetworkCollector(session, scope_host=scope)
             exerciser = (FormExerciser(advisor=self.form_advisor, verbose=self.verbose)
@@ -528,6 +546,10 @@ class ReconRunner:
             # LLM 내비 자문: 제안 라우트를 방문+폼 제출해 숨은 쓰기 API 유발(네트워크 스냅샷 전)
             if self.nav_advisor is not None:
                 self._nav_visit(session, collector, exerciser, crawl, target_url)
+            # 운영자 시드 URL(드롭다운 네비 등으로 크롤이 못 밟는 취약 페이지) 방문 → 입력점 표면화.
+            # 범용: 어떤 앱이든 '발견이 어려운 알려진 페이지'를 시드로 보강(탐지 측정용).
+            if self.seed_urls:
+                self._visit_urls(session, collector, exerciser, crawl, self.seed_urls)
             network = collector.snapshot()
             js_texts = None
             if self.analyze_js:
@@ -597,6 +619,38 @@ class ReconRunner:
                 crawl.pages[url] = PageProfile(url=url, final_url=url, title="", depth=1)
             if self.verbose:
                 print(f"[내비자문] 방문+제출: {url}")
+
+    def _visit_urls(self, session: Any, collector: Any, exerciser: Any,
+                    crawl: CrawlResult, urls: list[str]) -> None:
+        """운영자 시드 URL(크롤이 못 밟는 알려진 페이지)을 방문 → 폼 제출·네트워크 수집 → 페이지 등록.
+
+        쿼리 파라미터가 있으면 param_names/values 로 보존해 build_web_profile 이 query 입력점으로
+        올린다(쿼리 기반 취약 페이지의 주입면 표면화). 범용 — 앱별 로직 없음."""
+        import time
+        from ..core.urls import query_pairs
+        for url in urls:
+            try:
+                session.driver.get(url)
+                time.sleep(0.8)
+            except Exception:  # noqa: BLE001
+                continue
+            if exerciser is not None:
+                try:
+                    exerciser.exercise_current_page(session.driver, url)
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                collector.collect()
+            except Exception:  # noqa: BLE001
+                pass
+            qp = query_pairs(url)
+            if url not in crawl.pages:
+                crawl.pages[url] = PageProfile(
+                    url=url, final_url=url, title="", depth=1,
+                    param_names=[k for k, _ in qp],
+                    param_values={k: v for k, v in qp})
+            if self.verbose:
+                print(f"[시드방문] {url}")
 
     @staticmethod
     def _add_spa_routes(crawl: CrawlResult, routes: list[str]) -> None:

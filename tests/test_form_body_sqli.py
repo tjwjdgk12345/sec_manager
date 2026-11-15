@@ -72,10 +72,11 @@ def test_profile_emits_form_body_for_post_form():
     prof = _profile_with_post_form()
     fb = [ip for ip in prof.input_points if ip.kind == "form_body"]
     names = {ip.param for ip in fb}
-    assert names == {"username", "password"}, names  # submit 제외, 값 필드만
-    # 본문 틀에 형제 필드가 모두 담겨야(주입 시 정상값 유지)
+    assert names == {"username", "password"}, names  # 주입 대상은 값 필드만(submit은 타깃 아님)
+    # 본문 틀엔 형제 필드 + **submit 버튼**(핸들러 게이트 통과용)이 담겨야. go(submit)=value.
     for ip in fb:
-        assert set((ip.body_example or {})) == {"username", "password"}, ip.body_example
+        assert set((ip.body_example or {})) == {"username", "password", "go"}, ip.body_example
+        assert (ip.body_example or {}).get("go") == "submit"   # 버튼 value(없으면 'submit')
         assert ip.vuln_hint == ["sqli"], ip.vuln_hint
 
 

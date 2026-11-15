@@ -208,14 +208,18 @@ function setVal(el, v) {
   el.dispatchEvent(new Event('input', {bubbles: true}));
   el.dispatchEvent(new Event('change', {bubbles: true}));
 }
-var ef = document.querySelector('input[type=email],input[name*=email i],input[id*=email i],input[name*=user i]');
+var ef = document.querySelector(
+  'input[type=email],input[name*=email i],input[id*=email i],input[name*=user i],'
+  + 'input[name=login],input[name*=login i],input[id*=user i],input[id*=login i]');
 var pf = document.querySelector('input[type=password]');
 if (!ef || !pf) return 'no-fields';
-setVal(ef, email); setVal(pf, pw);
-var btn = document.querySelector('button[type=submit],button[id*=login i]') ||
+setVal(ef, email); setVal(pw ? pf : pf, pw);
+// 제출: type=submit 버튼/입력, login 라벨 버튼, 또는 폼 .submit() 폴백(버튼 없는 폼 대응)
+var btn = document.querySelector('button[type=submit],input[type=submit],button[id*=login i]') ||
   Array.from(document.querySelectorAll('button')).find(function(b){
     return /log ?in|sign ?in/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')); });
 if (btn) { btn.click(); return 'submitted'; }
+if (pf.form) { pf.form.submit(); return 'submitted'; }
 return 'no-button';
 """
 
@@ -228,6 +232,38 @@ def _has_session_token(session: Any) -> bool:
             "var v=window.localStorage.getItem(ks[i])||window.sessionStorage.getItem(ks[i]);"
             "if(v&&v.length>20)return true;}return false;", list(_TOKEN_KEYS)))
     except Exception:  # noqa: BLE001
+        return False
+
+
+def form_login(session: Any, login_url: str, user: str, password: str,
+               settle: float = 1.2, verbose: bool = True) -> bool:
+    """범용 폼 로그인 — 주어진 로그인 URL로 가서 login/user/email + password 필드를 채워 제출.
+
+    로그인-게이트 앱(bWAPP/Mutillidae 류 세션쿠키 MPA, 또는 토큰 SPA)의 **인증 크롤**용 —
+    세션이 서면 이후 크롤이 보호 페이지(취약 페이지)를 밟는다. 범용 셀렉터만 사용(앱별 하드코딩
+    없음). 성공 가늠 = 쿠키/토큰 생성 또는 로그인 페이지 이탈. 실패 시 False(익명 크롤 진행)."""
+    try:
+        session.get(login_url)
+        time.sleep(min(settle, 2.0))
+        res = session.driver.execute_script(_LOGIN_FILL_JS, user, password)
+        if res != "submitted":
+            if verbose:
+                print(f"    [폼로그인] 폼 미발견({res}) @ {login_url}")
+            return False
+        time.sleep(min(settle + 1.0, 3.0))
+        landed = session.driver.current_url or ""
+        has_cookie = False
+        try:
+            has_cookie = len(session.driver.get_cookies()) > 0
+        except Exception:  # noqa: BLE001
+            pass
+        ok = _has_session_token(session) or has_cookie or (login_url.split("?")[0] not in landed)
+        if verbose:
+            print(f"    [폼로그인] {'성공' if ok else '세션 미확인'} ({user}) @ {login_url}")
+        return bool(ok)
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [폼로그인] 예외: {str(exc)[:60]}")
         return False
 
 
@@ -394,6 +430,133 @@ def _llm_route_params(routes: list[str], model: str, verbose: bool = False) -> l
         if verbose:
             print(f"    [라우트 반사·LLM 실패→워드리스트] {str(exc)[:60]}")
         return []
+
+
+def nav_option_targets(session: Any, base_url: str, scope_keywords: list | None = None,
+                       max_targets: int = 80, settle: float = 0.4,
+                       verbose: bool = True) -> list[str]:
+    """드롭다운/`<select>` 네비(옵션→페이지)를 **자동 열거** → 각 옵션의 대상 페이지 절대 URL 리스트.
+
+    링크(`<a href>`)가 아니라 select 로 페이지를 고르는 앱(bWAPP 포털 `<select name="bug">` 류)의
+    취약 페이지를 자동 발견한다. 폼(action·method·히든필드)을 파싱하고 각 옵션 값으로 **폼 제출** →
+    리다이렉트 랜딩 URL을 수집. 브라우저 쿠키를 requests 에 실어 빠르게. 범용(앱별 하드코딩 없음).
+
+    scope_keywords: 옵션 라벨에 이 키워드가 있는 것만(in-scope 우선 — SQLi/XSS/IDOR 라벨). 비용 상한."""
+    import re as _re
+    import requests
+    from urllib.parse import urljoin
+    scope = (urlsplit(base_url).hostname or "").lower()
+    try:
+        session.get(base_url)
+        time.sleep(min(settle + 0.8, 2.0))
+        html = session.driver.page_source or ""
+        cookies = {c["name"]: c["value"] for c in session.driver.get_cookies()}
+        cur = session.driver.current_url or base_url
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[str] = []
+    seen: set = set()
+    for fm in _re.finditer(r"<form\b[^>]*>.*?</form>", html, _re.S | _re.I):
+        block = fm.group(0)
+        selm = _re.search(r"<select\b[^>]*name=['\"]([^'\"]+)['\"][^>]*>(.*?)</select>",
+                          block, _re.S | _re.I)
+        if not selm:
+            continue
+        sel_name, opts_html = selm.group(1), selm.group(2)
+        options = _re.findall(r"<option\b[^>]*value=['\"]([^'\"]*)['\"][^>]*>([^<]*)</option>",
+                              opts_html, _re.I)
+        if len(options) < 3:            # nav dropdown 이 아님(작은 select)
+            continue
+        head = _re.search(r"<form\b[^>]*>", block).group(0)
+        am = _re.search(r"action=['\"]([^'\"]*)['\"]", head)
+        mm = _re.search(r"method=['\"]([^'\"]*)['\"]", head)
+        action_url = urljoin(cur, am.group(1)) if am and am.group(1) else cur
+        method = (mm.group(1).upper() if mm else "GET")
+        base_fields: dict = {}          # 폼의 히든/서브밋 필드(제출에 필요할 수 있음)
+        for inm in _re.finditer(r"<(?:input|button)\b[^>]*>", block, _re.I):
+            tg = inm.group(0)
+            nm = _re.search(r"name=['\"]([^'\"]+)['\"]", tg)
+            vv = _re.search(r"value=['\"]([^'\"]*)['\"]", tg)
+            if nm and nm.group(1) != sel_name:
+                base_fields[nm.group(1)] = vv.group(1) if vv else "submit"
+        n = 0
+        for val, label in options:
+            label = label.strip()
+            if not val or val in ("0", "") or label.startswith("/") or "---" in label:
+                continue
+            if scope_keywords and not any(k in label.lower() for k in scope_keywords):
+                continue
+            data = {**base_fields, sel_name: val}
+            try:
+                if method == "POST":
+                    r = requests.post(action_url, data=data, cookies=cookies,
+                                      allow_redirects=False, timeout=10)
+                else:
+                    r = requests.get(action_url, params=data, cookies=cookies,
+                                     allow_redirects=False, timeout=10)
+                loc = r.headers.get("Location")
+                landed = urljoin(action_url, loc) if loc else (action_url if r.status_code == 200 else None)
+            except Exception:  # noqa: BLE001
+                continue
+            if not landed or (urlsplit(landed).hostname or "").lower() != scope:
+                continue
+            key = urlsplit(landed)._replace(query="", fragment="").geturl()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(landed)
+            n += 1
+            if n >= max_targets or len(out) >= max_targets:
+                break
+        if len(out) >= max_targets:
+            break
+    if verbose:
+        print(f"    [드롭다운 열거] select 네비에서 대상 페이지 {len(out)}개 자동 발견")
+    return out
+
+
+def auto_login(session: Any, base_url: str, user: str, password: str,
+               settle: float = 1.2, verbose: bool = True) -> tuple[bool, str | None]:
+    """로그인 URL/폼을 **자동 발견**해 폼 로그인(운영자는 자격증명만 제공).
+
+    발견 순서(범용): ① base 페이지에 이미 password 필드가 있나 ② 페이지의 login/signin 링크
+    ③ 앱이 선언한 SPA 라우트 중 login ④ 흔한 로그인 경로 폴백. 각 후보에 form_login 시도.
+    성공 시 (True, login_url) — 호출측이 그 URL을 크롤/탐지/계정 인증에 재사용한다.
+    로그인-게이트 앱(bWAPP/Mutillidae/워드프레스 류)에서 `--crawl-login`의 URL 지정을 없앤다."""
+    root = base_url.rstrip("/")
+    scope = (urlsplit(base_url).hostname or "").lower()
+    candidates: list[str] = []
+    try:
+        session.get(base_url)
+        time.sleep(min(settle, 2.0))
+        if session.driver.execute_script(
+                "return !!document.querySelector('input[type=password]')"):
+            candidates.append(session.driver.current_url)   # base 자체가 로그인 페이지
+        links = session.driver.execute_script(
+            "return Array.from(document.querySelectorAll('a[href]')).map(function(a){return a.href;})"
+            ".filter(function(h){return /log ?in|sign ?in|auth|account/i.test(h);});") or []
+        candidates += [h for h in links if (urlsplit(h).hostname or "").lower() == scope][:4]
+        for r in _declared_routes(session, base_url, scope, limit=80):
+            if "login" in r.lower() or "signin" in r.lower():
+                candidates.append(f"{root}/#{r if r.startswith('/') else '/' + r}")
+    except Exception:  # noqa: BLE001
+        pass
+    # 흔한 로그인 경로 폴백(앱별 하드코딩이 아니라 '웹 관례 경로' — 과대시도, 실패는 무해)
+    candidates += [f"{root}/login", f"{root}/login.php", f"{root}/index.php?page=login.php",
+                   f"{root}/#/login", f"{root}/users/sign_in", f"{root}/signin",
+                   f"{root}/wp-login.php", f"{root}/account/login", f"{root}/auth/login"]
+    seen: set = set()
+    for url in candidates:
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        if form_login(session, url, user, password, settle, verbose=False):
+            if verbose:
+                print(f"    [자동로그인] 로그인 폼 자동발견·성공 ({user}) @ {url}")
+            return True, url
+    if verbose:
+        print(f"    [자동로그인] 로그인 폼 못 찾음 ({user}) — 익명 진행")
+    return False, None
 
 
 def reflected_route_inputs(

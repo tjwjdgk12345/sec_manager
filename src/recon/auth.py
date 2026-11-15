@@ -90,6 +90,71 @@ def login_http(
     )
 
 
+import re as _re
+
+
+def _form_fields(html: str) -> dict:
+    """로그인 폼의 input/button 필드(name→value) 추출 — 히든/서브밋 보존용(범용 폼 POST)."""
+    out: dict = {}
+    for m in _re.finditer(r"<(?:input|button)\b[^>]*>", html or "", _re.I):
+        tag = m.group(0)
+        nm = _re.search(r'name\s*=\s*["\']([^"\']+)["\']', tag, _re.I)
+        if not nm:
+            continue
+        val = _re.search(r'value\s*=\s*["\']([^"\']*)["\']', tag, _re.I)
+        out[nm.group(1)] = val.group(1) if val else ""
+    return out
+
+
+def form_login_http(
+    login_url: str,
+    user: str,
+    password: str,
+    timeout: float = 10.0,
+    id_cookie_keys: tuple[str, ...] = ("uid", "id", "userid", "user_id", "userId"),
+) -> AuthContext | None:
+    """폼(application/x-www-form-urlencoded) 로그인 → **세션쿠키 기반** AuthContext.
+
+    로그인 페이지의 폼 필드(히든·서브밋 포함)를 그대로 보존하고 user/pass 류 필드만 채워 POST,
+    세션 쿠키를 얻는다(bWAPP/Mutillidae 류 쿠키-세션 MPA). owned_id 는 흔한 id 쿠키(uid 등)에서.
+    IDOR 탐지기들은 headers(Cookie) 로 각 계정 세션을 싣는다. 범용(앱별 하드코딩 없음). 실패 시 None."""
+    s = requests.Session()
+    try:
+        pg = s.get(login_url, timeout=timeout).text
+    except Exception:  # noqa: BLE001
+        pg = ""
+    fields = _form_fields(pg)
+    # user/pass 류 필드 채우기(없으면 관례명 추가)
+    uset = pset = False
+    for k in list(fields):
+        kl = k.lower()
+        if not pset and ("pass" in kl or "pwd" in kl):
+            fields[k] = password; pset = True
+        elif not uset and ("user" in kl or "email" in kl or kl == "login" or "name" in kl):
+            fields[k] = user; uset = True
+    if not uset:
+        fields.setdefault("username", user); fields["username"] = user
+    if not pset:
+        fields.setdefault("password", password); fields["password"] = password
+    try:
+        s.post(login_url, data=fields, timeout=timeout, allow_redirects=True)
+    except Exception:  # noqa: BLE001
+        return None
+    jar = {c.name: c.value for c in s.cookies}
+    if not jar:
+        return None
+    owned = next((jar[k] for k in id_cookie_keys if k in jar and jar[k]), "")
+    cookie_hdr = "; ".join(f"{k}={v}" for k, v in jar.items())
+    sid = jar.get("PHPSESSID") or next((v for k, v in jar.items() if "sess" in k.lower()), "")
+    return AuthContext(
+        email=user,
+        token=str(sid or cookie_hdr),
+        owned_id=str(owned or ""),
+        headers={"Cookie": cookie_hdr},
+        raw=jar,
+    )
+
+
 def build_idor_target(
     url_template: str, attacker: AuthContext, victim: AuthContext, param: str = "id"
 ) -> IDORTarget:

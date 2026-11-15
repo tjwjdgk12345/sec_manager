@@ -40,7 +40,7 @@ def _url_with_param(url: str, param: str, value: str) -> str:
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
 
 
-def _sqli_request(target: Any, value: str):
+def _sqli_request(target: Any, value: str, cookies: dict | None = None):
     """바인딩된 타깃의 kind 에 맞게 값을 주입해 요청. query/json_body 지원.
 
     LLM 은 '무슨 값'만 정하고 '어디에(어느 URL/param, 쿼리냐 본문이냐)'는 코드가 고정 —
@@ -48,19 +48,20 @@ def _sqli_request(target: Any, value: str):
     """
     kind = getattr(target, "kind", "query") or "query"
     method = (getattr(target, "method", "GET") or "GET").upper()
+    ck = cookies or None   # 로그인-게이트 앱(bWAPP 류): 세션 쿠키 없으면 302 → 취약페이지 미도달
     if kind == "json_body":
         body = dict(getattr(target, "body_template", None) or {})
         body[target.param] = value
         return requests.request(method if method != "GET" else "POST",
-                                target.url, json=body, timeout=10)
+                                target.url, json=body, cookies=ck, timeout=10)
     if kind in ("form_body", "form"):
         # urlencoded POST 본문 주입(나머지 필드는 틀 유지) — GET 로 보내면 폼 핸들러 미도달
         body = dict(getattr(target, "body_template", None) or {})
         body[target.param] = value
         return requests.request(method if method != "GET" else "POST",
-                                target.url, data=body, timeout=10)
+                                target.url, data=body, cookies=ck, timeout=10)
     # 기본: 쿼리 파라미터(GET)
-    return requests.get(_url_with_param(target.url, target.param, value), timeout=10)
+    return requests.get(_url_with_param(target.url, target.param, value), cookies=ck, timeout=10)
 
 
 def _observe(r, value: str) -> dict[str, Any]:
@@ -154,12 +155,13 @@ def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
 
 # --- SQLi 전문가 도구 -------------------------------------------------------
 
-def build_sqli_tools(target: Any = None) -> ToolRegistry:
+def build_sqli_tools(target: Any = None, cookies: dict | None = None) -> ToolRegistry:
     """SQLi 관측 도구.
 
     target 을 주면 **그 타깃에 바인딩**된 sql_probe(value) 를 노출한다 — URL/param/kind
     (쿼리냐 json_body 냐)는 코드가 고정하고 LLM 은 값만 정한다(브리틀 결합 제거,
     본문 주입도 자동). target 이 없으면 기존 sql_probe(url, param, value) 로 동작.
+    cookies: 인증 세션 쿠키(로그인-게이트 앱에서 취약 페이지 도달용 — 없으면 302 리다이렉트).
     """
     reg = ToolRegistry()
 
@@ -185,7 +187,7 @@ def build_sqli_tools(target: Any = None) -> ToolRegistry:
         def sql_probe(value: str) -> dict[str, Any]:
             t0 = time.monotonic()
             try:
-                r = _sqli_request(target, value)
+                r = _sqli_request(target, value, cookies)
             except Exception as exc:  # noqa: BLE001
                 return {"error": str(exc)[:160]}
             out = _observe(r, value)
@@ -216,7 +218,7 @@ def build_sqli_tools(target: Any = None) -> ToolRegistry:
         full = _url_with_param(url, param, value)
         t0 = time.monotonic()
         try:
-            r = requests.get(full, timeout=10)
+            r = requests.get(full, cookies=cookies or None, timeout=10)
         except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)[:160]}
         out = _observe(r, value)
