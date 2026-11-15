@@ -19,7 +19,7 @@ import requests
 from ..core.finding import VULN_XSS, Evidence, Finding
 from .base import Detector
 from . import xss_oracle
-from .xss_oracle import make_probe, observe_urls
+from .xss_oracle import build_probe_stored, observe_urls
 
 
 @dataclass
@@ -97,7 +97,8 @@ class StoredXSSDetector(Detector):
                         cookies=cookies, headers=auth_headers, timeout=self.timeout)
 
     def run(self, session, target: StoredXSSTarget) -> list[Finding]:  # type: ignore[override]
-        probe = make_probe()
+        # 저장형 전용 프로브: 본문 컨텍스트 + 단일따옴표 없는 벡터(인젝터블 저장 백엔드 호환).
+        probe = build_probe_stored()
 
         # 1) 쓰기: 페이로드 저장
         try:

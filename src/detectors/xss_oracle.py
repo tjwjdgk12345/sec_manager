@@ -64,6 +64,34 @@ def _exec_vectors(tag: str, prop: str) -> str:
     )
 
 
+def _exec_vectors_quotefree(tag: str, prop: str) -> str:
+    """_exec_vectors 와 같되 **단일따옴표(') 미사용** — 속성은 ", JS 문자열은 백틱.
+
+    저장형 XSS 의 쓰기 백엔드가 인젝터블(비파라미터 INSERT)이면 페이로드의 `'` 가 INSERT 를
+    깨뜨려 **저장 자체가 실패**(→ 미탐). 실행에는 `'` 가 불필요하므로 제거해 저장 호환성을 올린다
+    (실측: Mutillidae 블로그는 ' 한 글자에 저장 실패, "·백틱은 저장됨)."""
+    return (
+        f"<{tag}></{tag}>"
+        f'<img src=x onerror="window.{prop}=`HIT`">'
+        f'<svg onload="window.{prop}=`HIT`">'
+        f'<input autofocus onfocus="window.{prop}=`HIT`">'
+        f"<script>window.{prop}=`HIT`</script>"
+    )
+
+
+def build_probe_stored() -> XssProbe:
+    """저장형 XSS 전용 프로브 — **본문 컨텍스트**(탈출 접두 없음) + **단일따옴표 없는** 실행 벡터.
+
+    저장 콘텐츠(블로그/댓글/후기/제품필드)는 대개 HTML 본문에 렌더되므로 속성 탈출 접두(`"'>`)가
+    불필요하고, 그 접두의 `'` 와 벡터의 `'` 는 인젝터블 저장 백엔드의 INSERT 를 깨 저장을 막는다.
+    접두 제거 + 따옴표프리 벡터로 '저장이 실제로 일어나고 본문에서 실행'되게 한다(확정은 오라클)."""
+    marker = "xss" + uuid.uuid4().hex[:8]
+    tag = "xp" + marker
+    exec_prop = "__" + marker
+    payload = _exec_vectors_quotefree(tag, exec_prop)
+    return XssProbe(marker=marker, tag=tag, exec_prop=exec_prop, payload=payload)
+
+
 def build_probe(prefix: str = "\"'>") -> XssProbe:
     """컨텍스트 탈출 접두(prefix) + 다중 실행 벡터로 프로브 1개 생성.
 
@@ -96,8 +124,23 @@ def make_probe_battery() -> list[XssProbe]:
     return [build_probe(p) for p in _BATTERY_PREFIXES]
 
 
+def _dismiss_alerts(driver, limit: int = 25) -> None:
+    """떠 있는 JS 다이얼로그(alert/confirm/prompt)를 모두 해제.
+
+    타깃 페이지에 **남의 alert 기반 XSS** 가 저장돼 있으면 로드 시 다이얼로그가 뜨고,
+    그러면 이후 모든 관측(execute_script/page_source)이 UnexpectedAlert 로 막혀 우리
+    (window 마커) 탐지가 멀어버린다. 세션 캡(unhandledPromptBehavior=dismiss)에 더해
+    관측 직전 명시적으로 비워 견고성을 확보(범용 — 우리 프로브는 다이얼로그 안 씀)."""
+    for _ in range(limit):
+        try:
+            driver.switch_to.alert.dismiss()
+        except Exception:  # noqa: BLE001 - 더 이상 다이얼로그 없음(정상 종료)
+            return
+
+
 def observe(driver, probe: XssProbe, span: int = 80) -> OracleResult:
     """지금 로드돼 있는 페이지에서 probe 의 파싱/실행 여부를 판정(이동은 하지 않음)."""
+    _dismiss_alerts(driver)          # 남의 alert XSS 가 관측을 막지 않도록 먼저 비움
     try:
         parsed = driver.execute_script(
             f"return document.getElementsByTagName('{probe.tag}').length;") or 0
@@ -134,10 +177,15 @@ def drive_and_observe(driver, url: str, probe: XssProbe, settle: float = 0.6,
     """
     if _is_spa_route(url):
         return _drive_spa_route(driver, url, probe, settle, spa_settle, spa_polls)
+    _dismiss_alerts(driver)          # 이전 페이지의 다이얼로그가 get 을 막지 않도록
     try:
         driver.get(url)
-    except Exception:  # noqa: BLE001 - 못 여는 뷰는 '신호 없음'
-        return OracleResult(executed=False, parsed_count=0, reflected_raw=False, excerpt="")
+    except Exception:  # noqa: BLE001 - 다이얼로그 등으로 get 실패 시 비우고 1회 재시도
+        _dismiss_alerts(driver)
+        try:
+            driver.get(url)
+        except Exception:  # noqa: BLE001 - 못 여는 뷰는 '신호 없음'
+            return OracleResult(executed=False, parsed_count=0, reflected_raw=False, excerpt="")
     if settle:
         time.sleep(settle)
     return observe(driver, probe)

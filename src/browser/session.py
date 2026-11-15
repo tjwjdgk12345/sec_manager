@@ -36,6 +36,11 @@ class BrowserSession:
         options.add_argument(f"--window-size={window_size[0]},{window_size[1]}")
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
+        # 예기치 않은 JS 다이얼로그(alert/confirm/prompt)는 자동 해제 — 타깃 페이지에 기존
+        # alert 기반 XSS 가 저장돼 있으면 다이얼로그가 자동화를 통째로 막아(UnexpectedAlert)
+        # 이후 오라클 관측이 전부 실패한다. 우리 프로브는 window 마커(다이얼로그 안 씀)라
+        # dismiss 가 탐지에 무해하고, 남의 alert XSS 가 깔린 페이지에서도 견고해진다(범용).
+        options.set_capability("unhandledPromptBehavior", "dismiss")
 
         if enable_cdp_logging:
             # CDP performance 로그(네트워크 요청 메타데이터) 수집용.
