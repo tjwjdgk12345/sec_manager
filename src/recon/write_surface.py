@@ -375,17 +375,21 @@ _HDR_TRIGGER_KW = ("loginip", "login", "track", "ip", "log", "visit", "save",
 
 
 def _header_trigger_paths(profile: Any, max_paths: int = 3) -> list[tuple[str, str]]:
-    """헤더를 저장할 법한 '트리거' 엔드포인트 후보 (path, method) — 관측된 요청 중.
+    """헤더를 '저장'할 법한 트리거 엔드포인트 (path, method) — 관측된 요청 중 **키워드 매칭**만.
 
-    쓰기 엔드포인트가 뭔지 블랙박스로는 모를 수 있어, 관측된 비정적 요청을 후보로 두고
-    IP/로그인/추적/저장 키워드가 있는 경로를 우선한다(키워드는 '우선'이지 필수 아님 —
-    이름 과적합 회피). 확정은 뷰 스윕의 실행 오라클(0-FP)."""
+    쓰기 엔드포인트가 뭔지 블랙박스로는 모른다. 모든 엔드포인트에 헤더를 뿌리면 비싸고
+    (뷰 스윕 × 타깃) 수율도 낮아, IP/로그인/추적/저장/분석 키워드가 경로에 있는 것만 둔다
+    (클라이언트 IP·식별 헤더를 로깅·표시용으로 저장하는 자리의 범용 신호). 키워드 매칭이
+    전혀 없으면 '어디 저장되는지 모름' → 빈 리스트(정직한 미시도, 과적합·낭비 회피).
+    확정은 뷰 스윕 실행 오라클(0-FP). 이름 힌트 없는 저장 엔드포인트는 미탐(정직한 한계)."""
     seen: set = set()
     cands: list[tuple[str, str]] = []
 
     def _consider(path: str, method: str) -> None:
         if not path or path.lower().endswith(_STATIC_EXT) or "socket.io" in path:
             return
+        if not any(k in path.lower() for k in _HDR_TRIGGER_KW):
+            return                       # 저장 가능성 키워드 없음 → 제외(비용·과적합 회피)
         key = (path, method)
         if key in seen:
             return
@@ -401,11 +405,7 @@ def _header_trigger_paths(profile: Any, max_paths: int = 3) -> list[tuple[str, s
         if ip.kind in ("json_body", "form_body", "api_param", "query", "path_id"):
             _consider(ip.location or "", (ip.method or "GET").upper())
 
-    def _score(pm: tuple[str, str]) -> tuple[int, int]:
-        p = (pm[0] or "").lower()
-        return (0 if any(k in p for k in _HDR_TRIGGER_KW) else 1, len(p))
-
-    cands.sort(key=_score)
+    cands.sort(key=lambda pm: len(pm[0] or ""))   # 짧은 경로 우선(핵심 엔드포인트 경향)
     return cands[:max_paths]
 
 
