@@ -607,26 +607,27 @@ class ReconRunner:
             routes = self.nav_advisor.propose(list(crawl.pages.keys()), target_url)
         except Exception:  # noqa: BLE001
             routes = []
+        from ..browser.explorer import _EXTRACT_JS, profile_from_extract
         for url in routes:
             try:
                 session.driver.get(url)
                 time.sleep(0.6)   # SPA 렌더 안착
             except Exception:  # noqa: BLE001
                 continue
-            if exerciser is not None:
-                try:
-                    exerciser.exercise_current_page(session.driver, url)
-                except Exception:  # noqa: BLE001
-                    pass
-            collector.collect()
+            # 추출은 폼 제출 전에(exerciser 가 페이지를 결과화면으로 이탈시키기 전에 주입면 캡처).
             if url not in crawl.pages:
-                from ..browser.explorer import _EXTRACT_JS, profile_from_extract
                 try:
                     data = session.driver.execute_script(_EXTRACT_JS)
                     final = session.current_url()
                 except Exception:  # noqa: BLE001
                     data, final = {}, url
                 crawl.pages[url] = profile_from_extract(url, 1, data, final_url=final)
+            if exerciser is not None:
+                try:
+                    exerciser.exercise_current_page(session.driver, url)
+                except Exception:  # noqa: BLE001
+                    pass
+            collector.collect()
             if self.verbose:
                 print(f"[내비자문] 방문+제출: {url}")
 
@@ -645,6 +646,17 @@ class ReconRunner:
                 time.sleep(0.8)
             except Exception:  # noqa: BLE001
                 continue
+            # ★ 추출은 **폼 제출 전에** — exerciser 가 폼을 제출하면 페이지가 결과화면으로
+            #   이탈해 원본 폼(특히 GET 검색폼)이 사라진다. 먼저 주입면을 캡처하고 나서 제출.
+            registered = url in crawl.pages
+            if not registered:
+                try:
+                    data = session.driver.execute_script(_EXTRACT_JS)
+                    final = session.current_url()
+                except Exception:  # noqa: BLE001
+                    data, final = {}, url
+                # 시드 페이지는 더 크롤하지 않으므로 링크 in_scope 는 무의미(None→False).
+                crawl.pages[url] = profile_from_extract(url, 1, data, final_url=final)
             if exerciser is not None:
                 try:
                     exerciser.exercise_current_page(session.driver, url)
@@ -654,15 +666,8 @@ class ReconRunner:
                 collector.collect()
             except Exception:  # noqa: BLE001
                 pass
-            if url in crawl.pages:
+            if registered:
                 continue
-            try:
-                data = session.driver.execute_script(_EXTRACT_JS)
-                final = session.current_url()
-            except Exception:  # noqa: BLE001
-                data, final = {}, url
-            # 시드 페이지는 더 크롤하지 않으므로 링크 in_scope 는 무의미(None→False).
-            crawl.pages[url] = profile_from_extract(url, 1, data, final_url=final)
             if self.verbose:
                 nf = len(crawl.pages[url].forms)
                 print(f"[시드방문] {url} (폼 {nf}개)")
