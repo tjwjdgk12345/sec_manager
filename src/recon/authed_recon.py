@@ -80,11 +80,12 @@ def _norm_candidates(base_url: str, api_endpoints: list[dict], scope_host: str) 
     return out
 
 
-def _declared_routes(session: Any, base_url: str, scope: str) -> list[str]:
+def _declared_routes(session: Any, base_url: str, scope: str, limit: int = 30) -> list[str]:
     """앱이 JS 번들에 선언한 SPA 라우트 경로 목록(범용 — 앱의 라우트 테이블에서 수확).
 
     브라우저에 로드된 스크립트 URL을 모아 본문을 내려받고 harvest_js 로 `path:'...'` 라우트를
     추출한다. 관리자 라우트 하드코딩 없이 '그 앱이 실제로 가진 뷰'만 방문 대상으로 삼는다.
+    limit: 상한(알파벳 정렬이라 't'로 시작하는 track-result 등이 잘리지 않게 호출측이 조정).
     """
     try:
         from .js_analyzer import fetch_js, harvest_js
@@ -111,7 +112,7 @@ def _declared_routes(session: Any, base_url: str, scope: str) -> list[str]:
         return []
     # 파라미터/보간 토큰이 박힌 라우트는 제외(구체 값 없이는 뷰가 안 뜸): ':id', '*', '${..}'. 상한.
     _BAD = (":", "*", "$", "{", "}", "(", ")", "?")
-    return [r for r in routes if not any(c in r for c in _BAD)][:30]
+    return [r for r in routes if not any(c in r for c in _BAD)][:limit]
 
 
 def _drive_declared_routes(session: Any, col: Any, base_url: str, scope: str,
@@ -346,4 +347,123 @@ def authed_write_endpoints(
                 body_example=body))
     if verbose:
         print(f"    [인증 능동크롤] 쓰기 엔드포인트 관측 → json_body 입력점 {len(out)}개")
+    return out
+
+
+# 선언 라우트에서 '반사되는 쿼리 파라미터'를 캐낼 때 시도할 흔한 이름(범용 관례 — 앱별 아님).
+# 라우트가 어떤 쿼리키를 읽는지 블랙박스로 모르므로, 흔한 이름들을 마커와 함께 주입해 반사를 본다.
+# 검색계열(q/search/s/query)은 제외 — SPA 검색 하베스터가 이미 담당하고, 전역 검색이 네비게이션을
+# 하이재킹해(라우트→#/search 리다이렉트) 다른 라우트의 반사를 가린다.
+_ROUTE_PARAM_NAMES = (
+    "id", "name", "title", "page", "ref", "redirect", "redirectUrl", "url",
+    "returnUrl", "next", "token", "msg", "message", "error", "lang", "type",
+    "category", "user", "email", "callback", "text", "value", "orderId", "trackingId",
+)
+
+
+_SEARCH_PARAMS = {"q", "query", "search", "s"}   # 전역 검색 하이재킹 방지용(네비 리다이렉트)
+
+
+def _llm_route_params(routes: list[str], model: str, verbose: bool = False) -> list[str]:
+    """LLM 라우트 분석가 — 선언 라우트 이름을 보고 각 뷰가 읽을 법한 쿼리 파라미터 이름 제안(리콜).
+
+    고정 워드리스트(_ROUTE_PARAM_NAMES)가 못 맞추는 앱별 파라미터(예: trackingId)를 LLM 이 맥락으로
+    제안하고, 실제 반사/실행은 결정론 오라클이 확정(과대제안 안전). 실패 시 빈 리스트(폴백=워드리스트)."""
+    import json as _json
+    import re as _re
+    try:
+        from ..llm.client import OllamaClient
+    except Exception:  # noqa: BLE001
+        return []
+    sys = ("너는 웹 앱 '라우트 분석가'다. SPA 라우트 경로 이름 목록을 보고, 각 뷰가 URL 쿼리스트링에서 "
+           "읽을 법한 **쿼리 파라미터 이름**들을 추론해 JSON 하나만 답하라(설명·코드펜스 금지). "
+           "예: track-result→id/orderId, reset-password→token, redirect→to/url, order-summary→id. "
+           '전역 검색(q/search)은 제외. 스키마: {"params":["..."]}')
+    ev = "라우트:\n" + "\n".join(routes[:60])
+    try:
+        raw = OllamaClient(model=model).generate(ev, system=sys)
+        m = _re.search(r"\{.*\}", raw or "", _re.S)
+        data = _json.loads(m.group(0)) if m else {}
+        out = [str(x) for x in (data.get("params") or []) if x
+               and _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,39}", str(x))
+               and str(x).lower() not in _SEARCH_PARAMS]
+        if verbose and out:
+            print(f"    [라우트 반사·LLM] 제안 파라미터 +{len(out[:30])}: {out[:8]}")
+        return out[:30]
+    except Exception as exc:  # noqa: BLE001
+        if verbose:
+            print(f"    [라우트 반사·LLM 실패→워드리스트] {str(exc)[:60]}")
+        return []
+
+
+def reflected_route_inputs(
+    base_url: str,
+    scope_host: str | None = None,
+    settle: float = 1.2,
+    headless: bool = True,
+    verbose: bool = True,
+    model: str | None = None,
+) -> list:
+    """선언된 SPA 라우트를 파라미터와 함께 구동해 **반사되는 쿼리 파라미터를 XSS 입력점으로 승격**.
+
+    익명 크롤은 '검색해야 생기는' 라우트 외의 파라미터 라우트(예: `#/track-result?id=`)를
+    공격면으로 못 올린다. 앱이 선언한 라우트 각각에 흔한 쿼리 이름(_ROUTE_PARAM_NAMES)을
+    유니크 마커와 함께 한 번에 주입해 구동 → **페이지 소스에 마커가 반영되는 파라미터**만
+    query(xss) 입력점으로 올린다. 실행 여부(실제 XSS)는 이후 XSS 탐지기의 실행 오라클이
+    확정한다(정화된 반영은 반사만 되고 실행 안 됨 → 0-FP). 범용: 라우트/파라미터 하드코딩 없음.
+
+    저장형 XSS(R5·R6)의 렌더 표면 후보로도 재사용 가능(반사 라우트 = 입력이 렌더되는 뷰)."""
+    from urllib.parse import quote
+    from .profile import InputPoint
+    scope = (scope_host or urlsplit(base_url).hostname or "").lower()
+    root = base_url.rstrip("/")
+    out: list = []
+    seen: set = set()
+    try:
+        with BrowserSession(headless=headless) as session:
+            try:
+                session.get(base_url)
+                time.sleep(min(settle, 2.0))
+            except Exception:  # noqa: BLE001
+                pass
+            routes = _declared_routes(session, base_url, scope, limit=80)   # 전 라우트(알파벳 컷 방지)
+            # 파라미터 후보 = 고정 워드리스트 ∪ LLM 제안(앱별 param, 예: trackingId). 검색계열 제외.
+            param_names = list(_ROUTE_PARAM_NAMES)
+            if model:
+                extra = [p for p in _llm_route_params(routes, model, verbose) if p not in param_names]
+                param_names = param_names + extra
+            if verbose:
+                print(f"    [라우트 반사] 선언 라우트 {len(routes)}개 × 파라미터 {len(param_names)}개 탐색")
+            # 파라미터명 → 유니크 알파뉴메릭 마커(정화기 통과해도 영숫자는 남아 반영 탐지).
+            markers = {p: f"zzr{i}q{hex(abs(hash(p)) % 0xFFFF)[2:]}" for i, p in enumerate(param_names)}
+            qs = "&".join(f"{p}={quote(m)}" for p, m in markers.items())
+            for route in routes:
+                r = route if route.startswith("/") else "/" + route
+                url = f"{root}/#{r}?{qs}"
+                try:
+                    # 서로 다른 라우트는 해시 변경만으로도 재렌더됨(컴포넌트 교체) → base-reset 불필요.
+                    session.get(url)
+                    time.sleep(min(settle, 2.0))
+                    src = session.driver.page_source or ""
+                    landed = (session.driver.current_url or "")
+                except Exception:  # noqa: BLE001
+                    continue
+                # 네비게이션 하이재킹(어떤 param 이 다른 라우트로 리다이렉트)되면 귀속이 어긋남 → 스킵.
+                if r.split("/")[1] not in landed:
+                    continue
+                for p, m in markers.items():
+                    if m in src:                     # 이 파라미터가 반영됨 → XSS 입력점 승격
+                        key = (f"/#{r}", p)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        out.append(InputPoint(
+                            kind="query", method="GET", location=f"/#{r}", param=p,
+                            source="route-reflect", vuln_hint=["xss"]))
+            if verbose:
+                print(f"    [라우트 반사] 반사 query 입력점 {len(out)}개 승격")
+    except Exception as exc:  # noqa: BLE001 - 하베스터 실패가 스캔을 막지 않도록
+        if verbose:
+            print(f"    [라우트 반사] 실패: {str(exc)[:80]}")
+        return []
     return out

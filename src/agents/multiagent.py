@@ -779,7 +779,8 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
     return [_llm_finding(vuln, url, method, param, v)] if v["vulnerable"] else []
 
 
-def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool) -> list[Finding]:
+def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool,
+                    spec_owners: list | None = None) -> list[Finding]:
     """흐름 기반 body-IDOR(Forged Review 등) — 입력점에 안 묶이므로 별도 1패스로 보장(#6).
 
     seed→forge→readback 자율 발견. 결정론 BodyIDORDetector 가 확정한다.
@@ -788,7 +789,7 @@ def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool) -> l
     try:
         from ..detectors.body_idor import BodyIDORDetector
         from ..recon.write_surface import build_body_idor_targets
-        targets = build_body_idor_targets(profile, base_url, auth)
+        targets = build_body_idor_targets(profile, base_url, auth, spec_owners=spec_owners)
     except Exception as exc:  # noqa: BLE001
         if verbose:
             print(f"    [body-IDOR 구성 오류] {str(exc)[:80]}")
@@ -1232,8 +1233,12 @@ _STRUCTURE_SYS = (
     "- content_fields: 사용자가 자유 텍스트(HTML 가능)를 저장하고 그 값이 **다른 화면에 다시 "
     "표시**되는 '내용' 필드 이름들(comment·message·review·feedback·blog·post·title·body·"
     "description·note 류). 저장형 XSS 의 쓰기 필드 후보다. 인증·숫자·토큰·검색·라우팅 필드는 제외.\n"
+    "- owner_fields: 쓰기 요청 본문이 담을 수 있는 '소유자/외래키' 필드 이름들 — 서버가 그 값을 "
+    "레코드의 주인/참조로 신뢰할 만한 것(UserId·userId·ownerId·author·BasketId·accountId 류). "
+    "**폼이 지금 안 보내더라도** 이 앱 맥락에서 서버가 신뢰할 법한 숨은 필드를 포함하라(위조 테스트 "
+    "후보). 인증토큰·검색·라우팅·자유텍스트 필드는 제외.\n"
     'JSON 스키마: {"routing":"query|path","route_param":"<name>|null",'
-    '"idor_ref_params":["..."],"content_fields":["..."]}'
+    '"idor_ref_params":["..."],"content_fields":["..."],"owner_fields":["..."]}'
 )
 
 
@@ -1309,13 +1314,14 @@ def _structure_fallback(profile: Any) -> dict:
     """LLM 불가/실패 시 결정론 폴백 — 하드코딩 라우팅 param + 이름 휴리스틱."""
     keys = _observed_query_keys(profile)
     route_param = next((rp for rp in _ROUTE_PARAMS if rp in keys), None)
-    from ..recon.write_surface import _is_content_field
+    from ..recon.write_surface import _SPEC_OWNERS, _is_content_field
     return {
         "routing": "query" if route_param else "path",
         "route_param": route_param,
         "idor_ref_params": sorted(k for k in keys if _REF_RE.match(k)),
         "content_fields": sorted(n for n in _observed_field_names(profile)
                                  if _is_content_field(n)),
+        "owner_fields": list(_SPEC_OWNERS),   # 결정론 폴백 = 관례 owner 필드명(LLM 실패 시)
         "source": "fallback",
     }
 
@@ -1359,9 +1365,14 @@ def _infer_structure(profile: Any, model: str, verbose: bool = False) -> dict:
             verified_cf = cfields
         # 폴백(정규식)도 합쳐 리콜↑ — 둘 다 '관측된 필드'라 과대제안 안전(없는 쓰기면 타깃 0)
         merged_cf = list(dict.fromkeys(verified_cf + fb["content_fields"]))
+        # owner_fields(위조 후보): 숨은 소유 필드라 관측 검증 불가 → 이름 위생만(환각 노이즈 차단),
+        # 확정은 BodyIDORDetector 의 리드백 귀속(과대제안 안전). 폴백(_SPEC_OWNERS)과 병합.
+        ownerf = [str(x) for x in (data.get("owner_fields") or []) if x
+                  and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,39}", str(x))]
+        merged_owner = list(dict.fromkeys(ownerf + fb["owner_fields"]))
         struct = {"routing": routing, "route_param": rp,
                   "idor_ref_params": idor[:10], "content_fields": merged_cf[:10],
-                  "source": "llm"}
+                  "owner_fields": merged_owner[:12], "source": "llm"}
     except Exception as exc:  # noqa: BLE001
         if verbose:
             print(f"    [구조분석기 LLM 실패→폴백] {str(exc)[:70]}")
@@ -1683,7 +1694,9 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             findings.extend(qf)
 
         # #6 흐름 기반 body-IDOR(Forged Review 등) — 입력점에 안 묶임 → 별도 1패스
-        bf = _body_idor_pass(profile, base_url, auth, verbose)
+        # owner_fields: LLM 구조분석가가 제안한 '숨은 소유 필드' 후보(관례명 폴백과 병합) → 추정 위조.
+        bf = _body_idor_pass(profile, base_url, auth, verbose,
+                             spec_owners=struct.get("owner_fields"))
         if bf:
             if verbose:
                 print(f"    [body-IDOR 1패스] +{len(bf)}건")

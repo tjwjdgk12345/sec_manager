@@ -296,6 +296,26 @@ def main() -> None:
             except Exception as exc:  # noqa: BLE001
                 print(f"    인증 능동크롤 생략: {str(exc)[:80]}")
 
+        # 라우트-표면 하베스터 — 앱 선언 SPA 라우트의 '반사되는 쿼리 파라미터'를 XSS 입력점으로
+        # 승격(익명 크롤이 못 올리는 #/track-result?id= 류 반사 공격면). 실행 여부는 XSS 탐지기의
+        # 실행 오라클이 확정(정화된 반영은 반사만 되고 실행 안 됨 → 0-FP). 범용·발견 전용.
+        if args.spa is not False:
+            try:
+                from src.recon.authed_recon import reflected_route_inputs
+                _rp_model = args.model if args.llm_surface else None  # LLM 표면제안(리콜), 확정은 오라클
+                refl = reflected_route_inputs(origin, verbose=True, model=_rp_model)
+                existing = {ip.key() for ip in profile.input_points}
+                added = 0
+                for ip in refl:
+                    if ip.key() not in existing:
+                        profile.input_points.append(ip)
+                        existing.add(ip.key())
+                        added += 1
+                if added:
+                    print(f"    라우트 반사: XSS 입력점 +{added}")
+            except Exception as exc:  # noqa: BLE001
+                print(f"    라우트 반사 생략: {str(exc)[:80]}")
+
         # 관리자 계정(수직 IDOR 권한 오라클) — 선택
         admin_ctx = None
         if args.admin_account:

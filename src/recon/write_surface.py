@@ -165,8 +165,13 @@ def _owner_value(ctx: Any, owner_from: str) -> str:
 
 def build_body_idor_targets(profile: Any, base_url: str, auth_contexts: list[Any] | None,
                             specs: list[BodyIDORSpec] | None = None,
-                            max_auto: int = 12) -> list[BodyIDORTarget]:
-    """정찰 프로파일(+2계정+spec) → BodyIDORTarget 목록."""
+                            max_auto: int = 12,
+                            spec_owners: list[str] | None = None) -> list[BodyIDORTarget]:
+    """정찰 프로파일(+2계정+spec) → BodyIDORTarget 목록.
+
+    spec_owners: 추정 owner 주입에 쓸 후보 필드명(LLM 구조분석가 제안). None 이면 결정론 관례명
+    (_SPEC_OWNERS)만. 주어지면 둘을 병합(LLM 적응 + 범용 베이스라인). 확정은 리드백(과대제안 안전)."""
+    _spec_owners = list(dict.fromkeys(list(spec_owners or []) + list(_SPEC_OWNERS)))
     auth = auth_contexts or []
     out: list[BodyIDORTarget] = []
 
@@ -244,7 +249,7 @@ def build_body_idor_targets(profile: Any, base_url: str, auth_contexts: list[Any
             mf = _first_text_field(body)
             if not mf:
                 continue                         # 마커 실을 텍스트 필드 없음 → 확정 불가
-            for spec in _SPEC_OWNERS:
+            for spec in _spec_owners:
                 if any(k.lower() == spec.lower() for k in body):
                     continue
                 k = (ip.location, "spec:" + spec)
