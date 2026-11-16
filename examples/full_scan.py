@@ -406,12 +406,18 @@ def main() -> None:
             else:
                 print(f"    관리자 로그인 실패: {email.strip()} — 수직 IDOR 생략")
 
-        # 3) 라우팅 + 탐지 + IDOR + 완성형 익스플로잇 (오케스트레이터 통합)
+        # 3) 탐지/익스플로잇. --agent(멀티에이전트)·--guided(하이브리드) 는 전문가가
+        #    라우팅·탐지·IDOR·익스플로잇을 한 단계에 통합한다. LLM 스캔 라우터는 결정론
+        #    오케스트레이터 전용(agent/guided 에선 미사용) — 그 모드에서만 생성·단계 칩에 올린다.
+        #    (옛 선형 파이프라인: 정찰→라우팅→탐지→IDOR→익스플로잇→검증. 현재 기본은 멀티에이전트
+        #     이므로 라우팅·익스플로잇을 별도 칩으로 두면 실제 흐름과 어긋난다 → 모드별로 분기.)
+        _deterministic = not (args.agent or args.guided)
         router = None
-        if args.llm_route:
+        if args.llm_route and _deterministic:
             from src.agent.scan_router import LLMScanRouter
             router = LLMScanRouter(verbose=True)
-        stages.append({"name": "라우팅", "detail": "LLM 라우터" if router else "vuln_hint 결정론"})
+        if _deterministic:
+            stages.append({"name": "라우팅", "detail": "LLM 라우터" if router else "vuln_hint 결정론"})
         # 쓰기 표면 단계 대상 구성(저장형 XSS · 본문 IDOR · 파라미터오염 IDOR) — recon 자동 + spec
         stored_det = body_det = pp_det = None
         stored_targets: list = []
@@ -461,7 +467,9 @@ def main() -> None:
                     scaffold_only=args.scaffold_only, admin=admin_ctx)
             report = ScanReport(findings=a_find, near_misses=[])
             print(f"    멀티에이전트: 취약 판정 {len(a_find)}")
-            stages.append({"name": "멀티에이전트(전문가)", "detail": f"판정 {len(a_find)}"})
+            _mt_detail = f"판정 {len(a_find)}" + (" · 완성형 PoC 부착" if args.exploit else "")
+            stages.append({"name": "멀티에이전트(전문가·탐지+IDOR+익스플로잇)",
+                           "detail": _mt_detail})
             _lap("멀티에이전트")
         elif args.guided:
             # 하이브리드 멀티에이전트: LLM 운전(프로브·판정) + 결정론 측정/가드. 확정=측정 신호(0 FP).
@@ -507,8 +515,11 @@ def main() -> None:
                 report = orch.run(session, profile, origin)
             _lap("탐지+IDOR+완성형(orchestration)")
             stages.append({"name": "탐지+IDOR", "detail": f"findings {len(report.findings)}, scans {report.scans_run}"})
-        stages.append({"name": "익스플로잇",
-                       "detail": "완성형 부착" if args.exploit else "생략"})
+        # 익스플로잇은 결정론 모드에서만 별도 단계. agent/guided 에선 전문가 단계에 통합돼
+        # 있으므로 별도 칩을 넣지 않는다(옛 선형 파이프라인 잔재 제거 — 리포트가 실제 흐름과 일치).
+        if _deterministic:
+            stages.append({"name": "익스플로잇",
+                           "detail": "완성형 부착" if args.exploit else "생략"})
 
         # 4) 통합/우선순위화
         _hr("[4/6] 통합/우선순위화 (triage)")
