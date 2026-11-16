@@ -91,8 +91,7 @@ def build_argv(options: dict[str, Any], out_base: Path) -> list[str]:
         if options.get(key):
             argv.append(flag)
     # max_pages / guided_max 는 정수
-    for key, flag in (("max_pages", "--max-pages"), ("guided_max", "--guided-max"),
-                      ("agent_rounds", "--agent-rounds")):
+    for key, flag in (("max_pages", "--max-pages"), ("guided_max", "--guided-max")):
         v = options.get(key)
         if v not in (None, "", 0):
             try:

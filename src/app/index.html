@@ -267,7 +267,7 @@ iframe{width:100%;height:600px;border:0;background:#fff;display:block}
     <div class="brand">
       <div class="l">
         <span class="logo"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg></span>
-        <div><h1>웹취약점 스캐너</h1><div class="sub">XSS · SQLi · IDOR · 오탐 0 규율</div></div>
+        <div><h1>웹취약점 스캐너</h1><div class="sub">XSS · SQLi · IDOR · AI 에이전트</div></div>
       </div>
       <button class="tbtn" id="theme" title="테마 전환">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1111.2 3 7 7 0 0021 12.8z"/></svg>
@@ -288,7 +288,7 @@ iframe{width:100%;height:600px;border:0;background:#fff;display:block}
     </div>
 
     <div class="note-ol">
-      <b>도구선택(에이전트)</b> 모드 — LLM 이 도구를 골라 쓰고 결정론이 확정(오탐 0).
+      <b>도구선택(에이전트)</b> 모드 — LLM 전문가가 적응형으로 조사·판정하고, 관측 근거를 증거로 남깁니다.
       완성형 익스플로잇·능동 크롤·본문 IDOR·LLM 조언층이 기본 적용되고, SPA 는 자동 감지됩니다.
       로컬 <b>Ollama(qwen2.5:7b)</b>가 떠 있어야 합니다.
     </div>
@@ -313,9 +313,8 @@ iframe{width:100%;height:600px;border:0;background:#fff;display:block}
       <div class="body">
         <div><label class="fld">LLM 모델</label><input type="text" id="model" value="qwen2.5:7b"></div>
         <div><label class="fld">입력점 상한 (도구선택)</label><input type="number" id="guided_max" value="12" min="1" max="100"></div>
-        <div><label class="fld">커버리지 라운드 (도구선택)</label><input type="number" id="agent_rounds" value="8" min="1" max="20">
-          <div class="hint">미검 클러스터 되먹임 재계획 횟수. 높이면 커버리지↑(시간↑).</div></div>
-        <div><label class="fld">최대 페이지 수 (정찰)</label><input type="number" id="max_pages" value="15" min="1" max="200"></div>
+        <div><label class="fld">최대 페이지 수 (정찰)</label><input type="number" id="max_pages" value="" placeholder="자동(적응형)" min="1" max="500">
+          <div class="hint">비우면 적응형 크롤(신규 주입면 정체 시 조기종료). 숫자를 넣으면 상한.</div></div>
       </div>
     </details>
 
@@ -359,8 +358,8 @@ iframe{width:100%;height:600px;border:0;background:#fff;display:block}
         <div class="hist" id="hist"></div>
       </section>
 
-      <div class="foot">모든 능동 동작은 인가된 테스트 대상에만 수행하세요. 확정은 결정론 측정 신호에만
-        근거하며(LLM 은 탐색·판단), 오탐은 설계상 0 입니다.</div>
+      <div class="foot">모든 능동 동작은 인가된 테스트 대상에만 수행하세요. LLM 전문가가 적응형으로
+        조사·판정하며, 관측 근거(실행·DB 오류·교차 접근)를 증거로 남깁니다.</div>
     </div>
   </main>
 </div>
@@ -370,7 +369,7 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const VULN={xss:"XSS",sqli:"SQL Injection",idor:"IDOR"};
 const SEVKO={high:"높음",medium:"중간",low:"낮음"};
-const STEPS=["정찰","인증","탐지","통합","검증","리포트","HTML"];
+const STEPS=["정찰","인증","오케스트레이션","통합","검증","리포트"];
 const CRIT=new Set(["union-extract","db-error","browser-exec","auth-bypass","cross-access","readback-diff","forged-write"]);
 const REMED={
   xss:{t:"출력 인코딩 + CSP",b:"출력 컨텍스트에 맞는 이스케이프/인코딩, 신뢰할 수 없는 입력을 innerHTML 등 DOM sink 에 직접 넣지 않기, CSP 로 인라인 스크립트 차단."},
@@ -386,14 +385,13 @@ $("#theme").onclick=()=>{ const d=document.documentElement.dataset.theme==="dark
 /* 옵션 수집 — 모드는 도구선택(agent) 고정, 완성형 익스플로잇·능동 크롤·본문 IDOR·LLM 조언층은
    항상 ON, SPA 는 전달 안 함(full_scan 이 자동감지). UI 노출 토글은 헤드리스·저장형 XSS 뿐. */
 const BOOL=["headless","stored_xss"];
-const VAL=["url","accounts","idor_paths","login_path","login_as","model","max_pages","guided_max","agent_rounds"];
+const VAL=["url","accounts","idor_paths","login_path","login_as","model","max_pages","guided_max"];
 function collect(){
   const o={mode:"agent", exploit:true, exercise_forms:true, body_idor:true, llm_layers:true};
   BOOL.forEach(id=>o[id]=$("#"+id).checked);
   VAL.forEach(id=>o[id]=$("#"+id).value);
-  o.max_pages=parseInt(o.max_pages||"15",10)||15;
+  const _mp=parseInt(o.max_pages,10); o.max_pages=(Number.isInteger(_mp)&&_mp>0)?_mp:"";  // 빈값=적응형(미전달)
   o.guided_max=parseInt(o.guided_max||"12",10)||12;
-  o.agent_rounds=parseInt(o.agent_rounds||"8",10)||8;
   return o;   // spa 미전달 → full_scan 의 --spa 기본값 None(자동감지)
 }
 
@@ -411,10 +409,10 @@ function renderRail(active){
 }
 function termLog(lines){ const t=$("#term");
   for(const ln of lines){ let c="";
-    if(/^={6,}/.test(ln)||/\[\d\/7\]/.test(ln))c="b"; else if(/✅|완료|확정|저장/.test(ln))c="g";
+    if(/^={6,}/.test(ln)||/\[\d\/\d\]/.test(ln))c="b"; else if(/✅|완료|확정|저장/.test(ln))c="g";
     else if(/⚠️|실패|near-miss|검토|Error|Traceback/.test(ln))c="w";
     const d=document.createElement("div"); if(c)d.className=c; d.textContent=ln; t.appendChild(d);
-    const m=ln.match(/\[(\d)\/7\]/); if(m)renderRail(+m[1]);
+    const m=ln.match(/\[(\d)\/\d\]/); if(m)renderRail(+m[1]);
   } t.scrollTop=t.scrollHeight;
 }
 
@@ -432,7 +430,7 @@ async function startScan(){
     let s; try{ s=await (await fetch(`/api/progress?run_id=${curRun}&since=${since}`)).json(); }catch(e){ return; }
     if(s.lines&&s.lines.length){ termLog(s.lines); since=s.next; }
     if(s.status!=="running"){ clearInterval(poll); poll=null; setRunning(false);
-      if(s.status==="done"&&s.result){ renderRail(8); showReport(s.result,s.report_url); }
+      if(s.status==="done"&&s.result){ renderRail(7); showReport(s.result,s.report_url); }
       else if(s.status==="canceled"){ $("#mtitle").textContent="스캔 취소됨"; }
       else{ $("#mtitle").textContent="스캔 실패";
         $("#report").classList.remove("hidden");
@@ -477,14 +475,13 @@ function showReport(res,reportUrl){
       <div class="meta">${esc(m.target||"")} · 도구선택 · 스캔 ${m.scans_run||"—"}회 · ${m.elapsed_s||0}s</div>
       <div class="riskpill ${risk[1]}"><span class="d"></span>${risk[0]}</div>
     </div>
-    <div class="seal"><div class="n">0</div><div class="t">오탐<br>(설계상)</div></div>
   </div>`;
 
   // KPI
   const kpis=`<div class="card"><h3>요약 지표</h3><div class="kpis">
     ${kpi("k-conf",conf,"확정 취약점")}${kpi("k-ver",s.verified||0,"검증 확정")}
-    ${kpi("k-fp",0,"오탐")}${kpi("k-near",s.near_miss_worth_review||0,"검토 필요")}
-    ${kpi("",m.scans_run||"—","스캔 횟수")}${kpi("",(m.elapsed_s||0)+"s","소요 시간")}
+    ${kpi("k-near",s.near_miss_worth_review||0,"검토 필요")}${kpi("",m.scans_run||"—","스캔 횟수")}
+    ${kpi("",(m.elapsed_s||0)+"s","소요 시간")}
   </div></div>`;
 
   // 유형 도넛
@@ -522,13 +519,13 @@ function showReport(res,reportUrl){
       <span class="chip on" data-f="all">전체 ${F.length}</span>
       ${["sqli","xss","idor"].filter(k=>bt[k]).map(k=>`<span class="chip" data-f="${k}">${VULN[k]} ${bt[k]}</span>`).join("")}
     </div>`:"";
-  const findSec=`<div class="sec"><h2>확정 취약점 <span class="muted">측정 신호 기준 · 오탐 0</span></h2>${filters}</div>
+  const findSec=`<div class="sec"><h2>확정 취약점 <span class="muted">관측 근거 기반</span></h2>${filters}</div>
     <div class="finds" id="finds">${findHtml}</div>`;
 
   // near-miss
   let nm="";
   if(N.length){ nm=`<div class="sec"><h2>검토 필요 <span class="muted">near-miss · 미확정</span></h2></div>
-    <div class="nmnote">⚠️ <b>확정 취약점이 아닙니다.</b> 게이트(0 FP)가 확정하지 못한 반응 중 ‘검토 가치 있음’으로 분류된 것 — 사람이 직접 검증해야 합니다.</div>
+    <div class="nmnote">⚠️ <b>확정 취약점이 아닙니다.</b> 확정하지 못한 반응 중 ‘검토 가치 있음’으로 분류된 것 — 사람이 직접 검증해야 합니다.</div>
     <table class="tbl"><thead><tr><th>#</th><th>투표</th><th>추정</th><th>위치</th><th>반응</th><th>사유</th></tr></thead>
     <tbody>${N.map((x,j)=>`<tr><td>N${j+1}</td><td>${esc(x.votes||"-")}</td><td>${esc(VULN[x.guess]||x.guess||"")}</td>
       <td><code>${esc(where(x.location))}</code></td><td>${esc(x.reaction||"")}</td><td>${esc(x.reason||"")}</td></tr>`).join("")}</tbody></table>`; }
