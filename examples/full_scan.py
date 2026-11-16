@@ -164,6 +164,11 @@ def main() -> None:
                     help="본문 소유자-필드/객체참조 IDOR 단계(2계정 필요; 계정 없으면 자동 스킵) "
                     "[기본 ON]. json_body 소유자필드 자동 + spec(Forged Review 등)")
     ap.add_argument("--write-spec", help="저장형 XSS·본문 IDOR 앱별 spec JSON 파일 경로")
+    ap.add_argument("--allow-remote-writes", action="store_true",
+                    help="비로컬(공유/호스팅) 타깃에도 상태를 바꾸는 쓰기 패스(저장형XSS 생성·본문/HPP/수직 "
+                    "쓰기IDOR)를 허용. [기본 OFF] — 로컬(localhost/127.0.0.1/.localhost/.test)이 아니면 "
+                    "쓰기 패스를 스킵해 공유 서버 데이터 손상을 막는다(정리 불가능한 생성형 쓰기가 서버를 "
+                    "오염/파괴한 사고 방지). 본인 소유 원격 테스트 타깃에서만 켜라.")
     ap.add_argument("--login-as", help="로그인 SQLi 로 '특정 유저로 로그인' 시도할 이메일들"
                     "(쉼표구분), 예: 'bender@juice-sh.op,jim@juice-sh.op'")
     ap.add_argument("--exploit", action=_OnOff, default=True,
@@ -210,6 +215,17 @@ def main() -> None:
         args.login_path = "/api/login"
         print(f"로컬 테스트 서버 기동: {base}")
     origin = base.split("#")[0].rstrip("/")
+    # 쓰기 안전정책: 로컬(복구 가능=컨테이너 재시드) 타깃만 기본적으로 쓰기 패스 허용.
+    # 비로컬(공유/호스팅) 타깃은 명시 opt-in(--allow-remote-writes) 없으면 쓰기 스킵 → 공유 서버
+    # 데이터 손상 방지(정리 불가능한 생성형 쓰기 사고 대응). 순수 호스트 판정(앱 무관, 과적합 아님).
+    from urllib.parse import urlsplit as _usplit
+    _host = (_usplit(origin).hostname or "").lower()
+    _is_local_target = (_host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+                        or _host.endswith(".localhost") or _host.endswith(".test"))
+    _allow_writes = _is_local_target or args.allow_remote_writes
+    if not _allow_writes:
+        print(f"    [쓰기 보호] 비로컬 타깃({_host}) — 상태변경 쓰기 패스 스킵(저장형XSS 생성·본문/HPP/수직"
+              " 쓰기IDOR). 본인 소유면 --allow-remote-writes 로 허용.")
     stages = []
     timings: list[tuple[str, float]] = []  # (단계, 초) — 시간 병목 진단용
     _clock = {"t": time.monotonic()}
@@ -423,7 +439,7 @@ def main() -> None:
         stored_targets: list = []
         body_targets: list = []
         pp_targets: list = []
-        if args.stored_xss or args.body_idor:
+        if (args.stored_xss or args.body_idor) and _allow_writes:
             from src.recon.write_surface import (build_body_idor_targets,
                                                  build_stored_xss_targets)
             sx_specs, bi_specs = _load_write_specs(args.write_spec)
@@ -464,7 +480,8 @@ def main() -> None:
                     advisor=poc_adv, poc_fixed=not args.poc_llm_only,
                     run_exploit=args.exploit, judge_mode=args.judge,
                     judge_positives=args.judge_positives,
-                    scaffold_only=args.scaffold_only, admin=admin_ctx)
+                    scaffold_only=args.scaffold_only, admin=admin_ctx,
+                    allow_writes=_allow_writes)
             report = ScanReport(findings=a_find, near_misses=[])
             print(f"    멀티에이전트: 취약 판정 {len(a_find)}")
             _mt_detail = f"판정 {len(a_find)}" + (" · 완성형 PoC 부착" if args.exploit else "")
@@ -587,7 +604,10 @@ def main() -> None:
             rep.candidates, target=base, near_misses=report.near_misses,
             elapsed_s=sum(s for _n, s in timings), scans_run=getattr(report, "scans_run", 0),
             stages=stages, timings=timings,
-            mode="guided" if args.guided else "deterministic")
+            # 실행 분기 우선순위(agent > guided > deterministic)와 일치시킨다.
+            # 이전엔 args.guided 만 봐서, 기본 --agent 로 돌아도 'guided' 로 오기록됐다.
+            mode=("agent" if args.agent else "guided" if args.guided
+                  else "deterministic"))
         jp = write_run_export(args.json_out, export)
         print(f"    저장: {jp} (run-export, 확정 {export['summary']['confirmed']}건)")
 

@@ -1673,7 +1673,8 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         judge_mode: str = "llm_scaffold",
                         judge_positives: bool = False,
                         scaffold_only: bool = True,
-                        admin: Any = None) -> list[Finding]:
+                        admin: Any = None,
+                        allow_writes: bool = True) -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
 
     완결성(#1): 노이즈 제외한 **모든 distinct testable 엔드포인트**에 탐지기(결정론)를 돌린다
@@ -1739,8 +1740,14 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                 use_detector=use_detector, raw_prompt=_XSS_RAW))
 
         # 저장형 XSS(쓰기지점→조회뷰 실행) — 반사형 루프가 못 보는 흐름 공격면(결정론 0-FP 1패스)
+        # allow_writes=False 면 저장형·body-IDOR·HPP·수직쓰기 등 **상태를 바꾸는 패스를 전부 스킵**한다.
+        # (비로컬/공유 타깃 보호: 생성형 쓰기가 정리 불가능한 잔존물로 서버를 오염/파괴한 사고 방지.
+        #  탐지기가 레코드를 삭제하지 못하는 앱—예: 주스숍 제품 DELETE 는 admin 전용—에서도 안전.)
+        if not allow_writes and verbose:
+            print("    [쓰기 보호] allow_writes=False → 저장형XSS·body-IDOR·HPP·수직쓰기 패스 스킵 "
+                  "(비로컬/공유 타깃 데이터 손상 방지; --allow-remote-writes 로 opt-in)")
         sx = _stored_xss_pass(profile, base_url, session, auth, verbose,
-                              content_fields=struct.get("content_fields"))
+                              content_fields=struct.get("content_fields")) if allow_writes else []
         if sx:
             if verbose:
                 print(f"    [저장형XSS 1패스] +{len(sx)}건")
@@ -1782,14 +1789,14 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
         # #6 흐름 기반 body-IDOR(Forged Review 등) — 입력점에 안 묶임 → 별도 1패스
         # owner_fields: LLM 구조분석가가 제안한 '숨은 소유 필드' 후보(관례명 폴백과 병합) → 추정 위조.
         bf = _body_idor_pass(profile, base_url, auth, verbose,
-                             spec_owners=struct.get("owner_fields"))
+                             spec_owners=struct.get("owner_fields")) if allow_writes else []
         if bf:
             if verbose:
                 print(f"    [body-IDOR 1패스] +{len(bf)}건")
             findings.extend(bf)
 
         # HPP 쓰기 IDOR(Manipulate Basket 류) — 입력점에 안 묶임 → 별도 결정론 1패스
-        pp = _param_pollution_pass(profile, base_url, auth, verbose)
+        pp = _param_pollution_pass(profile, base_url, auth, verbose) if allow_writes else []
         if pp:
             if verbose:
                 print(f"    [HPP 쓰기IDOR 1패스] +{len(pp)}건")
@@ -1812,7 +1819,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                 print(f"    [수직 IDOR 1패스] +{len(vf)}건")
             findings.extend(vf)
         # 수직 '쓰기' IDOR(Product Tampering 류) — 저권한이 관리자 전용 객체에 쓰는지(멱등 write-back)
-        vw = _vertical_write_pass(profile, base_url, auth, admin, admin_urls, verbose)
+        vw = _vertical_write_pass(profile, base_url, auth, admin, admin_urls, verbose) if allow_writes else []
         if vw:
             if verbose:
                 print(f"    [수직 쓰기IDOR 1패스] +{len(vw)}건")

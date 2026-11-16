@@ -66,9 +66,12 @@ class StoredXSSDetector(Detector):
         except Exception:  # noqa: BLE001
             return {}
 
-    def _write(self, target: StoredXSSTarget, payload: str, cookies: dict) -> None:
-        # 인증 헤더(Bearer 등)는 모든 쓰기 종류에 함께 실어, 쓰기가 인증을 요구하는
-        # 앱(주스숍 등)에서도 '저장'이 실제로 일어나게 한다(미인증이면 저장 실패→미탐).
+    def _write(self, target: StoredXSSTarget, payload: str, cookies: dict):
+        """페이로드를 저장하고 **쓰기 응답을 반환**한다(생성 레코드 정리에 사용).
+
+        인증 헤더(Bearer 등)는 모든 쓰기 종류에 함께 실어, 쓰기가 인증을 요구하는
+        앱(주스숍 등)에서도 '저장'이 실제로 일어나게 한다(미인증이면 저장 실패→미탐).
+        """
         auth_headers = {k: v for k, v in dict(target.write_headers or {}).items()}
         if target.write_kind == "header":
             # 헤더 벡터: 지정 헤더(write_param)에 페이로드 주입(True-Client-IP 류).
@@ -77,32 +80,65 @@ class StoredXSSDetector(Detector):
             kwargs: dict = {"headers": headers, "cookies": cookies, "timeout": self.timeout}
             if target.body_template:
                 kwargs["json"] = dict(target.body_template)
-            requests.request((target.method or "GET").upper(), target.write_url, **kwargs)
+            return requests.request((target.method or "GET").upper(), target.write_url, **kwargs)
         elif target.write_kind == "json_body":
             body = dict(target.body_template)
             body[target.write_param] = payload
-            requests.request((target.method or "POST").upper(), target.write_url,
-                            json=body, cookies=cookies, headers=auth_headers,
-                            timeout=self.timeout)
+            return requests.request((target.method or "POST").upper(), target.write_url,
+                                    json=body, cookies=cookies, headers=auth_headers,
+                                    timeout=self.timeout)
         elif target.write_kind == "form_body":
             # urlencoded 폼 POST(전통 MPA: 블로그/댓글 등). body_template 로 형제 필드 유지.
             body = dict(target.body_template)
             body[target.write_param] = payload
-            requests.request((target.method or "POST").upper(), target.write_url,
-                            data=body, cookies=cookies, headers=auth_headers,
-                            timeout=self.timeout)
+            return requests.request((target.method or "POST").upper(), target.write_url,
+                                    data=body, cookies=cookies, headers=auth_headers,
+                                    timeout=self.timeout)
         else:  # query
             from ..core.urls import set_query_param
-            requests.get(set_query_param(target.write_url, target.write_param, payload),
-                        cookies=cookies, headers=auth_headers, timeout=self.timeout)
+            return requests.get(set_query_param(target.write_url, target.write_param, payload),
+                                cookies=cookies, headers=auth_headers, timeout=self.timeout)
+
+    def _cleanup_created(self, target: StoredXSSTarget, resp, cookies: dict) -> str:
+        """프로브가 **생성한(POST) 레코드**를 관측 후 best-effort 로 삭제한다.
+
+        저장형 XSS 쓰기가 자원을 생성(예: 주스숍 `POST /api/Products`)하면, 정리하지 않을 때
+        payload 레코드가 **영구 잔존·누적**해 앱 상태를 오염/파괴한다(실제 사고: 필수 필드가
+        null 인 제품 생성 → `/api/Products` listing 500 → 제품 그리드·DOM XSS 싱크 렌더 불능).
+        따라서 생성형(POST) 쓰기는 **쓰기 응답의 식별자**로 `DELETE write_url/{id}` 를 시도한다.
+
+        PATCH/PUT(기존 레코드 수정)·GET/헤더 쓰기는 **삭제하지 않는다** — 실데이터 파괴 방지.
+        삭제 권한이 없거나 식별자를 못 찾으면 조용히 스킵(탐지에는 영향 없음, 상태만 기록).
+        """
+        if resp is None or (target.method or "POST").upper() != "POST":
+            return "skip(비생성)"
+        try:
+            data = resp.json()
+        except Exception:  # noqa: BLE001 - JSON 아니면 식별자 추출 불가
+            return "skip(비JSON응답)"
+        rid = None
+        if isinstance(data, dict):
+            d = data.get("data", data)
+            if isinstance(d, dict):
+                rid = d.get("id", d.get("_id"))
+        if rid in (None, ""):
+            return "skip(식별자없음)"
+        del_url = target.write_url.rstrip("/") + f"/{rid}"
+        try:
+            r = requests.delete(del_url, cookies=cookies,
+                                headers=dict(target.write_headers or {}), timeout=self.timeout)
+            return f"삭제시도({rid}):HTTP {r.status_code}"
+        except Exception as exc:  # noqa: BLE001 - 정리 실패는 탐지를 막지 않음
+            return f"삭제실패({rid}):{str(exc)[:40]}"
 
     def run(self, session, target: StoredXSSTarget) -> list[Finding]:  # type: ignore[override]
         # 저장형 전용 프로브: 본문 컨텍스트 + 단일따옴표 없는 벡터(인젝터블 저장 백엔드 호환).
         probe = build_probe_stored()
+        cookies = self._cookies(session) if session else {}
 
-        # 1) 쓰기: 페이로드 저장
+        # 1) 쓰기: 페이로드 저장(응답을 받아 생성 레코드 정리에 쓴다)
         try:
-            self._write(target, probe.payload, self._cookies(session) if session else {})
+            resp = self._write(target, probe.payload, cookies)
         except Exception as exc:  # noqa: BLE001
             return [Finding(
                 vuln_type=self.vuln_type,
@@ -112,39 +148,45 @@ class StoredXSSDetector(Detector):
                                   detail={"error": str(exc)[:200]}),
             )]
 
-        # 2) 읽기: 조회 뷰(들)를 순회 로드해 공용 오라클로 실행/파싱 확인
-        #    (저장된 값이 어느 화면에서 터질지 모를 수 있어 여러 뷰를 본다 — 실행>파싱 우선)
-        hit_url, res = observe_urls(session.driver, probe, target.views(), settle=self.settle,
-                                    spa_settle=self.spa_settle, spa_polls=self.spa_polls)
-        if res.executed:
-            signal, confidence = "stored-executed", 0.95
-        elif res.parsed:
-            signal, confidence = "stored-parsed", 0.8
-        else:
-            return []  # 저장은 됐으나 어느 조회 뷰에서도 실행/파싱 안 됨 → 취약 아님
+        # 2) 읽기 → 3) 정리: 조회로 실행/파싱 확인한 **뒤** 생성 레코드를 삭제한다(순서 중요 —
+        #    관측 전에 지우면 저장 콘텐츠가 사라져 미탐). finally 로 미탐·예외 경로에서도 반드시 정리.
+        #    cleanup 딕셔너리는 참조로 finding detail 에 실어, finally 의 갱신이 그대로 반영된다.
+        cleanup = {"status": "미시도"}
+        try:
+            hit_url, res = observe_urls(session.driver, probe, target.views(), settle=self.settle,
+                                        spa_settle=self.spa_settle, spa_polls=self.spa_polls)
+            if res.executed:
+                signal, confidence = "stored-executed", 0.95
+            elif res.parsed:
+                signal, confidence = "stored-parsed", 0.8
+            else:
+                return []  # 저장은 됐으나 어느 조회 뷰에서도 실행/파싱 안 됨 → 취약 아님
 
-        view = hit_url or target.view_url
-        return [Finding(
-            vuln_type=self.vuln_type,
-            location={"url": view, "method": "GET", "param": target.write_param},
-            signal=signal,
-            confidence=confidence,
-            evidence=Evidence(
-                request=f"WRITE {target.method} {target.write_url} [{target.write_param}] "
-                        f"→ VIEW GET {view}",
-                response_excerpt=res.excerpt,
-                detail={"payload": probe.payload, "dom_parsed_count": res.parsed_count,
-                        "script_executed": res.executed,
-                        "write_url": target.write_url, "view_url": view,
-                        "views_checked": target.views()},
-            ),
-            repro_steps=[
-                f"쓰기: {target.write_param} 에 페이로드 저장 → {target.write_url}",
-                f"읽기: 조회 페이지 로드 → {view}",
-                "조회 페이지에서 저장된 스크립트의 DOM 파싱/실행 확인",
-            ],
-            preconditions={"type": "stored", "write": target.write_url, "view": view},
-        )]
+            view = hit_url or target.view_url
+            return [Finding(
+                vuln_type=self.vuln_type,
+                location={"url": view, "method": "GET", "param": target.write_param},
+                signal=signal,
+                confidence=confidence,
+                evidence=Evidence(
+                    request=f"WRITE {target.method} {target.write_url} [{target.write_param}] "
+                            f"→ VIEW GET {view}",
+                    response_excerpt=res.excerpt,
+                    detail={"payload": probe.payload, "dom_parsed_count": res.parsed_count,
+                            "script_executed": res.executed,
+                            "write_url": target.write_url, "view_url": view,
+                            "views_checked": target.views(), "cleanup": cleanup},
+                ),
+                repro_steps=[
+                    f"쓰기: {target.write_param} 에 페이로드 저장 → {target.write_url}",
+                    f"읽기: 조회 페이지 로드 → {view}",
+                    "조회 페이지에서 저장된 스크립트의 DOM 파싱/실행 확인",
+                ],
+                preconditions={"type": "stored", "write": target.write_url, "view": view},
+            )]
+        finally:
+            # 미탐·예외·정상 모든 경로에서 생성 레코드 정리(cleanup 참조가 위 detail 에 반영됨).
+            cleanup["status"] = self._cleanup_created(target, resp, cookies)
 
     @staticmethod
     def _excerpt(src: str, marker: str, span: int = 80) -> str:
