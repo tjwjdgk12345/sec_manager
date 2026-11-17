@@ -27,13 +27,64 @@ def _esc(s: Any) -> str:
     return html.escape(str(s))
 
 
+def _fmt_dur(secs: float) -> str:
+    """초 → '1시간 3분 20초' 류 사람이 읽는 표기(0 자리는 생략)."""
+    secs = int(round(secs))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    parts = []
+    if h:
+        parts.append(f"{h}시간")
+    if m:
+        parts.append(f"{m}분")
+    if s or not parts:
+        parts.append(f"{s}초")
+    return " ".join(parts)
+
+
 def generate_html(candidates: list[Any], target: str,
                   stages: list[dict] | None = None,
                   title: str = "웹취약점 AI Agent — 실측 리포트",
-                  near_misses: list[Any] | None = None) -> str:
+                  near_misses: list[Any] | None = None,
+                  timings: list | None = None,
+                  usage: dict | None = None) -> str:
     stages = stages or []
     near_misses = near_misses or []
+    timings = timings or []
+    usage = usage or {}
     verified = sum(1 for c in candidates if c.finding.verified)
+
+    # 실행 통계(걸린 시간 · LLM 토큰) — 시간 병목·비용 투명화
+    stats_html = ""
+    total_s = sum(s for _n, s in timings)
+    if timings or usage.get("calls"):
+        pills = []
+        if total_s:
+            pills.append(f'<div class="pill"><b>{_fmt_dur(total_s)}</b><br>총 소요</div>')
+        if usage.get("calls"):
+            pills.append(f'<div class="pill"><b>{usage.get("total", 0):,}</b><br>LLM 토큰(합계)</div>')
+            pills.append(f'<div class="pill"><b>{usage.get("calls", 0):,}</b><br>LLM 호출</div>')
+        rows = "".join(
+            f'<tr><td>{_esc(nm)}</td><td>{secs:.1f}s</td>'
+            f'<td>{(secs / total_s * 100 if total_s else 0):.1f}%</td></tr>'
+            for nm, secs in timings
+        )
+        tok_line = ""
+        if usage.get("calls"):
+            tok_line = (
+                f'<div class="nm-note">LLM(qwen 등) 토큰: 프롬프트 '
+                f'{usage.get("prompt", 0):,} + 생성 {usage.get("completion", 0):,} '
+                f'= 합계 {usage.get("total", 0):,} · {usage.get("calls", 0):,}회 호출 · '
+                f'콜당 평균 {(total_s / usage["calls"]):.1f}s</div>'
+            ) if usage.get("calls") and total_s else ""
+        stats_html = (
+            '<h2 style="font-size:15px;color:var(--mut)">실행 통계</h2>'
+            f'<div class="counts">{"".join(pills)}</div>'
+            + tok_line
+            + ('<table class="nm-tbl"><thead><tr><th>단계</th><th>소요</th>'
+               '<th>비중</th></tr></thead><tbody>' + rows + '</tbody></table>'
+               if rows else "")
+        )
 
     # 파이프라인 단계 칩
     stage_html = "".join(
@@ -157,6 +208,7 @@ def generate_html(candidates: list[Any], target: str,
         title=_esc(title), target=_esc(target), today=date.today().isoformat(),
         total=len(candidates), verified=verified,
         stages=stage_html, cards="".join(cards), near_misses=nm_html,
+        stats=stats_html,
     )
 
 
@@ -241,6 +293,7 @@ padding-top:14px}}
 </div>
 <h2 style="font-size:15px;color:var(--mut)">파이프라인</h2>
 <div class="flow">{stages}</div>
+{stats}
 <h2 style="font-size:15px;color:var(--mut)">발견 (확정 · 0 FP)</h2>
 {cards}
 {near_misses}

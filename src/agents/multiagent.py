@@ -160,10 +160,20 @@ def _priority(ip: Any, t: Any) -> int:
 
 
 def _dedup_by_endpoint(items: list, route_param: str | None = None) -> list:
-    """엔드포인트(경로)당 가장 유망한 대상 하나만 — 예산을 distinct 엔드포인트로 넓게."""
+    """엔드포인트(경로)당 가장 유망한 대상 하나만 — 단, **주입 채널(kind)이 다르면 별개로 유지**.
+
+    query(GET 쿼리)·json_body(JSON 본문)·form_body(urlencoded 본문)·header·cookie·path_self 는
+    서버에 가 닿는 경로가 달라 같은 (path,param)이라도 서로를 대체하지 못한다 → 채널별 각각 검사.
+    GET 쿼리 채널(query·api_param)만 기본으로 병합하고 나머지는 `#kind` 로 분리한다. 안 그러면
+    예: DVWA `/vulnerabilities/sqli/?id` 는 GET 쿼리 SQLi 인데, 표면자문이 같은 id 를 json_body 로
+    과대제안 → 한 엔드포인트로 병합돼 SQLi 전문가가 JSON 본문만 쏘고 진짜 GET 쿼리 SQLi 를 통째로
+    놓친다(실측 FN). 예산은 여전히 distinct (엔드포인트×채널) — 드롭이 아니라 분리."""
     best: dict = {}
     for pr, ip, t in items:
         ep = _endpoint_key(t.url, route_param)       # 라우팅-인식 키(쿼리라우팅 앱 붕괴 방지)
+        kind = getattr(t, "kind", "") or "query"
+        if kind not in ("query", "api_param"):       # GET 쿼리 외 채널은 분리(둘 다 검사)
+            ep += f"#{kind}"
         if ep not in best or pr < best[ep][0]:
             best[ep] = (pr, ip, t)
     return sorted(best.values(), key=lambda x: x[0])
@@ -271,10 +281,13 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
         #   단순 '있음'이 아니라 '기준과 다름'으로 비교 → 페이지 텍스트의 ambient DB 단어
         #   (예: 'sqlite' 가 힌트에 박힌 페이지)가 기준에도 매칭돼 생기는 사각을 없앤다.
         #   (기준이 오류 없음이면 base_err=None → 어떤 오류든 신규 = 기존 동작, Juice 무영향.)
-        for o in sink:
-            e = o.get("db_error")
-            if e and e != base_err and _SQLI_SPECIAL.search(str(o.get("value", ""))):
-                return "db_error", f"db_error={e} (value={o.get('value')!r}, 기준={base_err})"
+        #   단 **기준 프로브 자체가 없으면**(plain=[]) 차등 불가 → db_error 원자 건너뜀
+        #   ('base_err=None=오류없음'과 '기준부재'를 구분; ambient 'sqlite' 상존 페이지 FP 차단).
+        if plain:
+            for o in sink:
+                e = o.get("db_error")
+                if e and e != base_err and _SQLI_SPECIAL.search(str(o.get("value", ""))):
+                    return "db_error", f"db_error={e} (value={o.get('value')!r}, 기준={base_err})"
         # 원자2: 시간기반 — SLEEP(n) 지연이 baseline·SLEEP(0) 대조군보다 충분히 큼(마진 큼)
         hi = [o.get("elapsed_ms", 0) for o in sink if o.get("value")
               and re.search(r"sleep\(\s*[1-9]", str(o["value"]), re.I)]
@@ -344,15 +357,22 @@ _JUDGE_POSITIVES = False
 # mt_raw(날것 7b)와 다름 — 코드가 증거카드(정량 산수)는 여전히 계산. SQLi/XSS 만 적용
 # (IDOR 는 교차접근=사실 판정이라 scaffold 무의미 → 결정론 유지). 기본 False.
 _SCAFFOLD_ONLY = False
+# 연구 토글(사용자결정 2026-11-17): llm_scaffold 모드에서 '결정론 atom 게이트'를 먼저 둘지.
+# 기본 False = 순수 scaffold — executed/db_error 포함 모든 판정을 N=3 LLM 투표로 넘긴다
+# ("결정론 없이 scaffold만으로 되는가" 가설 검증). True 면 atom 이 결정적 신호를 LLM 없이 먼저
+# 확정(구 기본, 탐지기급 신뢰도 유지). IDOR 은 무관(항상 atom 고정). 수치 재확인(time/boolean)은
+# 투표 경로에서 여전히 코드가 수행("수치비교는 코드").
+_ATOM_GATE = False
 
 
 def set_judge_mode(mode: str, judge_positives: bool = False,
-                   scaffold_only: bool = False) -> None:
+                   scaffold_only: bool = False, atom_gate: bool = False) -> None:
     """판정층 arm 설정(연구 토글). run_multiagent_scan 가 스캔 시작 시 호출."""
-    global _JUDGE_MODE, _JUDGE_POSITIVES, _SCAFFOLD_ONLY
+    global _JUDGE_MODE, _JUDGE_POSITIVES, _SCAFFOLD_ONLY, _ATOM_GATE
     _JUDGE_MODE = (mode or "llm_scaffold").strip()
     _JUDGE_POSITIVES = bool(judge_positives)
     _SCAFFOLD_ONLY = bool(scaffold_only)
+    _ATOM_GATE = bool(atom_gate)
 
 
 def _llm_rejudge_positive(vuln: str, raw_reg: ToolRegistry, model: str, verbose: bool,
@@ -659,6 +679,30 @@ def _reconfirm_boolean(raw_reg: ToolRegistry, verbose: bool) -> bool:
     return ok
 
 
+def _db_error_novel(sink: list) -> bool:
+    """db_error 신규성 재확인 — 기준값(평범)엔 없던 오류가 특수문자 변형에서 **새로** 나타남.
+
+    응답에 상존하는 ambient DB 문자열(예: bWAPP 내비 'SQL Injection (SQLite)' 링크)이 기준값에도
+    매칭돼 생기는 오탐을 차단한다. _atom_check 의 db_error 노벨티 가드(e != base_err)와 **동일 규칙**을
+    순수 scaffold 경로에도 대칭으로 적용 — time-delay·boolean 은 _reconfirm_* 코드 백스톱이 있으나
+    db_error 만 없어, 7b 가 상존 문자열을 주입오류로 오판하면 그대로 통과하던 공백을 메운다.
+    """
+    plain = [o for o in sink if o.get("value") is not None
+             and not _SQLI_SPECIAL.search(str(o.get("value")))]
+    if not plain:
+        # 깨끗한 기준 프로브가 전혀 없음(모든 값이 특수문자) → 차등(신규성) 판단 불가 → 확정 안 함.
+        # 'base_err=None'을 '오류 없음'이 아니라 '기준 부재'로 구분: ambient DB문자열이 모든
+        # 프로브에 동일하게 박힌 페이지(예: commandi_blind.php 의 내비 'SQLite' 링크)를 전부
+        # '신규'로 보던 사각을 메운다. (기준이 '있고' 오류만 없던 정당 error-based 는 아래서 유지.)
+        return False
+    base_err = plain[0].get("db_error")
+    for o in sink:
+        e = o.get("db_error")
+        if e and e != base_err and _SQLI_SPECIAL.search(str(o.get("value", ""))):
+            return True
+    return False
+
+
 def _apply_atom(vuln: str, sink: list, raw_reg: ToolRegistry, verbose: bool) -> tuple[str, str]:
     """_atom_check + 수치신호(time-delay·boolean) 결정론 재확인(노이즈/변동 백스톱). 실패 시 음성."""
     sig, reason = _atom_check(vuln, sink)
@@ -686,18 +730,29 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
             else (allowed[0] if said and allowed else "")
         return {"vulnerable": said, "signal": sig,
                 "reason": llm_said.get("reason") or "", "source": "llm-raw"}
-    if mode == "llm_scaffold":                           # 탐지기 양성=결정론 유지, 음성 longtail 만 scaffold
-        # 코드(atom)가 확정 신호(executed/db_error/boolean-diff/time-delay)를 내면 그 '사실'을
-        # 그대로 확정 — 수치 비교는 코드 몫(window 마커 HIT·기준엔 없던 신규 db_error 등은
-        # 판단이 아니라 관측). 이렇게 해야 결정론 탐지기와 같은 신호·신뢰도 등급이 된다.
-        sig, reason = _apply_atom(vuln, sink, raw_reg, verbose)
-        if sig:
-            if verbose:
-                print(f"    [scaffold] atom 확정 신호 → 결정론 유지: {sig}")
-            return {"vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}
-        # atom 음성(longtail): 증거카드 + N=3 자기일관성 투표로 LLM 이 1차 판정.
+    if mode == "llm_scaffold":                           # 기본=순수 scaffold(executed 포함 전부 LLM 투표)
+        # (옵션 _ATOM_GATE) 코드(atom)가 확정 신호(executed/db_error/boolean-diff/time-delay)를
+        # 내는 지점을 LLM 없이 먼저 확정 — window 마커 HIT·신규 db_error 는 '판단'이 아니라
+        # '관측'이라 탐지기급 신뢰도로 둔다. 기본 False(순수 scaffold): executed 포함 전부 투표로.
+        if _ATOM_GATE:
+            sig, reason = _apply_atom(vuln, sink, raw_reg, verbose)
+            if sig:
+                if verbose:
+                    print(f"    [scaffold] atom 게이트 확정 신호 → 결정론 유지: {sig}")
+                return {"vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}
+        # 순수 scaffold(또는 atom 게이트 음성 longtail): 증거카드 + N=3 자기일관성 투표로 LLM 판정.
         card = _evidence_card(vuln, sink)
         v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
+        # 신뢰 신호 우선(코드): LLM 이 '취약'을 투표했으면, LLM 이 고른 신호가 무엇이든 **신규
+        # db_error(기준 대비 새 오류)가 sink 에 있으면 그걸로 확정**한다. db_error 는 재현이 가장
+        # 안정적인 신호인데, LLM 이 같은 sink 의 SLEEP 지연을 보고 time-delay 로 투표→그게 jitter 로
+        # 기각되면 solid 한 db_error 를 통째로 놓치던 공백을 메운다("신호 선택도 수치는 코드").
+        # 실측(DVWA /vulnerabilities/sqli/?id): 기준 'mysql' vs 주입 'sql syntax' → 신규. 신규성
+        # 가드(기준과 다른 오류 + 깨끗한 기준 존재)라 ambient-문자열 0-FP 는 유지.
+        if v.get("vulnerable") and vuln == "sqli" and _db_error_novel(sink):
+            return {"vulnerable": True, "signal": "db_error",
+                    "source": "llm-scaffold(db_error확정)",
+                    "reason": "LLM 취약 투표 + 신규 db_error(기준 대비 새 오류) 결정론 확인"}
         # time-delay·boolean 은 순수 수치신호 → LLM 투표로 확정 금지("수치비교는 코드"). 결정론
         # 재확인(반복·재현)을 통과해야만 유지, 아니면 기각(노이즈/페이지변동 FP 차단).
         if v.get("vulnerable") and v.get("signal") == "time-delay" \
@@ -708,6 +763,13 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                 and not _reconfirm_boolean(raw_reg, verbose):
             return {"vulnerable": False, "signal": "", "source": "llm-scaffold(bool-reject)",
                     "reason": "LLM 투표 boolean → 결정론 재확인 실패(페이지 변동/eval) → 기각"}
+        # db_error 는 '응답에 DB오류 문자열 존재'라 **차등(신규성)**으로만 의미가 있는데 순수 scaffold
+        # 엔 코드 백스톱이 없었다(time/boolean 과 비대칭). 기준값에도 있는 상존 문자열(내비 'SQLite'
+        # 등)을 7b 가 주입오류로 오판하는 FP 차단 — 신규성 재확인 실패 시 기각("심볼릭 비교는 코드").
+        if v.get("vulnerable") and v.get("signal") in ("db_error", "error-based") \
+                and not _db_error_novel(sink):
+            return {"vulnerable": False, "signal": "", "source": "llm-scaffold(dberr-reject)",
+                    "reason": "LLM 투표 db_error → 기준값에도 존재(ambient DB문자열)/신규성 없음 → 기각"}
         return {"vulnerable": v["vulnerable"], "signal": v["signal"],
                 "reason": v["reason"], "source": "llm-scaffold"}
     if mode == "llm_hybrid":                             # 자기일관성 + 적대검증(정성신호에만)
@@ -1673,6 +1735,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         judge_mode: str = "llm_scaffold",
                         judge_positives: bool = False,
                         scaffold_only: bool = True,
+                        atom_gate: bool = False,
                         admin: Any = None,
                         allow_writes: bool = True) -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
@@ -1688,7 +1751,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     (가설 "scaffold 만으로도 탐지기급?"). mt_raw 와 달리 코드가 증거카드는 계산. IDOR 는 결정론 유지.
     """
     auth = auth or []
-    set_judge_mode(judge_mode, judge_positives, scaffold_only)   # 판정층: llm_scaffold 기본
+    set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate)   # 판정층: llm_scaffold 기본
     if verbose:
         _jd = {"atom": "결정론 심볼릭(선택형 기준점)", "llm": "7b conclude 나이브",
                "llm_verify": "자기일관성+적대검증(순수 LLM)",
@@ -1697,7 +1760,10 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
         _jp = " + 탐지기 양성도 LLM 재판정(연구)" if judge_positives and judge_mode != "atom" else ""
         _so = " + 탐지기 스킵·scaffold 1차판정(SQLi/XSS, 기본)" \
             if scaffold_only and judge_mode != "atom" else ""
-        print(f"    [판정층] judge_mode={judge_mode} — {_jd}{_jp}{_so}")
+        _ag = " + atom 게이트 ON(결정적 신호는 LLM 없이 확정)" \
+            if atom_gate and judge_mode == "llm_scaffold" else " + 순수 scaffold(executed 포함 전부 LLM 투표)" \
+            if judge_mode == "llm_scaffold" else ""
+        print(f"    [판정층] judge_mode={judge_mode} — {_jd}{_jp}{_so}{_ag}")
     findings: list[Finding] = []
     ips = [ip for ip in (getattr(profile, "input_points", []) or []) if not _is_noise(ip)]
 
@@ -1714,7 +1780,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             continue
         if "sqli" in hint and t.kind in ("query", "json_body", "form_body"):
             sqli_q.append((_priority(ip, t), ip, t))
-        if "xss" in hint and t.kind == "query":
+        if "xss" in hint and t.kind in ("query", "path_self"):   # path_self = PHP_SELF 경로 반사
             xss_q.append((_priority(ip, t), ip, t))
     sqli_q = _dedup_by_endpoint(sqli_q, route_param)   # distinct 엔드포인트 — 전부 돈다(드롭 아님)
     xss_q = _dedup_by_endpoint(xss_q, route_param)

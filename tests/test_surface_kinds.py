@@ -53,6 +53,47 @@ def test_websocket_kind_detected():
     assert ws and "socket.io" in ws[0].location, ws
 
 
+def _profile_phpself():
+    # 폼 action 이 자기 경로(PHP_SELF)로 반사되는 스크립트 페이지 → path_self 후보
+    page = PageProfile(
+        url="http://h/xss_php_self.php", final_url="http://h/xss_php_self.php",
+        title="", depth=0,
+        forms=[FormInfo(action="http://h/xss_php_self.php", method="GET",
+                        inputs=[InputField(name="firstname", type="text")])],
+    )
+    # action 이 다른 경로인 스크립트 페이지(자기반사 아님 → path_self 아님)
+    other = PageProfile(
+        url="http://h/login.php", final_url="http://h/login.php", title="", depth=0,
+        forms=[FormInfo(action="http://h/do_login.php", method="POST",
+                        inputs=[InputField(name="user", type="text")])],
+    )
+    # 스크립트 확장자 아님(.html) + 자기 action → 확장자 게이트로 제외
+    html = PageProfile(
+        url="http://h/page.html", final_url="http://h/page.html", title="", depth=0,
+        forms=[FormInfo(action="http://h/page.html", method="GET",
+                        inputs=[InputField(name="q", type="text")])],
+    )
+    crawl = CrawlResult(seed="http://h/", scope_host="h", pages={
+        page.url: page, other.url: other, html.url: html})
+    net = NetworkProfile(scope_host="h", requests=[])
+    return build_web_profile("http://h/", crawl, net)
+
+
+def test_path_self_detected_on_php_self_reflection():
+    prof = _profile_phpself()
+    ps = [ip for ip in prof.input_points if ip.kind == "path_self"]
+    locs = {ip.location for ip in ps}
+    assert "/xss_php_self.php" in locs, ps            # 자기반사 .php → 발견
+    assert all(ip.vuln_hint == ["xss"] for ip in ps), ps
+
+
+def test_path_self_not_on_foreign_action_or_nonscript():
+    prof = _profile_phpself()
+    locs = {ip.location for ip in prof.input_points if ip.kind == "path_self"}
+    assert "/login.php" not in locs, locs            # action 이 타 경로 → 아님
+    assert "/page.html" not in locs, locs            # 스크립트 확장자 아님 → 아님
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]

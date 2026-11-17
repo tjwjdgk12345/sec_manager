@@ -157,6 +157,10 @@ def main() -> None:
                     "투표)가 SQLi/XSS **1차 판정**. mt_raw(날것 7b)와 다름 — 코드가 증거카드(정량 산수)는 "
                     "계산. IDOR 는 결정론(atom) 유지. --agent 모드 전용·atom 모드엔 무효. (증거 없으면 '아님'). "
                     "주스숍 end-to-end 5건 0FP 확인. --no-scaffold-only 로 탐지기-우선 복구.")
+    ap.add_argument("--atom-gate", action="store_true",
+                    help="[옵션, 기본 OFF=순수 scaffold] llm_scaffold 모드에서 결정적 신호(executed/db_error/"
+                    "boolean/time)를 LLM 투표 전에 결정론(atom)으로 먼저 확정 — 탐지기급 신뢰도 유지(구 기본 동작). "
+                    "기본은 OFF 라 executed 포함 전부 N=3 LLM 투표로 판정('순수 scaffold'). IDOR 은 무관(항상 atom).")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
@@ -177,6 +181,11 @@ def main() -> None:
     ap.add_argument("--max-pages", type=int, default=None,
                     help="크롤 페이지 예산. 적응형(기본)에선 '안전 상한'(미지정 시 100), "
                     "--no-adaptive-pages 에선 '고정 예산'(미지정 시 15)")
+    ap.add_argument("--max-depth", type=int, default=1,
+                    help="링크 크롤 깊이 [기본 1]. 공격 표면이 깊은 링크 트리(예: 중첩 인덱스→"
+                    "파라미터 엔드포인트, Firing Range 류)로 노출되는 사이트는 2+ 로 올린다. "
+                    "주 타깃(SPA라우트·드롭다운열거·시드로 표면화)은 1로 충분. 올릴수록 페이지 "
+                    "폭발 주의 — 적응형 크롤이 신규 주입면 정체 시 조기종료로 바운드.")
     ap.add_argument("--adaptive-pages", default=True, action=argparse.BooleanOptionalAction,
                     help="적응형 크롤 예산 [기본 ON]: 고정 페이지수 대신, 새 주입면(엔드포인트/폼)이 "
                     "patience 회 정체되면 조기종료하고 상한까지 확장(메뉴 많은 MPA 커버리지↑, SPA 무영향). "
@@ -300,7 +309,7 @@ def main() -> None:
         _max_pages = args.max_pages if args.max_pages is not None else (
             100 if args.adaptive_pages else 15)
         _runner = ReconRunner(
-            headless=args.headless, max_depth=1, max_pages=_max_pages,
+            headless=args.headless, max_depth=args.max_depth, max_pages=_max_pages,
             adaptive_pages=args.adaptive_pages,
             keep_fragment=args.spa,            # None → explorer 가 시드 보고 자동 결정
             login_creds=_crawl_login,
@@ -480,7 +489,8 @@ def main() -> None:
                     advisor=poc_adv, poc_fixed=not args.poc_llm_only,
                     run_exploit=args.exploit, judge_mode=args.judge,
                     judge_positives=args.judge_positives,
-                    scaffold_only=args.scaffold_only, admin=admin_ctx,
+                    scaffold_only=args.scaffold_only, atom_gate=args.atom_gate,
+                    admin=admin_ctx,
                     allow_writes=_allow_writes)
             report = ScanReport(findings=a_find, near_misses=[])
             print(f"    멀티에이전트: 취약 판정 {len(a_find)}")
@@ -587,15 +597,19 @@ def main() -> None:
             from src.agent.report_advisor import LLMReportAdvisor
             report_advisor = LLMReportAdvisor(verbose=True)
         md = ReportGenerator(advisor=report_advisor).generate(
-            rep.candidates, target=base, near_misses=report_near_misses)
+            rep.candidates, target=base, near_misses=report_near_misses,
+            timings=timings, usage=_Olc.usage())
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(md, encoding="utf-8")
         print(f"    저장: {args.out} ({len(md)} bytes)")
 
         # 6b) 리포트(HTML 시각) — [6/6] 안의 같은 단계(별도 헤더 없음)
         print("    — HTML 시각 리포트 생성 —")
+        # 리포트에 실행 통계(걸린 시간·LLM 토큰) 표기 — 최종 집계 직전 값(마지막 리포트
+        # lap 은 ~0s 라 무시 가능). 투명화: 시간 병목·토큰 비용을 리포트에서 바로 확인.
         htmlr = generate_html(rep.candidates, target=base, stages=stages,
-                              near_misses=report_near_misses)
+                              near_misses=report_near_misses,
+                              timings=timings, usage=_Olc.usage())
         Path(args.html).write_text(htmlr, encoding="utf-8")
         print(f"    저장: {args.html} ({len(htmlr)} bytes)")
 

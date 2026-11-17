@@ -12,6 +12,8 @@ PageExplorer(페이지 구조)와 NetworkCollector(네트워크 경로)의 결�
   - api_param  : XHR/Fetch API 의 쿼리 파라미터 (GET)
   - json_body  : XHR/Fetch API 의 JSON 본문 필드 (POST/PUT/PATCH) — 현대 API 공격면
   - path_id    : 경로에 박힌 식별자(숫자/UUID) — 주로 IDOR 후보
+  - path_self  : 서버 스크립트가 요청 경로(PHP_SELF/REQUEST_URI)를 응답에 되비추는 채널 —
+                 '경로 자체'가 입력(쿼리 파라미터 아님). 폼 action==자기경로 시그니처로 발견, XSS 후보
   - header     : 요청 헤더 값(User-Agent/Referer/X-Forwarded-For 등 주입 후보)
   - cookie     : 관찰된 쿠키 값
   - file_upload: 파일 업로드 폼 필드(표면 인식 — 파일명/Content-Type 공격면)
@@ -274,6 +276,52 @@ def build_web_profile(
                     example_value=prof.param_values.get(pname),
                 )
             )
+
+    # 2b) 링크의 쿼리 파라미터 → query 입력 지점 (방문 안 해도 승격)
+    #     사이트가 파라미터화된 엔드포인트를 '링크'로 노출하면(예: Firing Range 의
+    #     /reflected/parameter/body?q=a, 중첩 인덱스 하위 링크 등), 크롤이 그 링크를 방문하지
+    #     않았어도 href 의 쿼리키를 주입면으로 올린다. 구조(href 에 ?param=)만 보고 올리므로
+    #     특정 앱 과적합 아님 — 깊은 링크 트리(max_depth 한계)·적응형 조기종료로 못 밟은 표면 보완.
+    #     source 에 full href 를 실어 깨끗한 baseline(형제 파라미터 유지), add() 선착순 dedup 이
+    #     이미 방문/폼으로 올라온 건 흡수한다.
+    _seen_linkq: set = set()
+    for prof in crawl.pages.values():
+        for link in getattr(prof, "links", []) or []:
+            if not getattr(link, "in_scope", False):
+                continue
+            lp = urlsplit(link.url)
+            if not lp.query:
+                continue
+            loc = _page_location(link.url)
+            hint = ["xss"] if "#/" in loc else ["xss", "sqli", "idor"]
+            for pname, pval in parse_qsl(lp.query, keep_blank_values=True):
+                if not pname or (loc, pname) in _seen_linkq:
+                    continue
+                _seen_linkq.add((loc, pname))
+                add(InputPoint(
+                    kind="query", method="GET", location=loc, param=pname,
+                    source=f"link:{link.url}", vuln_hint=hint,
+                    example_value=pval or None))
+
+    # 2c) 자기-경로 반사(PHP_SELF 류) → path_self 입력 지점
+    #     서버 스크립트가 요청 경로(PHP_SELF/REQUEST_URI)를 응답에 되비추면 '경로 자체'가 입력 채널이
+    #     된다 — 쿼리 파라미터가 아니라서 param 기반 표면 밖(구조적 사각). 시그니처: 폼 action 경로가
+    #     페이지 자신 경로와 같음(페이지가 제 경로를 action 으로 반사). 스크립트 페이지(.php/.asp*/.jsp/
+    #     .cgi/.pl)로 한정해 표면 폭증 방지. 실제 확정은 XSS 오라클(executed)이 경로에 페이로드를 얹어
+    #     검증하므로, 후보가 느슨해도(자기제출 폼) FP 로 새지 않는다(오라클이 최종 게이트).
+    _script_ext = (".php", ".asp", ".aspx", ".jsp", ".jspx", ".cgi", ".pl")
+    _seen_self: set = set()
+    for prof in crawl.pages.values():
+        ppath = urlsplit(prof.url).path
+        if not ppath or ppath in _seen_self or not ppath.lower().endswith(_script_ext):
+            continue
+        for fm in getattr(prof, "forms", []) or []:
+            if urlsplit(getattr(fm, "action", "") or "").path == ppath:
+                _seen_self.add(ppath)
+                add(InputPoint(kind="path_self", method="GET", location=ppath,
+                               param="__PATH__", source=f"page:{prof.url}",
+                               vuln_hint=["xss"]))
+                break
 
     # 3) API 엔드포인트 쿼리 파라미터 → api_param 입력 지점 (GET 만)
     #    POST/PUT/PATCH 의 본문 필드는 아래 json_body 가 담당하므로 중복 수집하지 않는다.

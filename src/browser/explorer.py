@@ -79,7 +79,7 @@ const links = linkNodes.map(a => {
 const fieldOf = (i) => ({
   name: i.getAttribute('name'),
   type: (i.getAttribute('type') || i.tagName || '').toLowerCase(),
-  id: i.id || null,
+  id: i.getAttribute('id') || null,
   placeholder: i.getAttribute('placeholder') || null,
   required: i.hasAttribute('required')
 });
@@ -87,7 +87,7 @@ const fieldOf = (i) => ({
 const forms = Array.from(document.querySelectorAll('form')).map(f => ({
   action: abs(f.getAttribute('action') || '') || abs(document.baseURI),
   method: (f.getAttribute('method') || 'get').toLowerCase(),
-  id: f.id || null,
+  id: f.getAttribute('id') || null,
   name: f.getAttribute('name') || null,
   inputs: Array.from(f.querySelectorAll('input, textarea, select')).map(fieldOf)
 }));
@@ -486,10 +486,10 @@ def profile_from_extract(
     ]
     forms = [
         FormInfo(
-            action=f.get("action") or url,
-            method=f.get("method", "get"),
-            id=f.get("id"),
-            name=f.get("name"),
+            action=_s(f.get("action")) or url,
+            method=_s(f.get("method")) or "get",
+            id=_s(f.get("id")),
+            name=_s(f.get("name")),
             inputs=[InputField(**_field(i)) for i in f.get("inputs", [])],
         )
         for f in data.get("forms", [])
@@ -509,12 +509,19 @@ def profile_from_extract(
     )
 
 
+def _s(v: Any) -> str | None:
+    """JS 추출값을 안전한 문자열로 강제 — 비문자열(예: name='id' 컨트롤이 form.id 를
+    clobbering 해 돌아온 WebElement)은 None 으로. 한 필드가 recon 전체(asdict/직렬화)를
+    죽이는 것을 막는 범용 방어. 앱 비특정."""
+    return v if isinstance(v, str) else None
+
+
 def _field(raw: dict[str, Any]) -> dict[str, Any]:
     """JS에서 온 필드 dict를 InputField 인자로 정리."""
     return {
-        "name": raw.get("name"),
-        "type": raw.get("type"),
-        "id": raw.get("id"),
-        "placeholder": raw.get("placeholder"),
+        "name": _s(raw.get("name")),
+        "type": _s(raw.get("type")),
+        "id": _s(raw.get("id")),
+        "placeholder": _s(raw.get("placeholder")),
         "required": bool(raw.get("required")),
     }

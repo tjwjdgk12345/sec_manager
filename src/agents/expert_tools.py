@@ -40,6 +40,22 @@ def _url_with_param(url: str, param: str, value: str) -> str:
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), ""))
 
 
+def _url_with_path_segment(url: str, value: str) -> str:
+    """경로 반사(PHP_SELF 류): 스크립트 경로 뒤에 값을 경로 세그먼트로 덧붙인다.
+
+    서버가 요청 경로(PHP_SELF/REQUEST_URI)를 응답에 반사하는 채널 — 쿼리 파라미터가 아니라
+    '경로 자체'가 입력이다. 쿼리/프래그먼트는 보존하고, 값은 경로 세그먼트로 URL 인코딩한다
+    (브라우저가 요청, 서버가 디코드해 반사 → 특수문자가 HTML 로 되살아나 실행).
+
+    `/` 는 인코딩하지 않는다(safe="/"): Apache 기본값 AllowEncodedSlashes Off 는 경로 안의
+    %2F 를 404 로 거부하므로, 페이로드의 닫는태그(`</script>` 등) 슬래시를 %2F 로 바꾸면 PATH_INFO
+    라우팅이 깨져 PHP_SELF 반사에 도달조차 못 한다. 리터럴 `/` 는 PATH_INFO 로 전달돼 그대로 반사됨.
+    """
+    p = urlsplit(url)
+    base_path = p.path if p.path.endswith("/") else p.path + "/"
+    return urlunsplit((p.scheme, p.netloc, base_path + quote(value, safe="/"), p.query, p.fragment))
+
+
 def _sqli_request(target: Any, value: str, cookies: dict | None = None):
     """바인딩된 타깃의 kind 에 맞게 값을 주입해 요청. query/json_body 지원.
 
@@ -122,8 +138,12 @@ def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
         )
         def xss_probe(prefix: str) -> dict[str, Any]:
             probe = xss_oracle.build_probe(prefix)
-            return _xss_observe(session, _url_with_param(target.url, target.param, probe.payload),
-                                probe, prefix)
+            # kind-aware 주입: path_self(PHP_SELF 류)는 '경로'에, 그 외는 쿼리 파라미터에.
+            if getattr(target, "kind", "query") == "path_self":
+                inject_url = _url_with_path_segment(target.url, probe.payload)
+            else:
+                inject_url = _url_with_param(target.url, target.param, probe.payload)
+            return _xss_observe(session, inject_url, probe, prefix)
 
         return reg
 

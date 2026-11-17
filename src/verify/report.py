@@ -34,9 +34,13 @@ class ReportGenerator:
         target: str = "",
         extra_headers_by_url: dict[str, dict[str, str]] | None = None,
         near_misses: list[Any] | None = None,   # 게이트가 버린 미확정 반응(전건 노출)
+        timings: list | None = None,             # [(단계명, 초)] — 실행 통계 표기용
+        usage: dict | None = None,               # LLM 토큰 집계 {calls,prompt,completion,total}
     ) -> str:
         extra_headers_by_url = extra_headers_by_url or {}
         near_misses = near_misses or []
+        timings = timings or []
+        usage = usage or {}
         verified = [c for c in candidates if c.finding.verified]
         # ④ 확정 finding 위에서 수정가이드·그룹핑·요약(배치 1콜). 실패/불가 시 정적 폴백.
         adv: dict = {}
@@ -54,7 +58,29 @@ class ReportGenerator:
         if target:
             lines.append(f"- 대상: {target}")
         lines.append(f"- 탐지 후보: {len(candidates)}건 (검증 확정 {len(verified)}건)")
+        total_s = sum(s for _n, s in timings)
+        if total_s:
+            lines.append(f"- 총 소요: {total_s:.1f}s")
+        if usage.get("calls"):
+            lines.append(
+                f"- LLM 토큰: 합계 {usage.get('total', 0):,} "
+                f"(프롬프트 {usage.get('prompt', 0):,} + 생성 {usage.get('completion', 0):,}) · "
+                f"{usage.get('calls', 0):,}회 호출"
+                + (f" · 콜당 평균 {total_s / usage['calls']:.1f}s" if total_s else "")
+            )
         lines.append("")
+
+        # 실행 통계(단계별 소요) — 시간 병목 투명화
+        if timings:
+            lines.append("## 실행 통계")
+            lines.append("")
+            lines.append("| 단계 | 소요 | 비중 |")
+            lines.append("|------|------|------|")
+            for nm, secs in timings:
+                pct = (secs / total_s * 100) if total_s else 0
+                lines.append(f"| {nm} | {secs:.1f}s | {pct:.1f}% |")
+            lines.append(f"| **합계** | **{total_s:.1f}s** | 100% |")
+            lines.append("")
 
         # 요약 표
         lines.append("## 요약")
