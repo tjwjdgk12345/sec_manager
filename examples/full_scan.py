@@ -161,6 +161,10 @@ def main() -> None:
                     help="[옵션, 기본 OFF=순수 scaffold] llm_scaffold 모드에서 결정적 신호(executed/db_error/"
                     "boolean/time)를 LLM 투표 전에 결정론(atom)으로 먼저 확정 — 탐지기급 신뢰도 유지(구 기본 동작). "
                     "기본은 OFF 라 executed 포함 전부 N=3 LLM 투표로 판정('순수 scaffold'). IDOR 은 무관(항상 atom).")
+    ap.add_argument("--llm-probe", action="store_true",
+                    help="[실험] '결정론 배터리 없이' — 고정 프로브 배터리(_SEED_PROBES sweep)를 제거하고 LLM 이 "
+                    "sql_probe/xss_probe 로 프로브 값을 스스로 적응 생성(시간 무제한 전제). 판정은 그대로 코드 "
+                    "백스톱(db_error 신규성·불리언 길이·시간 재확인). 목표=고정 배터리 수준 리콜을 LLM 주도 프로빙으로.")
     ap.add_argument("--model", default="qwen2.5:7b", help="하이브리드 모드 LLM 모델")
     ap.add_argument("--stored-xss", action="store_true",
                     help="저장형 XSS 단계 활성화(쓰기↔조회 뷰). spec 권장(--write-spec)")
@@ -490,6 +494,7 @@ def main() -> None:
                     run_exploit=args.exploit, judge_mode=args.judge,
                     judge_positives=args.judge_positives,
                     scaffold_only=args.scaffold_only, atom_gate=args.atom_gate,
+                    llm_probe=args.llm_probe,
                     admin=admin_ctx,
                     allow_writes=_allow_writes)
             report = ScanReport(findings=a_find, near_misses=[])

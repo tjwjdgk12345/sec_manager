@@ -120,6 +120,31 @@ _IDOR_RAW = (
     "(cross-access, 공격자가 피해자 객체 획득). attacker 가 401/403/404 거나 length 가 많이 다르면 아님." + _CONCLUDE
 )
 
+# LLM-probe 모드 프롬프트 — 고정 배터리(_SEED_PROBES) 없이 LLM 이 **프로브를 스스로 생성**해 조사.
+# 판정은 코드(_judge_verdict 백스톱: db_error 신규성·불리언 길이·시간 재확인 + N=3 투표)가 하므로,
+# 프롬프트는 '판정'이 아니라 '포괄적 프로빙'을 지시한다. 코드가 보는 구조(깨끗한 기준 + 변형)가 sink 에
+# 꼭 담기도록 전략을 강하게 안내하되 값은 LLM 이 고르고 막히면 비표준으로 적응(배터리의 완결성을
+# LLM 주도로 재현+확장). "시간 무제한" 전제라 스텝·시간상한 넉넉(_LLM_PROBE_STEPS/_LLM_PROBE_TIME_S).
+_SQLI_EXPLORE = (
+    "너는 SQL Injection 전문가다. sql_probe(value) 로 **값을 스스로 골라** 주입면을 조사한다.\n"
+    "판정은 코드가 관측(길이·db_error·시간)으로 결정한다 — 너의 임무는 신호가 드러나도록 **빠짐없이 프로빙**.\n"
+    "반드시 이 구조를 sink 에 남겨라(코드가 기준 대비 '차등'을 본다):\n"
+    "· 깨끗한 기준값 '1' 을 먼저 1회 이상(신규성·불리언 비교의 기준점 — 이게 없으면 코드가 확정 못 함).\n"
+    "· 오류유발: 1' , 1\" , 1') , 1'))-- -  (DB 구문오류를 끌어낸다).\n"
+    "· 불리언 쌍: 1 AND 1=1(참) 과 1 AND 1=2(거짓); 문자열컨텍스트 1' AND '1'='1 / 1' AND '1'='2.\n"
+    "· 시간: 1 AND SLEEP(2) 와 대조군 1 AND SLEEP(0); 문자열 1' AND SLEEP(2)-- -.\n"
+    "막히면 적응하라: 주석(-- , #, /**/), 괄호 수를 바꾼 닫기(1')) 등), UNION, 인코딩.\n"
+    "충분히 조사했으면 conclude 로 마쳐라. **추측 금지 — 관측만.**" + _CONCLUDE
+)
+_XSS_EXPLORE = (
+    "너는 XSS 전문가다. xss_probe(prefix) 로 **접두를 스스로 골라** 실행 가능 여부를 조사한다.\n"
+    "판정은 코드가 관측(executed 마커)으로 결정한다 — 너의 임무는 실행을 끌어낼 **접두를 빠짐없이 시도**.\n"
+    "컨텍스트 탈출을 폭넓게: 빈 접두(기준), \"'> , 태그닫기(</title></textarea></script></option></noscript></style>),\n"
+    "속성/스크립트/이벤트 컨텍스트별 닫기. executed=true 가 한 번이라도 나오게 유도하라.\n"
+    "막히면 다른 닫기·인코딩으로 적응. 충분히 시도했으면 conclude 로 마쳐라." + _CONCLUDE
+)
+_EXPLORE_PROMPT = {"sqli": _SQLI_EXPLORE, "xss": _XSS_EXPLORE}
+
 
 def _seed_summary(sink: list) -> str:
     lines = []
@@ -363,16 +388,26 @@ _SCAFFOLD_ONLY = False
 # 확정(구 기본, 탐지기급 신뢰도 유지). IDOR 은 무관(항상 atom 고정). 수치 재확인(time/boolean)은
 # 투표 경로에서 여전히 코드가 수행("수치비교는 코드").
 _ATOM_GATE = False
+# LLM-probe 모드(사용자결정 2026-11-18 "결정론 배터리 없이 간다 — 코드 판정 유지"): 고정 프로브
+# 배터리(_SEED_PROBES sweep)를 제거하고, LLM 이 sql_probe/xss_probe 로 **프로브 값을 스스로
+# 적응 생성**(seed=False)해 sink 를 쌓는다. 판정은 그대로 코드 백스톱(_judge_verdict: db_error
+# 신규성·불리언 길이·시간 재확인 + N=3 투표)이 한다("수치비교는 코드"). 시간 무제한 전제라 탐색
+# 스텝·시간상한을 넉넉히. 목표=고정 배터리(scaffold-only) 수준의 탐지 리콜을 LLM 주도 프로빙으로 달성.
+_LLM_PROBE = False
+_LLM_PROBE_STEPS = 16          # LLM 적응 프로빙 최대 스텝(배터리 15값을 스스로 재현+적응할 여유)
+_LLM_PROBE_TIME_S = 600        # 엔드포인트당 탐색 시간상한(시간 무제한 전제 → 넉넉히)
 
 
 def set_judge_mode(mode: str, judge_positives: bool = False,
-                   scaffold_only: bool = False, atom_gate: bool = False) -> None:
+                   scaffold_only: bool = False, atom_gate: bool = False,
+                   llm_probe: bool = False) -> None:
     """판정층 arm 설정(연구 토글). run_multiagent_scan 가 스캔 시작 시 호출."""
-    global _JUDGE_MODE, _JUDGE_POSITIVES, _SCAFFOLD_ONLY, _ATOM_GATE
+    global _JUDGE_MODE, _JUDGE_POSITIVES, _SCAFFOLD_ONLY, _ATOM_GATE, _LLM_PROBE
     _JUDGE_MODE = (mode or "llm_scaffold").strip()
     _JUDGE_POSITIVES = bool(judge_positives)
     _SCAFFOLD_ONLY = bool(scaffold_only)
     _ATOM_GATE = bool(atom_gate)
+    _LLM_PROBE = bool(llm_probe)
 
 
 def _llm_rejudge_positive(vuln: str, raw_reg: ToolRegistry, model: str, verbose: bool,
@@ -804,8 +839,10 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
 
 
 def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
-                model: str, max_steps: int, verbose: bool, seed: bool = False) -> dict:
-    """7b 가 raw 도구로 적응 탐색하고 판정. seed=True 면 표준 프로브를 먼저 깔아 데이터 제공."""
+                model: str, max_steps: int, verbose: bool, seed: bool = False,
+                time_limit_s: int = 150) -> dict:
+    """7b 가 raw 도구로 적응 탐색하고 판정. seed=True 면 표준 프로브를 먼저 깔아 데이터 제공.
+    seed=False(LLM-probe 모드) 면 고정 배터리 없이 LLM 이 프로브를 전부 스스로 생성 → 코드 판정."""
     verdict = {"called": False, "vulnerable": False, "signal": "", "reason": ""}
     sink: list = []
     for _name, _tool in list(raw_reg._tools.items()):   # 관측 기록(근거)
@@ -843,7 +880,7 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
         return {"recorded": True}
 
     agent = Agent(OllamaClient(model=model), raw_reg, system_prompt=prompt,
-                  max_steps=max_steps, time_limit_s=150, verbose=False)
+                  max_steps=max_steps, time_limit_s=time_limit_s, verbose=False)
     try:
         agent.run(goal)
     except Exception as exc:  # noqa: BLE001
@@ -869,7 +906,17 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
     날것 모드(use_detector=False): 탐지기 없이 시드+강한규칙으로 7b 가 모든 엔드포인트 직접 판정(완결성).
     scaffold-only(_SCAFFOLD_ONLY): 탐지기 없이 증거카드+N=3 투표(scaffold)로 1차 판정. SQLi/XSS 만
       (IDOR 는 교차접근=사실 판정이라 scaffold 무의미 → 아래 결정론 경로 유지).
+    LLM-probe(_LLM_PROBE): 고정 배터리(_SEED_PROBES)도 없이 LLM 이 프로브를 전부 스스로 생성
+      (seed=False) → sink → 코드 백스톱(_judge_verdict)이 판정. "배터리 없이 코드 판정 유지".
     """
+    if _LLM_PROBE and vuln != "idor":
+        v = _dig_expert(vuln, raw_reg, _EXPLORE_PROMPT.get(vuln, dig_prompt), dig_goal,
+                        model, _LLM_PROBE_STEPS, verbose, seed=False,
+                        time_limit_s=_LLM_PROBE_TIME_S)
+        if verbose:
+            print(f"    [LLM-probe] 판정: {'취약' if v['vulnerable'] else '아님'} "
+                  f"({v.get('signal', '')}) [{v.get('source', '')}]")
+        return [_llm_finding(vuln, url, method, param, v)] if v["vulnerable"] else []
     if _SCAFFOLD_ONLY and _JUDGE_MODE != "atom" and vuln != "idor":
         jv = _llm_rejudge_positive(vuln, raw_reg, model, verbose, default_on_empty=False)
         if verbose:
@@ -1644,6 +1691,21 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
     for _s, ip, t in sqli_q:
         if verbose:
             print(f"\n=== [SQLi {ip.location} param={t.param} ({t.kind})] ===")
+        if _LLM_PROBE:   # 고정 배터리 없이 LLM 이 프로브 자가생성 → 코드 백스톱 판정
+            raw_lp = build_sqli_tools(target=t, cookies=ck)
+            goal = f"주입 지점 {t.url} [{t.param}] 이 SQL Injection 에 취약한지 판정하라."
+            v = _dig_expert("sqli", raw_lp, _SQLI_EXPLORE, goal, model, _LLM_PROBE_STEPS,
+                            verbose, seed=False, time_limit_s=_LLM_PROBE_TIME_S)
+            if v["vulnerable"]:
+                if verbose:
+                    print(f"    [LLM-probe] 취약 ({v.get('signal')}) [{v.get('source')}]")
+                f = _llm_finding("sqli", t.url, t.method, t.param, v)
+                out.append(f)
+                if run_exploit:
+                    _attach_sqli_exploit(f, t, session, advisor, poc_fixed, verbose)
+            elif verbose:
+                print("    [LLM-probe] 아님")
+            continue
         if _SCAFFOLD_ONLY and _JUDGE_MODE != "atom":   # 탐지기 스킵 → scaffold 1차 판정
             raw_sc = build_sqli_tools(target=t, cookies=ck)
             jv = _llm_rejudge_positive("sqli", raw_sc, model, verbose, default_on_empty=False)
@@ -1736,6 +1798,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         judge_positives: bool = False,
                         scaffold_only: bool = True,
                         atom_gate: bool = False,
+                        llm_probe: bool = False,
                         admin: Any = None,
                         allow_writes: bool = True) -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
@@ -1751,7 +1814,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     (가설 "scaffold 만으로도 탐지기급?"). mt_raw 와 달리 코드가 증거카드는 계산. IDOR 는 결정론 유지.
     """
     auth = auth or []
-    set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate)   # 판정층: llm_scaffold 기본
+    set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate, llm_probe)   # 판정층: llm_scaffold 기본
     if verbose:
         _jd = {"atom": "결정론 심볼릭(선택형 기준점)", "llm": "7b conclude 나이브",
                "llm_verify": "자기일관성+적대검증(순수 LLM)",
