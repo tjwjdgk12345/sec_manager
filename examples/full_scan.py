@@ -497,8 +497,11 @@ def main() -> None:
                     llm_probe=args.llm_probe,
                     admin=admin_ctx,
                     allow_writes=_allow_writes)
-            report = ScanReport(findings=a_find, near_misses=[])
-            print(f"    멀티에이전트: 취약 판정 {len(a_find)}")
+            from src.agents.multiagent import get_last_near_misses
+            a_near = get_last_near_misses()   # 확정 못 했으나 신호 있던 '검토 필요'(별도 티어)
+            report = ScanReport(findings=a_find, near_misses=a_near)
+            print(f"    멀티에이전트: 취약 판정 {len(a_find)}" +
+                  (f" · near-miss(검토 필요) {len(a_near)}" if a_near else ""))
             _mt_detail = f"판정 {len(a_find)}" + (" · 완성형 PoC 부착" if args.exploit else "")
             stages.append({"name": "멀티에이전트(전문가·탐지+IDOR+익스플로잇)",
                            "detail": _mt_detail})

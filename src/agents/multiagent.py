@@ -293,6 +293,79 @@ def _llm_finding(vuln: str, url: str, method: str, param: str, verdict: dict) ->
     )
 
 
+def _near_miss_finding(vuln: str, url: str, method: str, param: str,
+                       signal: str, reason: str, detail: dict | None = None) -> Finding:
+    """확정 못 한 '의심' 입력점 → near-miss Finding(낮은 신뢰도 0.3 = findings(≥0.5) 미만 티어)."""
+    return Finding(
+        vuln_type=vuln,
+        location={"url": url, "method": method, "param": param},
+        signal=signal, confidence=0.3,
+        evidence=Evidence(request=f"{method} {url} [{param}]",
+                          response_excerpt=(reason or "")[:300],
+                          detail=detail or {"near_miss": True, "reason": reason}),
+        repro_steps=[reason or f"{vuln} 신호 감지했으나 확정 게이트 미통과(검토 필요)"],
+    )
+
+
+def _idor_near_miss(sink: list, url: str, param: str, model: str, verbose: bool) -> Finding | None:
+    """atom 이 **확정 못 한** IDOR 교차접근 후보를 LLM 이 '한 번' 판단 → 의심이면 near-miss.
+
+    확정(finding)은 atom 전용(0-FP 유지). LLM 은 여기서 '검토 필요' 플래그만 낸다(확정 아님) —
+    정책/관계 의존·가드 불완전처럼 코드가 결정론으로 못 가르는 케이스를 침묵 대신 가시화한다.
+    LLM 판정이 불안정(FP/FN)해도 **의심 티어**라 영향이 사람 검토 대상 선별에만 국한된다.
+    """
+    atk = [o for o in sink if o.get("account") == "attacker" and o.get("status") == 200]
+    vic = [o for o in sink if o.get("account") == "victim"]
+    if not (atk and vic and abs(atk[-1].get("length", 0) - vic[-1].get("length", 0)) < 120):
+        return None                          # 교차접근 후보 자체가 아님 → 의심거리 없음
+    card = "\n".join(f"  {o.get('account')}: status={o.get('status')} len={o.get('length')} "
+                     f"body={str(o.get('body_excerpt', ''))[:60]!r}"
+                     for o in sink if o.get("account"))
+    sys_p = ("너는 IDOR 검토자다. 코드가 확정하지 못한 교차접근 후보다. 공격자가 피해자 객체를 "
+             "받았고 그게 '권한상 봐선 안 될' 데이터로 보이면 검토 필요다(확정 아닌 '검토 필요' 여부만). "
+             "마지막 줄에 정확히 'SUSPECT: yes' 또는 'SUSPECT: no'.")
+    try:
+        out = OllamaClient(model=model).generate(f"관측:\n{card}", system=sys_p) or ""
+    except Exception:  # noqa: BLE001
+        return None
+    if re.search(r"SUSPECT:\s*yes", out, re.I):
+        reason = "코드 확정 불가(가드 불완전/정책 의존) + LLM 의심 → 수동 검토 권장"
+        if verbose:
+            print(f"    [near-miss] IDOR 의심(검토 필요): {url} [{param}]")
+        return _near_miss_finding("idor", url, "GET", param, "suspected-idor", reason,
+                                  {"near_miss": True, "llm_suspect": True, "_sink": sink})
+    return None
+
+
+def _record_near_miss(vuln: str, v: dict, url: str, method: str, param: str,
+                      model: str, verbose: bool) -> None:
+    """확정 실패(음성) 케이스 중 **신호는 있던** 것을 near-miss(검토 필요)로 기록. 노이즈 최소화.
+
+    - idor : atom 미확정 교차접근 후보 → LLM 한 번 판단(의심만).
+    - xss  : 반사+DOM파싱됐으나 executed 미확인(제한 컨텍스트 등) → 검토 필요.
+    - sqli : 수치신호(time/boolean) 감지했으나 재확인 실패(블라인드 가능) → 검토 필요.
+    """
+    sink = (v or {}).get("_sink") or []
+    nm = None
+    if vuln == "idor":
+        nm = _idor_near_miss(sink, url, param, model, verbose)
+    elif vuln == "xss":
+        if any(o.get("reflected") and o.get("dom_parsed") and not o.get("executed") for o in sink):
+            nm = _near_miss_finding(
+                "xss", url, method, param, "reflected-not-executed",
+                "반사+DOM파싱됐으나 executed 미확인(제한 컨텍스트 가능) — 검토 필요",
+                {"near_miss": True, "_sink": sink[-4:]})
+    elif vuln == "sqli":
+        src = (v or {}).get("source", "") or ""
+        if "time-reject" in src or "bool-reject" in src:
+            nm = _near_miss_finding(
+                "sqli", url, method, param, "weak-signal",
+                f"수치신호 감지했으나 결정론 재확인 실패({src}) — 블라인드 가능, 검토 필요",
+                {"near_miss": True, "_sink": sink[-6:]})
+    if nm is not None:
+        _NEAR_MISSES.append(nm)
+
+
 # 전문가별 허용 signal(enum 제약) — cross-signal 환각(SQLi에 executed 등) 차단.
 _ALLOWED_SIGNALS: dict[str, list] = {
     "sqli": ["db_error", "boolean-diff", "time-delay"],
@@ -412,6 +485,16 @@ _ATOM_GATE = False
 _LLM_PROBE = False
 _LLM_PROBE_STEPS = 16          # LLM 적응 프로빙 최대 스텝(배터리 15값을 스스로 재현+적응할 여유)
 _LLM_PROBE_TIME_S = 600        # 엔드포인트당 탐색 시간상한(시간 무제한 전제 → 넉넉히)
+
+# near-miss(의심) 티어: 코드가 '확정'은 못 했으나 신호는 있던 입력점을 모은다(확정=findings 와 격리).
+# 0-FP 는 findings 쪽이 결정론 전용이라 보존하고, 여기에 '검토 필요'를 쌓아 FN 을 침묵 대신 가시화.
+# IDOR 은 atom 이 확정 못 한 교차접근 후보를 LLM 이 '한 번 판단'(의심만, 확정 아님)해 여기로 올린다.
+_NEAR_MISSES: list = []
+
+
+def get_last_near_misses() -> list:
+    """직전 run_multiagent_scan 이 모은 near-miss(의심·검토 필요) Finding 목록."""
+    return list(_NEAR_MISSES)
 
 
 def set_judge_mode(mode: str, judge_positives: bool = False,
@@ -935,19 +1018,28 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
         if verbose:
             print(f"    [LLM-probe] 판정: {'취약' if v['vulnerable'] else '아님'} "
                   f"({v.get('signal', '')}) [{v.get('source', '')}]")
-        return [_llm_finding(vuln, url, method, param, v)] if v["vulnerable"] else []
+        if v["vulnerable"]:
+            return [_llm_finding(vuln, url, method, param, v)]
+        _record_near_miss(vuln, v, url, method, param, model, verbose)
+        return []
     if _SCAFFOLD_ONLY and _JUDGE_MODE != "atom" and vuln != "idor":
         jv = _llm_rejudge_positive(vuln, raw_reg, model, verbose, default_on_empty=False)
         if verbose:
             print(f"    [scaffold-only] 판정: {'취약' if jv.get('vulnerable') else '아님'} "
                   f"({jv.get('signal', '')}) [{jv.get('source', '')}]")
-        return [_llm_finding(vuln, url, method, param, jv)] if jv.get("vulnerable") else []
+        if jv.get("vulnerable"):
+            return [_llm_finding(vuln, url, method, param, jv)]
+        _record_near_miss(vuln, jv, url, method, param, model, verbose)
+        return []
     if not use_detector:
         v = _dig_expert(vuln, raw_reg, raw_prompt or dig_prompt, dig_goal,
                         model, max_steps, verbose, seed=True)
         if verbose:
             print(f"    판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
-        return [_llm_finding(vuln, url, method, param, v)] if v["vulnerable"] else []
+        if v["vulnerable"]:
+            return [_llm_finding(vuln, url, method, param, v)]
+        _record_near_miss(vuln, v, url, method, param, model, verbose)
+        return []
     try:
         det = det_findings_fn() or []
     except Exception as exc:  # noqa: BLE001
@@ -977,7 +1069,10 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
     v = _dig_expert(vuln, raw_reg, dig_prompt, dig_goal, model, max_steps, verbose, seed=True)
     if verbose:
         print(f"    적응 판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
-    return [_llm_finding(vuln, url, method, param, v)] if v["vulnerable"] else []
+    if v["vulnerable"]:
+        return [_llm_finding(vuln, url, method, param, v)]
+    _record_near_miss(vuln, v, url, method, param, model, verbose)
+    return []
 
 
 def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool,
@@ -1722,8 +1817,10 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
                 out.append(f)
                 if run_exploit:
                     _attach_sqli_exploit(f, t, session, advisor, poc_fixed, verbose)
-            elif verbose:
-                print("    [LLM-probe] 아님")
+            else:
+                _record_near_miss("sqli", v, t.url, t.method, t.param, model, verbose)
+                if verbose:
+                    print("    [LLM-probe] 아님")
             continue
         if _SCAFFOLD_ONLY and _JUDGE_MODE != "atom":   # 탐지기 스킵 → scaffold 1차 판정
             raw_sc = build_sqli_tools(target=t, cookies=ck)
@@ -1735,8 +1832,10 @@ def _sqli_cluster_scan(sqli_q: list, session: Any, model: str, advisor: Any,
                 out.append(f)
                 if run_exploit:
                     _attach_sqli_exploit(f, t, session, advisor, poc_fixed, verbose)
-            elif verbose:
-                print("    [scaffold-only] 아님")
+            else:
+                _record_near_miss("sqli", jv, t.url, t.method, t.param, model, verbose)
+                if verbose:
+                    print("    [scaffold-only] 아님")
             continue
         det = []
         if use_detector:
@@ -1847,6 +1946,8 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             if judge_mode == "llm_scaffold" else ""
         print(f"    [판정층] judge_mode={judge_mode} — {_jd}{_jp}{_so}{_ag}")
     findings: list[Finding] = []
+    global _NEAR_MISSES
+    _NEAR_MISSES = []                 # near-miss(의심·검토 필요) 티어 리셋 — get_last_near_misses() 로 회수
     ips = [ip for ip in (getattr(profile, "input_points", []) or []) if not _is_noise(ip)]
 
     # 구조 이해(LLM 적응): 라우팅 param·객체참조 param 추론 → 엔드포인트 키/IDOR 타게팅에 사용
