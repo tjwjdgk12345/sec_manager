@@ -134,7 +134,8 @@ def main() -> None:
                     "[기본 ON — --no-poc-llm-only 로 결정론 바닥 복구]. "
                     "결정론 운전 최소화 — PoC 완성도는 LLM 추론에 의존(flaky). 탐지·확정은 영향 없음.")
     ap.add_argument("--guided-max", type=int, default=12,
-                    help="하이브리드 모드에서 전문가를 돌릴 입력점 상한(실 주입면 우선, 비용 보호)")
+                    help="[사실상 inert — DIG 폴백 은퇴] 과거 '탐지기 음성→7b 적응 dig' 쿼터(max//2)였으나 "
+                    "dig 폴백이 비활성(quota=0)이라 현재 무효. 탐지는 전 엔드포인트 완결이라 커버리지 영향 없음.")
     ap.add_argument("--agent-rounds", type=int, default=8,
                     help="[--agent] 커버리지 재계획 라운드 수(미검 클러스터 되먹임). 0 미검이면 "
                     "조기종료 → 높여도 필요할 때만 비용. 7b 변동성 안전마진 [기본 8]")

@@ -1007,7 +1007,9 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
                 dig_goal: str, url: str, method: str, param: str, model: str,
                 max_steps: int, dig_quota: list, verbose: bool,
                 use_detector: bool = True, raw_prompt: str | None = None) -> list[Finding]:
-    """탐지기 모드: 탐지기 먼저(결정론) → 양성 확정, 음성이면 7b 적응(dig_quota 캡).
+    """탐지기 모드: 탐지기 먼저(결정론) → 양성 확정, 음성이면 near-miss 기록 후 드롭.
+    (구 동작: 음성→7b 적응 dig. **DIG 폴백 은퇴** 2026-11-19: dig_quota=0 이라 적응 dig 경로는
+     더 비활성. 기본/llm-probe 모드에선 애초에 도달 못 했고(死문자), 값도 llm-probe·표준배터리에 흡수됨.)
     날것 모드(use_detector=False): 탐지기 없이 시드+강한규칙으로 7b 가 모든 엔드포인트 직접 판정(완결성).
     scaffold-only(_SCAFFOLD_ONLY): 탐지기 없이 증거카드+N=3 투표(scaffold)로 1차 판정. SQLi/XSS 만
       (IDOR 는 교차접근=사실 판정이라 scaffold 무의미 → 아래 결정론 경로 유지).
@@ -1976,7 +1978,12 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     sqli_q = _dedup_by_endpoint(sqli_q, route_param)   # distinct 엔드포인트 — 전부 돈다(드롭 아님)
     xss_q = _dedup_by_endpoint(xss_q, route_param)
 
-    dig_quota = [max(4, max_targets // 2)]    # 비싼 7b 적응 탐색만 캡(탐지는 전 엔드포인트 완결)
+    # DIG 폴백 은퇴(2026-11-19): '탐지기 음성 → 캡된 7b 적응 dig' 는 공식 비활성(quota=0).
+    # 근거: ①기본(scaffold-only)·llm-probe 모드에선 SQLi/XSS 가 판정 후 return 해 **원래 도달도 못 함**
+    # (dig_quota 死문자) ②dig 가 쫓던 비표준 탈출/닫기는 이미 표준 xss_oracle 배터리·_*_EXPLORE 프롬프트에
+    # 흡수됨 ③과거 dig 성공사례(검색 SQLi '))) 는 이제 llm-probe 가 안정 재현. **mt-raw·llm-probe 는
+    # _dig_expert 를 직접 호출**(이 quota 경로 밖)이라 영향 없음 — 폴백만 끈다. (물리적 코드 정리는 후속.)
+    dig_quota = [0]
     dig0 = dig_quota[0]
 
     # --- SQLi: 하이브리드(완결성 + 패밀리 클러스터 DIG 1회 + 교차전파) ---
