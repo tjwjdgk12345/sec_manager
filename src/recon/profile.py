@@ -384,12 +384,20 @@ def build_web_profile(
                 )
 
     # 6) 헤더/쿠키 입력 지점
-    #    헤더: 흔한 주입 후보(User-Agent/Referer/X-Forwarded-For)를 seed 경로에 부여.
+    #    헤더: 흔한 주입 후보(User-Agent/Referer/X-Forwarded-For)를 **크롤된 각 페이지**에 부여.
+    #    (이전엔 타깃 base 경로 하나에만 → 헤더-반사 페이지 xss_user_agent/referer 등을 통째로
+    #     놓쳤다. 헤더 반사는 어느 페이지에서나 가능하므로 완결성으로 전 페이지에 시딩. 실행
+    #     오라클이 반사 없는 페이지는 0-FP 로 거르므로 과다시딩은 리콜만 돕고 정밀도 무해.)
     #    쿠키: 크롤 중 '관찰된' 쿠키 이름(근거 있음)을 입력 지점으로 승격.
-    seed_path = urlsplit(target).path or "/"
-    for h in ("User-Agent", "Referer", "X-Forwarded-For"):
-        add(InputPoint(kind="header", method="GET", location=seed_path, param=h,
-                       source="candidate-header", vuln_hint=["sqli", "xss"]))
+    _hdr_paths: set[str] = {urlsplit(target).path or "/"}
+    for _prof in crawl.pages.values():
+        _pp = urlsplit(_prof.url).path
+        if _pp:
+            _hdr_paths.add(_pp)
+    for _sp in sorted(_hdr_paths):
+        for h in ("User-Agent", "Referer", "X-Forwarded-For"):
+            add(InputPoint(kind="header", method="GET", location=_sp, param=h,
+                           source="candidate-header", vuln_hint=["sqli", "xss"]))
     cookie_names: set[str] = set()
     for r in network.requests:
         ck = r.request_headers.get("Cookie") or r.request_headers.get("cookie")

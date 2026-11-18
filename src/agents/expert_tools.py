@@ -142,7 +142,37 @@ def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
             drv = session.driver
             # 비-query 반사 채널(헤더·쿠키): 페이로드를 그 채널에 넣고 '맨 URL' 로드 → 실행 오라클
             # 공유(_xss_observe 는 채널 무관, window 마커만 봄) → 0-FP 유지.
-            if k == "header":   # User-Agent·Referer·커스텀 헤더 반사 (CDP, 문자 제약 없음)
+            if k == "header":   # 헤더 반사 (CDP, 문자 제약 없음)
+                # Referer 는 navigation referrer 라 setExtraHTTPHeaders 로 안 덮인다(브라우저가
+                # referrer 정책으로 덮어씀) → Page.navigate 의 referrer 파라미터로 설정 후 현재
+                # 페이지 관측. 그 외(User-Agent/커스텀/X-Forwarded-For)는 setExtraHTTPHeaders.
+                if (target.param or "").lower() == "referer":
+                    # 브라우저는 임의값(비-URL) Referer 를 안 보냄(Page.navigate referrer 도 버림).
+                    # → requests 로 Referer 헤더에 페이로드 실어 응답 HTML 획득 후, 그 HTML 을
+                    #   브라우저에 렌더해 실행 확인. 응답에 인라인-스크립트 차단 CSP 가 있으면 실제
+                    #   페이지서도 실행 안 되므로 미확정(0-FP 보존).
+                    import base64 as _b64
+                    import time as _t
+                    ck = {c["name"]: c["value"] for c in (drv.get_cookies() or [])}
+                    try:
+                        rr = requests.get(target.url, headers={"Referer": probe.payload},
+                                          cookies=ck, timeout=10)
+                    except Exception as exc:  # noqa: BLE001
+                        return {"prefix": prefix, "error": f"requests Referer 실패: {str(exc)[:80]}"}
+                    csp = (rr.headers.get("Content-Security-Policy", "") or "").lower()
+                    if "script-src" in csp and "unsafe-inline" not in csp:
+                        return {"prefix": prefix, "reflected": probe.marker in rr.text,
+                                "dom_parsed": False, "executed": False, "note": "CSP 인라인차단→미확정"}
+                    try:
+                        drv.get("data:text/html;base64," +
+                                _b64.b64encode(rr.text.encode("utf-8", "ignore")).decode())
+                        _t.sleep(0.5)
+                        r = xss_oracle.observe(drv, probe)
+                    except Exception as exc:  # noqa: BLE001
+                        return {"prefix": prefix, "error": f"render 실패: {str(exc)[:80]}"}
+                    return {"prefix": prefix,
+                            "reflected": bool(r.reflected_raw or r.parsed or r.executed),
+                            "dom_parsed": r.parsed, "executed": r.executed}
                 try:
                     drv.execute_cdp_cmd("Network.enable", {})
                     drv.execute_cdp_cmd("Network.setExtraHTTPHeaders",
