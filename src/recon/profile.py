@@ -399,7 +399,7 @@ def build_web_profile(
                 cookie_names.add(name)
     for cn in sorted(cookie_names):
         add(InputPoint(kind="cookie", method="GET", location=seed_path, param=cn,
-                       source="observed-cookie", vuln_hint=["sqli"]))
+                       source="observed-cookie", vuln_hint=["sqli", "xss"]))
 
     # 7) WebSocket/socket.io 엔드포인트 (표면 인식 — 실시간 채널 공격면)
     for r in network.requests:

@@ -1969,7 +1969,9 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             continue
         if "sqli" in hint and t.kind in ("query", "json_body", "form_body"):
             sqli_q.append((_priority(ip, t), ip, t))
-        if "xss" in hint and t.kind in ("query", "path_self"):   # path_self = PHP_SELF 경로 반사
+        # XSS 전문가 채널: 쿼리·PHP_SELF 경로 + 비-query 반사 채널(헤더·쿠키). 실행 오라클은
+        # 채널 무관(페이로드가 헤더/쿠키로 들어와도 페이지 로드 후 window 마커만 봄) → 0-FP 유지.
+        if "xss" in hint and t.kind in ("query", "path_self", "header", "cookie"):
             xss_q.append((_priority(ip, t), ip, t))
     sqli_q = _dedup_by_endpoint(sqli_q, route_param)   # distinct 엔드포인트 — 전부 돈다(드롭 아님)
     xss_q = _dedup_by_endpoint(xss_q, route_param)

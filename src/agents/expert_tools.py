@@ -138,8 +138,39 @@ def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
         )
         def xss_probe(prefix: str) -> dict[str, Any]:
             probe = xss_oracle.build_probe(prefix)
-            # kind-aware 주입: path_self(PHP_SELF 류)는 '경로'에, 그 외는 쿼리 파라미터에.
-            if getattr(target, "kind", "query") == "path_self":
+            k = getattr(target, "kind", "query") or "query"
+            drv = session.driver
+            # 비-query 반사 채널(헤더·쿠키): 페이로드를 그 채널에 넣고 '맨 URL' 로드 → 실행 오라클
+            # 공유(_xss_observe 는 채널 무관, window 마커만 봄) → 0-FP 유지.
+            if k == "header":   # User-Agent·Referer·커스텀 헤더 반사 (CDP, 문자 제약 없음)
+                try:
+                    drv.execute_cdp_cmd("Network.enable", {})
+                    drv.execute_cdp_cmd("Network.setExtraHTTPHeaders",
+                                        {"headers": {target.param: probe.payload}})
+                except Exception as exc:  # noqa: BLE001
+                    return {"prefix": prefix, "error": f"CDP 헤더 설정 실패: {str(exc)[:80]}"}
+                res = _xss_observe(session, target.url, probe, prefix)
+                try:    # 다음 probe 로 헤더가 새지 않게 해제
+                    drv.execute_cdp_cmd("Network.setExtraHTTPHeaders", {"headers": {}})
+                except Exception:  # noqa: BLE001
+                    pass
+                return res
+            if k == "cookie":   # 쿠키 반사 (값 문자 제약: ;,공백," → 일부 prefix 미주입 가능)
+                p = urlsplit(target.url)
+                origin = urlunsplit((p.scheme, p.netloc, "/", "", ""))
+                try:
+                    drv.get(origin)                 # 쿠키 설정엔 같은 도메인 선방문 필요
+                    try:
+                        drv.delete_cookie(target.param)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    drv.add_cookie({"name": target.param, "value": probe.payload, "path": "/"})
+                except Exception as exc:  # noqa: BLE001
+                    return {"prefix": prefix, "reflected": False, "dom_parsed": False,
+                            "executed": False, "note": f"쿠키 설정 실패(값 제약): {str(exc)[:60]}"}
+                return _xss_observe(session, target.url, probe, prefix)
+            # kind-aware URL 주입: path_self(PHP_SELF 류)는 '경로'에, 그 외는 쿼리 파라미터에.
+            if k == "path_self":
                 inject_url = _url_with_path_segment(target.url, probe.payload)
             else:
                 inject_url = _url_with_param(target.url, target.param, probe.payload)
