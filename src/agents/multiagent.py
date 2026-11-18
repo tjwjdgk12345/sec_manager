@@ -143,7 +143,17 @@ _XSS_EXPLORE = (
     "속성/스크립트/이벤트 컨텍스트별 닫기. executed=true 가 한 번이라도 나오게 유도하라.\n"
     "막히면 다른 닫기·인코딩으로 적응. 충분히 시도했으면 conclude 로 마쳐라." + _CONCLUDE
 )
-_EXPLORE_PROMPT = {"sqli": _SQLI_EXPLORE, "xss": _XSS_EXPLORE}
+_IDOR_EXPLORE = (
+    "너는 IDOR 전문가다. http_as(account) 로 **계정별 응답을 스스로 관측·비교**해 접근통제를 조사한다.\n"
+    "판정은 코드가 교차접근 가드로 결정한다 — 너의 임무는 **네 계정을 반드시 모두 관측**해 코드가\n"
+    "비교·배제할 증거를 남기는 것(가드 계정이 하나라도 빠지면 코드가 확정하지 않는다):\n"
+    "· http_as('victim')   — 피해자 자기객체(비교 기준)\n"
+    "· http_as('attacker') — 공격자가 피해자객체 접근 시도(핵심)\n"
+    "· http_as('anon')     — 미인증 접근(공개면 IDOR 아님 — 배제 증거, 필수)\n"
+    "· http_as('owner')    — 공격자 자기객체(객체별 응답인지 — 배제 증거, 필수)\n"
+    "넷 다 호출한 뒤 conclude 로 마쳐라. 추측 금지 — 코드가 관측으로 판정한다." + _CONCLUDE
+)
+_EXPLORE_PROMPT = {"sqli": _SQLI_EXPLORE, "xss": _XSS_EXPLORE, "idor": _IDOR_EXPLORE}
 
 
 def _seed_summary(sink: list) -> str:
@@ -343,8 +353,14 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
         own = [o for o in sink if o.get("account") == "owner"]
         if atk and vic and atk[-1].get("status") == 200 \
                 and abs(atk[-1].get("length", 0) - vic[-1].get("length", 0)) < 60:
+            # 배제 증거 필수: 교차접근은 '권한없음'을 **배제 추론**으로만 확정할 수 있는데, 그
+            # 배제(공개 아님·객체별 응답)는 anon·own 관측이 있어야 평가된다. 가드 계정을 관측 안
+            # 했으면 가드가 조용히 스킵돼 공개/공유 리소스를 IDOR 로 오판하므로 → **보수적 미확정**.
+            # (고정 배터리는 넷 다 쏘므로 무영향. LLM 주도 프로빙이 가드를 빠뜨릴 때만 작동.)
+            if not anon or not own:
+                return "", ""
             # 공개 가드: 미인증(anon)도 200+피해자와 유사 → 공개 데이터 → 기각
-            if anon and anon[-1].get("status") == 200 \
+            if anon[-1].get("status") == 200 \
                     and abs(anon[-1].get("length", 0) - vic[-1].get("length", 0)) < 60:
                 return "", ""
             # own_differs: 공격자 자기객체 본문이 피해자객체와 '동일' → 같은/빈 레코드 → 교차 아님
@@ -908,8 +924,11 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
       (IDOR 는 교차접근=사실 판정이라 scaffold 무의미 → 아래 결정론 경로 유지).
     LLM-probe(_LLM_PROBE): 고정 배터리(_SEED_PROBES)도 없이 LLM 이 프로브를 전부 스스로 생성
       (seed=False) → sink → 코드 백스톱(_judge_verdict)이 판정. "배터리 없이 코드 판정 유지".
+      IDOR 도 포함 — LLM 이 http_as 4계정을 스스로 관측, 판정은 atom(교차접근 가드, 가드 증거
+      부재 시 보수적 미확정). 단 '권한없음'은 정책이라 응답에 없어 **고전 read-IDOR 부분집합만**
+      확정 가능(정책/관계 의존 IDOR 은 어느 모드로도 결정론 확정 불가 — 근본 상한).
     """
-    if _LLM_PROBE and vuln != "idor":
+    if _LLM_PROBE:
         v = _dig_expert(vuln, raw_reg, _EXPLORE_PROMPT.get(vuln, dig_prompt), dig_goal,
                         model, _LLM_PROBE_STEPS, verbose, seed=False,
                         time_limit_s=_LLM_PROBE_TIME_S)
