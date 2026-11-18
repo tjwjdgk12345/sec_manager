@@ -294,15 +294,21 @@ def _llm_finding(vuln: str, url: str, method: str, param: str, verdict: dict) ->
 
 
 def _near_miss_finding(vuln: str, url: str, method: str, param: str,
-                       signal: str, reason: str, detail: dict | None = None) -> Finding:
-    """확정 못 한 '의심' 입력점 → near-miss Finding(낮은 신뢰도 0.3 = findings(≥0.5) 미만 티어)."""
+                       signal: str, reason: str, extra: dict | None = None) -> Finding:
+    """확정 못 한 '의심' 입력점 → near-miss Finding(낮은 신뢰도 0.3 = findings(≥0.5) 미만 티어).
+
+    detail['near_miss'] 는 **dict**(summary 포함) — TriageAdvisor 가 nm.get('summary') 로 읽는다.
+    extra(_sink·llm_suspect 등)는 detail 최상위에 병합.
+    """
+    detail: dict = {"near_miss": {"summary": reason}}
+    if extra:
+        detail.update(extra)
     return Finding(
         vuln_type=vuln,
         location={"url": url, "method": method, "param": param},
         signal=signal, confidence=0.3,
         evidence=Evidence(request=f"{method} {url} [{param}]",
-                          response_excerpt=(reason or "")[:300],
-                          detail=detail or {"near_miss": True, "reason": reason}),
+                          response_excerpt=(reason or "")[:300], detail=detail),
         repro_steps=[reason or f"{vuln} 신호 감지했으나 확정 게이트 미통과(검토 필요)"],
     )
 
@@ -333,7 +339,7 @@ def _idor_near_miss(sink: list, url: str, param: str, model: str, verbose: bool)
         if verbose:
             print(f"    [near-miss] IDOR 의심(검토 필요): {url} [{param}]")
         return _near_miss_finding("idor", url, "GET", param, "suspected-idor", reason,
-                                  {"near_miss": True, "llm_suspect": True, "_sink": sink})
+                                  {"llm_suspect": True, "_sink": sink})
     return None
 
 
@@ -354,14 +360,14 @@ def _record_near_miss(vuln: str, v: dict, url: str, method: str, param: str,
             nm = _near_miss_finding(
                 "xss", url, method, param, "reflected-not-executed",
                 "반사+DOM파싱됐으나 executed 미확인(제한 컨텍스트 가능) — 검토 필요",
-                {"near_miss": True, "_sink": sink[-4:]})
+                {"_sink": sink[-4:]})
     elif vuln == "sqli":
         src = (v or {}).get("source", "") or ""
         if "time-reject" in src or "bool-reject" in src:
             nm = _near_miss_finding(
                 "sqli", url, method, param, "weak-signal",
                 f"수치신호 감지했으나 결정론 재확인 실패({src}) — 블라인드 가능, 검토 필요",
-                {"near_miss": True, "_sink": sink[-6:]})
+                {"_sink": sink[-6:]})
     if nm is not None:
         _NEAR_MISSES.append(nm)
 
