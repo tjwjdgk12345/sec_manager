@@ -66,6 +66,16 @@ def test_path_self_still_separated():
     assert _kinds(out) == ["path_self", "query"], _kinds(out)
 
 
+def test_different_headers_same_page_not_collapsed():
+    # 같은 페이지의 서로 다른 헤더(User-Agent vs Referer)는 **다른 반사 채널** → 뭉치면 안 된다.
+    # (실측 FN: 뭉쳐서 페이지당 헤더 1개만 프로빙 → xss_referer 미탐.)
+    U = "http://h/xss_referer.php"
+    out = _dedup_by_endpoint([_item(0.5, U, "header", param=h)
+                              for h in ("User-Agent", "Referer", "X-Forwarded-For")])
+    params = sorted(t.param for _pr, _ip, t in out)
+    assert params == ["Referer", "User-Agent", "X-Forwarded-For"], params
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]

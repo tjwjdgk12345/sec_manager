@@ -209,6 +209,8 @@ def _dedup_by_endpoint(items: list, route_param: str | None = None) -> list:
         kind = getattr(t, "kind", "") or "query"
         if kind not in ("query", "api_param"):       # GET 쿼리 외 채널은 분리(둘 다 검사)
             ep += f"#{kind}"
+            if kind in ("header", "cookie"):         # 같은 페이지의 서로 다른 헤더/쿠키 이름은
+                ep += f":{getattr(t, 'param', '')}"   # **서로 다른 반사 채널** → param 까지 키에 포함
         if ep not in best or pr < best[ep][0]:
             best[ep] = (pr, ip, t)
     return sorted(best.values(), key=lambda x: x[0])
