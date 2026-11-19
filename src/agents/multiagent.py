@@ -859,10 +859,21 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                    llm_said: dict, verbose: bool) -> dict:
     """arm(_JUDGE_MODE) 별 최종 판정. 같은 sink → 다른 판정자. source 로 어떤 arm 인지 표기."""
     mode = _JUDGE_MODE
-    # IDOR 교차접근은 '배제 추론'(status≠200·anon공개 반대증거로 기각)이라 7b 가 못 함 — 증거카드를
-    # 완성해 떠먹여도(공개·own 가드 명시) 눈에 띄는 attacker≈victim 패턴을 못 꺾고 FP 냄(실측).
-    # 반면 atom(결정론 교차비교+가드)은 같은 sink 로 0FP. → IDOR 판정은 모드 무관 atom 고정.
-    if mode == "atom" or not sink or vuln == "idor":
+    # IDOR 교차접근: atom(결정론 교차비교+가드)이 확정 가능한 부분집합은 0FP 로 확정한다. 단 atom 이
+    # **음성**인 longtail(가드 증거 불완전·정책/관계 의존 후보)은 과거 침묵 드롭 또는 near-miss(의심)
+    # 로만 처리돼 리콜 공백이었다. 사용자 지시([[recall-over-0fp]]): atom 음성 idor longtail 을
+    # scaffold(증거카드+N=3 자기일관성 투표)로 판정 승격한다 — 확정(atom 양성)은 결정론 유지(0FP
+    # 부분집합 보존), **음성만** LLM 투표(리콜↑, FP 위험은 _JUDGE_SYS['idor'] 기각 가드가 억제).
+    # (명시적 --judge atom 모드이거나 sink 부재면 승격 없이 결정론 그대로.)
+    if vuln == "idor":
+        sig, reason = _apply_atom("idor", sink, raw_reg, verbose)
+        if sig or mode == "atom" or not sink:
+            return {"vulnerable": bool(sig), "signal": sig, "reason": reason, "source": "atom"}
+        card = _evidence_card("idor", sink)
+        v = _llm_vote("idor", sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
+        return {"vulnerable": v["vulnerable"], "signal": v["signal"],
+                "reason": v["reason"], "source": "llm-scaffold(idor-longtail)"}
+    if mode == "atom" or not sink:
         sig, reason = _apply_atom(vuln, sink, raw_reg, verbose)
         return {"vulnerable": bool(sig), "signal": sig, "reason": reason, "source": "atom"}
     allowed = _ALLOWED_SIGNALS.get(vuln, [])
@@ -1022,8 +1033,14 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
       확정 가능(정책/관계 의존 IDOR 은 어느 모드로도 결정론 확정 불가 — 근본 상한).
     """
     if _LLM_PROBE:
+        # IDOR 은 '교차접근=정형 비교'라 probe 창의성이 의미 없고 **정형 4계정 증거**가 전부다.
+        # llm_probe(seed=False)로 7b 가 http_as 4계정을 스스로 관측하게 두면 가드 계정(anon/owner)을
+        # 빠뜨려 증거카드가 불완전→투표 FP. 그래서 idor 은 llm_probe 에서도 고정 배터리(seed=True)로
+        # 완전한 증거를 깔고 판정(_judge_verdict idor atom-게이트+scaffold)에 넘긴다. XSS/SQLi 는
+        # payload 창의성이 있어 seed=False 유지.
+        seed_mode = (vuln == "idor")
         v = _dig_expert(vuln, raw_reg, _EXPLORE_PROMPT.get(vuln, dig_prompt), dig_goal,
-                        model, _LLM_PROBE_STEPS, verbose, seed=False,
+                        model, _LLM_PROBE_STEPS, verbose, seed=seed_mode,
                         time_limit_s=_LLM_PROBE_TIME_S)
         if verbose:
             print(f"    [LLM-probe] 판정: {'취약' if v['vulnerable'] else '아님'} "
@@ -1479,17 +1496,18 @@ def _query_idor_pass(profile: Any, attacker: Any, victim: Any, ref_params: list,
                 out.append(_llm_finding("idor", vurl, "GET", pname, {
                     "vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}))
                 continue
-            # 음성 + 쿼터 → 7b 적응(비표준 접근통제)
-            if dig_quota[0] > 0:
-                dig_quota[0] -= 1
-                raw2 = _idor_raw_tools(vurl, attacker, victim, owner_url=ourl)
-                v = _dig_expert("idor", raw2, _IDOR_DIG,
-                                f"피해자 객체 {vurl} 의 접근통제(IDOR) 취약 여부를 판정하라.",
-                                model, 5, verbose, seed=True)
+            # atom 음성 longtail → scaffold 투표(증거카드+N=3). 시드배터리(_SEED_PROBES["idor"])로
+            # attacker/victim/anon/owner 4계정 증거가 이미 완비 → 증거기아 없는 최적 판정 지점.
+            # 확정(atom 양성)은 위에서 0FP 로 처리되므로 확정분 불변; 가드 불완전해 atom 이 보수적
+            # 미확정한 교차접근 후보만 LLM 투표로 승격(리콜↑). (구 dig_quota 적응경로는 은퇴.)
+            card = _evidence_card("idor", sink)
+            v = _llm_vote("idor", sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
+            if v["vulnerable"]:
                 if verbose:
-                    print(f"    적응 판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
-                if v["vulnerable"]:
-                    out.append(_llm_finding("idor", vurl, "GET", pname, v))
+                    print(f"    scaffold 판정: 취약 (cross-access) [{v.get('votes')}]")
+                out.append(_llm_finding("idor", vurl, "GET", pname, {
+                    "vulnerable": True, "signal": v["signal"], "reason": v["reason"],
+                    "source": "llm-scaffold(idor-longtail)"}))
     return out
 
 
