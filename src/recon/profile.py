@@ -168,11 +168,18 @@ def build_web_profile(
     crawl: CrawlResult,
     network: NetworkProfile,
     js_texts: list[str] | None = None,
+    header_cookies: dict[str, str] | None = None,
 ) -> WebProfile:
     """크롤 결과 + 네트워크 결과 → 통합 프로파일(입력 지점 목록 포함).
 
     js_texts: JS 번들 본문들(선택). 주면 정적 분석으로 '안 눌러본' 엔드포인트·id경로·
     파라미터를 추가 발견해 표면을 넓힌다(passive 크롤의 천장 보완).
+
+    header_cookies: 세션 쿠키(선택). 주면 헤더 입력점 시딩에 '반사 사전게이트'를 켠다 —
+    각 (페이지,헤더)에 싸구려 HTTP GET 한 번으로 반사 여부를 확인해, 반사하는 페이지만
+    XSS 후보(비싼 브라우저 렌더 오라클 대상)로 승격하고 나머지는 SQLi-only 로 남긴다.
+    헤더 XSS 는 '헤더값이 응답에 반사'돼야 성립하므로 리콜 손실 0 으로 렌더 수를 급감시킨다.
+    None(단위테스트 등)이면 게이트를 끄고 기존처럼 전 페이지×헤더를 그대로 시딩(동작 보존).
     """
     scope_host = crawl.scope_host
     points: dict[tuple[str, str, str, str], InputPoint] = {}
@@ -394,10 +401,32 @@ def build_web_profile(
         _pp = urlsplit(_prof.url).path
         if _pp:
             _hdr_paths.add(_pp)
+
+    # 반사 사전게이트(header_cookies 제공 시): (페이지,헤더)마다 센티넬을 실어 싸구려 GET 1회 →
+    # 응답에 센티넬이 보이면 반사=XSS 후보, 아니면 SQLi-only. 비싼 브라우저 렌더(executed 오라클)를
+    # 반사 페이지로만 한정해 런타임을 급감(리콜 무손실 — 헤더 XSS 는 반사가 전제).
+    _HDR_SENTINEL = "Zq9HdrRefl7x"
+
+    def _header_reflects(_path: str, _header: str) -> bool:
+        try:
+            import requests as _rq  # 지연 임포트(순수 변환 경로엔 I/O 없음)
+            from urllib.parse import urljoin as _urljoin
+            _url = _urljoin(target, _path or "/")
+            _r = _rq.get(_url, headers={_header: _HDR_SENTINEL},
+                         cookies=(header_cookies or None), timeout=4,
+                         allow_redirects=True)
+            return _HDR_SENTINEL in (_r.text or "")
+        except Exception:
+            return True   # 프로브 실패 → 보수적으로 반사 간주(네트워크 흔들림에 리콜 안 깎임)
+
+    _gate_on = header_cookies is not None
     for _sp in sorted(_hdr_paths):
         for h in ("User-Agent", "Referer", "X-Forwarded-For"):
+            _hints = ["sqli", "xss"]
+            if _gate_on and not _header_reflects(_sp, h):
+                _hints = ["sqli"]   # 반사 없음 → XSS 제외(렌더 생략), 헤더 SQLi(error-based)만 유지
             add(InputPoint(kind="header", method="GET", location=_sp, param=h,
-                           source="candidate-header", vuln_hint=["sqli", "xss"]))
+                           source="candidate-header", vuln_hint=_hints))
     cookie_names: set[str] = set()
     for r in network.requests:
         ck = r.request_headers.get("Cookie") or r.request_headers.get("cookie")
@@ -614,7 +643,15 @@ class ReconRunner:
             js_texts = None
             if self.analyze_js:
                 js_texts = self._fetch_js(session, network, scope)
-        profile = build_web_profile(target_url, crawl, network, js_texts=js_texts)
+            # 세션 쿠키 추출(세션 닫히기 전) → 헤더 입력점 반사 사전게이트에 사용.
+            header_cookies: dict[str, str] = {}
+            try:
+                header_cookies = {c["name"]: c["value"]
+                                  for c in session.driver.get_cookies()}
+            except Exception:
+                header_cookies = {}
+        profile = build_web_profile(target_url, crawl, network, js_texts=js_texts,
+                                    header_cookies=header_cookies)
         # SPA 검색 백엔드(마커로 인과 확정): 검색이 때리는 서버 엔드포인트를 query 공격면으로
         # 확정 등록한다. api_param(GET)은 target_from_input_point 가 쿼리 주입으로 매핑하므로
         # SQLi/XSS/IDOR 탐지기가 바로 구동된다. 이미 있으면 건너뜀(중복 방지).
