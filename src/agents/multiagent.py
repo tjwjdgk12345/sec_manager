@@ -259,6 +259,7 @@ def _idor_raw_tools(victim_url: str, attacker: Any, victim: Any,
 _ATOM_SIGNAL_GRADE: dict[tuple[str, str], tuple[str, float]] = {
     ("xss", "executed"):      ("reflected-executed", 0.95),
     ("sqli", "db_error"):     ("error-based", 0.9),
+    ("sqli", "quote-break"):  ("error-based", 0.9),
     ("sqli", "boolean-diff"): ("boolean-based", 0.8),
     ("sqli", "time-delay"):   ("time-based", 0.85),
     ("idor", "cross-access"): ("horizontal-idor", 0.9),
@@ -376,7 +377,7 @@ def _record_near_miss(vuln: str, v: dict, url: str, method: str, param: str,
 
 # 전문가별 허용 signal(enum 제약) — cross-signal 환각(SQLi에 executed 등) 차단.
 _ALLOWED_SIGNALS: dict[str, list] = {
-    "sqli": ["db_error", "boolean-diff", "time-delay"],
+    "sqli": ["db_error", "quote-break", "boolean-diff", "time-delay"],
     "xss": ["executed"],
     "idor": ["cross-access"],
 }
@@ -423,6 +424,23 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
             f = [o["length"] for o in sink if o.get("value") and "1=2" in str(o["value"])]
             if t and f and abs(t[0] - f[0]) > 50:
                 return "boolean-diff", f"참(1=1) len={t[0]} vs 거짓(1=2) len={f[0]} 차이"
+        # 원자4: 따옴표 구조 깨짐 — 바 '(홑따옴표)가 쿼리를 깨 기준과 길이/오류가 크게 달라짐.
+        #   에러 텍스트가 눌린 LIKE 검색 SQLi(예: bWAPP sqli_4)는 db_error·숫자불리언·문자불리언
+        #   (뒤 %' 탓 참거짓 동일)이 전부 안 걸려 통째로 놓쳤다. 여기선 '후보'만 표시하고,
+        #   ''(이스케이프)로 기준 복구되는지는 _reconfirm_quotebreak 가 결정론 확정(0-FP).
+        if plain:
+            base_len = plain[0].get("length") or 0
+            big = max(200, int(base_len * 0.3)) if base_len else 200
+            for o in sink:
+                v = str(o.get("value", "")).strip()
+                if v not in ("1'", "'", "test'"):   # 비균형 홑따옴표만(겹따옴표/숫자 제외)
+                    continue
+                bl = o.get("length") or 0
+                de = o.get("db_error")
+                if base_len and abs(base_len - bl) >= big:
+                    return "quote-break", f"홑따옴표 구조 깨짐 len {base_len}→{bl}"
+                if de and de != base_err:
+                    return "quote-break", f"홑따옴표 신규오류 {de}"
     elif vuln == "xss":
         for o in sink:
             if o.get("executed"):
@@ -845,13 +863,46 @@ def _db_error_novel(sink: list) -> bool:
     return False
 
 
+def _reconfirm_quotebreak(raw_reg: ToolRegistry, verbose: bool) -> bool:
+    """따옴표 구조 깨짐/복구 결정론 재확인 — 바 '(홑따옴표)가 쿼리를 깨 기준과 크게 달라지고(깨짐),
+    ''(이스케이프)로 **기준에 복구**되면 참. 단순 입력거부(''도 복구 안 됨)·자연변동은 기각(0-FP).
+
+    에러 텍스트가 눌린 LIKE 검색 SQLi(길이로만 드러나는 error-based)를 확정한다. 복구 가드가 핵심:
+    진짜 SQLi 만 ''(유효한 이스케이프 홑따옴표)로 정상 쿼리에 복귀한다(입력거부/WAF 는 ''도 깨짐 유지).
+    깨짐·복구를 각각 2회 재현시켜 단발 변동을 차단. bound sql_probe(value) 재호출(쿠키 바인딩됨)."""
+    def ln(v: str) -> int:
+        try:
+            r = raw_reg.call("sql_probe", {"value": v})
+            return int(r.get("length", 0)) if isinstance(r, dict) and "error" not in r else 0
+        except Exception:  # noqa: BLE001
+            return 0
+    jitter = abs(ln("1") - ln("1"))
+    base = ln("1"); brk1 = ln("1'"); rec1 = ln("1''")
+    base2 = ln("1"); brk2 = ln("1'"); rec2 = ln("1''")
+    if not base or not base2:
+        return False
+    big = max(200, int(base * 0.3))
+    tol = max(80, jitter * 2, int(base * 0.05))
+    brk_d1, brk_d2 = abs(base - brk1), abs(base2 - brk2)
+    rec_d1, rec_d2 = abs(base - rec1), abs(base2 - rec2)
+    ok = (brk_d1 >= big and brk_d2 >= big                   # 깨짐 2회 재현
+          and rec_d1 <= tol and rec_d2 <= tol               # ''로 기준 복구 2회 재현
+          and abs(brk_d1 - brk_d2) <= max(150, jitter * 3))  # 깨짐폭 안정(비재현 변동 차단)
+    if verbose and not ok:
+        print(f"    [quote-break 재확인 실패→기각] base={base}/{base2} brk={brk1}/{brk2} "
+              f"rec={rec1}/{rec2} jitter={jitter}")
+    return ok
+
+
 def _apply_atom(vuln: str, sink: list, raw_reg: ToolRegistry, verbose: bool) -> tuple[str, str]:
-    """_atom_check + 수치신호(time-delay·boolean) 결정론 재확인(노이즈/변동 백스톱). 실패 시 음성."""
+    """_atom_check + 수치신호(time-delay·boolean·quote-break) 결정론 재확인(노이즈/변동 백스톱). 실패 시 음성."""
     sig, reason = _atom_check(vuln, sink)
     if sig == "time-delay" and not _reconfirm_time_delay(raw_reg, verbose):
         return "", ""        # 단발 SLEEP 노이즈 → 기각(재현 안 됨)
     if sig == "boolean-diff" and not _reconfirm_boolean(raw_reg, verbose):
         return "", ""        # 페이지 drift/jitter → 기각(참거짓차가 변동폭과 구분 안 됨)
+    if sig == "quote-break" and not _reconfirm_quotebreak(raw_reg, verbose):
+        return "", ""        # 입력거부/자연변동 → 기각(''로 기준 복구 안 되거나 비재현)
     return sig, reason
 
 
@@ -893,6 +944,15 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                 if verbose:
                     print(f"    [scaffold] atom 게이트 확정 신호 → 결정론 유지: {sig}")
                 return {"vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}
+        # quote-break(따옴표 구조 깨짐/복구)는 순수 구조측정이라 "수치비교는 코드" 원칙상 LLM 투표
+        # 없이 결정론으로 확정한다(db_error 와 동급 error-based). 에러 텍스트가 눌린 LIKE 검색 SQLi
+        # (예: bWAPP sqli_4 — 바'로 쿼리 깨짐·''로 복구)를 복구 가드로 0-FP 확정. db_error·숫자/문자
+        # 불리언이 먼저 걸리면 _atom_check 가 그걸 반환하므로 여기 안 옴(겹치지 않음).
+        if vuln == "sqli":
+            _qsig, _qreason = _atom_check("sqli", sink)
+            if _qsig == "quote-break" and _reconfirm_quotebreak(raw_reg, verbose):
+                return {"vulnerable": True, "signal": "quote-break",
+                        "source": "scaffold(quote-break확정)", "reason": _qreason}
         # 순수 scaffold(또는 atom 게이트 음성 longtail): 증거카드 + N=3 자기일관성 투표로 LLM 판정.
         card = _evidence_card(vuln, sink)
         v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
@@ -916,6 +976,15 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                 and not _reconfirm_boolean(raw_reg, verbose):
             return {"vulnerable": False, "signal": "", "source": "llm-scaffold(bool-reject)",
                     "reason": "LLM 투표 boolean → 결정론 재확인 실패(페이지 변동/eval) → 기각"}
+        # quote-break 도 순수 구조측정(바'로 깨짐·''로 복구)이라 "수치비교는 코드". 위 951~955 는
+        # **코드(_atom_check)**가 제안한 quote-break 만 재확인 게이트를 통과시켰고, 여기 fallthrough 는
+        # **LLM**이 직접 signal="quote-break" 로 투표한 경우를 재확인 없이 그대로 통과시켜 비대칭 FP 가
+        # 샜다(실측: bWAPP security_level 히든필드 — 깨짐 0 인데 7b 가 응답변동 보고 quote-break 투표).
+        # time-delay·boolean 과 동일하게, LLM 이 고른 quote-break 도 결정론 복구 가드를 통과해야만 유지.
+        if v.get("vulnerable") and v.get("signal") == "quote-break" \
+                and not _reconfirm_quotebreak(raw_reg, verbose):
+            return {"vulnerable": False, "signal": "", "source": "llm-scaffold(quote-reject)",
+                    "reason": "LLM 투표 quote-break → 결정론 재확인 실패(''로 기준 복구 안 됨/비재현) → 기각"}
         # db_error 는 '응답에 DB오류 문자열 존재'라 **차등(신규성)**으로만 의미가 있는데 순수 scaffold
         # 엔 코드 백스톱이 없었다(time/boolean 과 비대칭). 기준값에도 있는 상존 문자열(내비 'SQLite'
         # 등)을 7b 가 주입오류로 오판하는 FP 차단 — 신규성 재확인 실패 시 기각("심볼릭 비교는 코드").
