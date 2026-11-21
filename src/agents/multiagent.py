@@ -77,7 +77,7 @@ _IDOR_DIG = (
 _SEED_PROBES: dict[str, list] = {
     "sqli": [("sql_probe", {"value": v}) for v in (
         "1", "1",                                   # baseline ×2 (안정성 가드용)
-        "1'",                                        # 오류기반
+        "1'", "1\"",                                 # 오류기반/컨텍스트 깨짐(홑·겹따옴표)
         "1 AND 1=1", "1 AND 1=2",                    # 불리언(참/거짓)
         "1' AND '1'='1", "1' AND '1'='2",            # 문자열 컨텍스트 불리언
         "1'))-- -",                                  # 비표준 닫기
@@ -94,6 +94,24 @@ _SEED_PROBES: dict[str, list] = {
 
 # SQLi '평범한 기준값' 판별 — 따옴표·괄호·= ·sleep 없으면 평범(baseline/안정성 가드용)
 _SQLI_SPECIAL = re.compile(r"['\"()=]|sleep", re.I)
+
+# 문자열-리터럴 컨텍스트 발견용 브레이커: (이름, 비균형 깨짐 접미, 균형 복구 접미, raw_encoded).
+# 비균형 접미가 쿼리를 깨 기준과 크게 달라지고(길이 급변 또는 신규 db_error), 균형 접미(이스케이프)
+# 로 기준이 복구되면 그 컨텍스트로 주입이 문법에 닿은 것으로 확정한다(0-FP — 복구 대칭이 입력거부/
+# WAF 와 구분; 단순 거부는 균형 접미로도 기준 복귀 안 함). 홑따옴표 하나만 보던 quote-break 를
+# 겹따옴표 + **인코딩 채널**(와이드바이트·이중인코딩)까지 일반화 — sqlmap 류 '컨텍스트/채널 지문'의
+# 최소 결정론 버전. 복구 대칭 가드는 전송 채널과 무관해 인코딩-우회에도 같은 0-FP 보장.
+#   · raw_encoded=True 접미는 **이미 와이어 인코딩된 문자열**(quote() 우회 전송): 와이드바이트
+#     %BF%27 은 addslashes('→\')+GBK 에서 0xBF5C 가 한 글자로 \ 를 먹어 ' 1개만 남아 깨짐,
+#     %BF%27%BF%27 은 ' 2개=균형 복구. 이중인코딩 %2527 은 디코드-2회 앱에서만 '로 디코드돼 깨짐.
+#   · 복구=깨짐×2(균형 중복)로 전 채널 동일 패턴. 괄호/식별자/숫자무따옴표는 미포함(전자=복구 균형
+#     보장난해 보류, 후자=boolean-diff·time-delay 담당).
+_CTX_BREAKERS: list[tuple[str, str, str, bool]] = [
+    ("홑따옴표",     "'",             "''",            False),  # WHERE x='$' · LIKE '%$%'
+    ("겹따옴표",     '"',             '""',            False),  # WHERE x="$"
+    ("와이드바이트", "%BF%27",        "%BF%27%BF%27",  True),   # GBK addslashes 우회(0xBF 0x27)
+    ("이중인코딩",   "%2527",         "%2527%2527",    True),   # 디코드-2회 필터 우회
+]
 
 _SQLI_RAW = (
     "너는 SQL Injection 전문가다. sql_probe(value) 관측으로 **직접 판정**한다. 시드 관측이 이미 제공됨.\n"
@@ -424,23 +442,27 @@ def _atom_check(vuln: str, sink: list) -> tuple[str, str]:
             f = [o["length"] for o in sink if o.get("value") and "1=2" in str(o["value"])]
             if t and f and abs(t[0] - f[0]) > 50:
                 return "boolean-diff", f"참(1=1) len={t[0]} vs 거짓(1=2) len={f[0]} 차이"
-        # 원자4: 따옴표 구조 깨짐 — 바 '(홑따옴표)가 쿼리를 깨 기준과 길이/오류가 크게 달라짐.
-        #   에러 텍스트가 눌린 LIKE 검색 SQLi(예: bWAPP sqli_4)는 db_error·숫자불리언·문자불리언
-        #   (뒤 %' 탓 참거짓 동일)이 전부 안 걸려 통째로 놓쳤다. 여기선 '후보'만 표시하고,
-        #   ''(이스케이프)로 기준 복구되는지는 _reconfirm_quotebreak 가 결정론 확정(0-FP).
+        # 원자4: 문자열 컨텍스트 깨짐 — 비균형 따옴표(홑 ' 또는 겹 ")가 쿼리를 깨 기준과 길이/오류가
+        #   크게 달라짐. 에러 텍스트가 눌린 LIKE/문자열 SQLi(예: bWAPP sqli_4)는 db_error·숫자불리언·
+        #   문자불리언(뒤 %' 탓 참거짓 동일)이 전부 안 걸려 통째로 놓쳤다. 여기선 어느 컨텍스트가
+        #   깨지는지 '후보'만 표시하고, 균형 이스케이프('' 또는 "")로 기준 복구되는지는
+        #   _reconfirm_context_break 가 결정론 확정(0-FP). (signal 은 호환상 quote-break 유지.)
         if plain:
             base_len = plain[0].get("length") or 0
             big = max(200, int(base_len * 0.3)) if base_len else 200
+            _brk_ctx = {"1'": "홑따옴표", "'": "홑따옴표", "test'": "홑따옴표",
+                        "1\"": "겹따옴표", "\"": "겹따옴표", "test\"": "겹따옴표"}
             for o in sink:
                 v = str(o.get("value", "")).strip()
-                if v not in ("1'", "'", "test'"):   # 비균형 홑따옴표만(겹따옴표/숫자 제외)
+                ctx = _brk_ctx.get(v)
+                if not ctx:                         # 비균형 따옴표 깨짐 프로브만(숫자/균형 제외)
                     continue
                 bl = o.get("length") or 0
                 de = o.get("db_error")
                 if base_len and abs(base_len - bl) >= big:
-                    return "quote-break", f"홑따옴표 구조 깨짐 len {base_len}→{bl}"
+                    return "quote-break", f"{ctx} 구조 깨짐 len {base_len}→{bl}"
                 if de and de != base_err:
-                    return "quote-break", f"홑따옴표 신규오류 {de}"
+                    return "quote-break", f"{ctx} 신규오류 {de}"
     elif vuln == "xss":
         for o in sink:
             if o.get("executed"):
@@ -863,35 +885,64 @@ def _db_error_novel(sink: list) -> bool:
     return False
 
 
-def _reconfirm_quotebreak(raw_reg: ToolRegistry, verbose: bool) -> bool:
-    """따옴표 구조 깨짐/복구 결정론 재확인 — 바 '(홑따옴표)가 쿼리를 깨 기준과 크게 달라지고(깨짐),
-    ''(이스케이프)로 **기준에 복구**되면 참. 단순 입력거부(''도 복구 안 됨)·자연변동은 기각(0-FP).
+def _reconfirm_context_break(raw_reg: ToolRegistry, verbose: bool,
+                             breakers: "list | None" = None) -> "dict | None":
+    """문자열-리터럴 컨텍스트 주입을 break/repair 대칭으로 결정론 확정(0-FP) + 어느 컨텍스트인지 발견.
 
-    에러 텍스트가 눌린 LIKE 검색 SQLi(길이로만 드러나는 error-based)를 확정한다. 복구 가드가 핵심:
-    진짜 SQLi 만 ''(유효한 이스케이프 홑따옴표)로 정상 쿼리에 복귀한다(입력거부/WAF 는 ''도 깨짐 유지).
-    깨짐·복구를 각각 2회 재현시켜 단발 변동을 차단. bound sql_probe(value) 재호출(쿠키 바인딩됨)."""
-    def ln(v: str) -> int:
+    각 브레이커(비균형 ' 또는 ")가 쿼리를 깨 기준과 크게 달라지고(길이 급변 **또는** 신규 db_error),
+    균형 이스케이프('' 또는 "")로 **기준에 복구**되면 그 컨텍스트로 주입이 문법에 닿은 것으로 확정.
+    깨짐·복구를 각 2회 재현해 단발 변동 차단. 복구 대칭이 0-FP 핵심: 단순 입력거부/WAF 는 균형
+    이스케이프로도 기준 복귀하지 않는다. 홑따옴표 하나만 보던 옛 _reconfirm_quotebreak 의 일반화 —
+    홑·겹따옴표 양쪽 + 길이/오류 두 채널로 에러텍스트가 눌린 LIKE/문자열 SQLi 를 '수치비교는 코드'
+    원칙대로 확정. 확정 시 {breaker,break,repair,reason} 반환, 아니면 None.
+    bound sql_probe(value) 재호출(쿠키 바인딩됨)."""
+    def probe(v: str, raw: bool = False) -> "tuple[int, object]":
         try:
-            r = raw_reg.call("sql_probe", {"value": v})
-            return int(r.get("length", 0)) if isinstance(r, dict) and "error" not in r else 0
+            args = {"value": v}
+            if raw:
+                args["raw_encoded"] = True
+            r = raw_reg.call("sql_probe", args)
+            if not isinstance(r, dict) or "error" in r:
+                return 0, None
+            return int(r.get("length", 0)), r.get("db_error")
         except Exception:  # noqa: BLE001
-            return 0
-    jitter = abs(ln("1") - ln("1"))
-    base = ln("1"); brk1 = ln("1'"); rec1 = ln("1''")
-    base2 = ln("1"); brk2 = ln("1'"); rec2 = ln("1''")
-    if not base or not base2:
-        return False
+            return 0, None
+    base1, berr1 = probe("1")
+    base2, _ = probe("1")
+    if not base1 or not base2:
+        return None
+    base = base1
+    jitter = abs(base1 - base2)
     big = max(200, int(base * 0.3))
     tol = max(80, jitter * 2, int(base * 0.05))
-    brk_d1, brk_d2 = abs(base - brk1), abs(base2 - brk2)
-    rec_d1, rec_d2 = abs(base - rec1), abs(base2 - rec2)
-    ok = (brk_d1 >= big and brk_d2 >= big                   # 깨짐 2회 재현
-          and rec_d1 <= tol and rec_d2 <= tol               # ''로 기준 복구 2회 재현
-          and abs(brk_d1 - brk_d2) <= max(150, jitter * 3))  # 깨짐폭 안정(비재현 변동 차단)
-    if verbose and not ok:
-        print(f"    [quote-break 재확인 실패→기각] base={base}/{base2} brk={brk1}/{brk2} "
-              f"rec={rec1}/{rec2} jitter={jitter}")
-    return ok
+    for name, brk, rep, raw in (breakers or _CTX_BREAKERS):
+        b1, eb1 = probe("1" + brk, raw); r1, er1 = probe("1" + rep, raw)
+        b2, eb2 = probe("1" + brk, raw); r2, er2 = probe("1" + rep, raw)
+        bd1, bd2 = abs(base - b1), abs(base - b2)
+        rd1, rd2 = abs(base - r1), abs(base - r2)
+        len_break = bd1 >= big and bd2 >= big                     # 길이 급변 2회
+        err_break = bool(eb1 and eb1 != berr1) and bool(eb2 and eb2 != berr1)  # 신규 오류 2회
+        broke = len_break or err_break
+        recov = (rd1 <= tol and rd2 <= tol                        # 길이 기준 복귀 2회
+                 and (not er1 or er1 == berr1)                    #  + 신규오류 소멸 2회
+                 and (not er2 or er2 == berr1))
+        # 길이로 깨진 경우만 깨짐폭 안정 요구(비재현 변동 차단); 오류로 깨진 경우는 생략
+        stable = (abs(bd1 - bd2) <= max(150, jitter * 3)) if len_break else True
+        if broke and recov and stable:
+            ch = "길이" if len_break else "오류"
+            if verbose:
+                print(f"    [context-break 확정] {name}({ch}): base={base} "
+                      f"brk={b1}/{b2} rec={r1}/{r2} err={eb1}")
+            return {"breaker": name, "break": brk, "repair": rep,
+                    "reason": f"{name} 컨텍스트 깨짐/복구({ch}) len {base}→{b1}·복구 {r1}"}
+    if verbose:
+        print(f"    [context-break 없음] base={base}/{base2} jitter={jitter} big={big}")
+    return None
+
+
+def _reconfirm_quotebreak(raw_reg: ToolRegistry, verbose: bool) -> bool:
+    """하위호환 bool 래퍼 — 일반화된 _reconfirm_context_break(홑·겹따옴표 break/repair)로 위임."""
+    return _reconfirm_context_break(raw_reg, verbose) is not None
 
 
 def _apply_atom(vuln: str, sink: list, raw_reg: ToolRegistry, verbose: bool) -> tuple[str, str]:
@@ -944,15 +995,18 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                 if verbose:
                     print(f"    [scaffold] atom 게이트 확정 신호 → 결정론 유지: {sig}")
                 return {"vulnerable": True, "signal": sig, "reason": reason, "source": "atom"}
-        # quote-break(따옴표 구조 깨짐/복구)는 순수 구조측정이라 "수치비교는 코드" 원칙상 LLM 투표
-        # 없이 결정론으로 확정한다(db_error 와 동급 error-based). 에러 텍스트가 눌린 LIKE 검색 SQLi
-        # (예: bWAPP sqli_4 — 바'로 쿼리 깨짐·''로 복구)를 복구 가드로 0-FP 확정. db_error·숫자/문자
-        # 불리언이 먼저 걸리면 _atom_check 가 그걸 반환하므로 여기 안 옴(겹치지 않음).
+        # 컨텍스트 깨짐/복구(break/repair)는 순수 구조측정이라 "수치비교는 코드" 원칙상 LLM 투표 없이
+        # 결정론으로 확정한다(db_error 와 동급 error-based). 에러 텍스트가 눌린 LIKE/문자열 SQLi(예:
+        # bWAPP sqli_4 — 바'로 깨짐·''로 복구)를 복구 가드로 0-FP 확정. **선제 실행**: atom4/LLM 제안을
+        # 기다리지 않고 전 채널(홑·겹따옴표 + 와이드바이트·이중인코딩)을 직접 돌려, 평범 따옴표가
+        # addslashes/필터로 눌려 atom4 가 후보조차 못 내는 인코딩-전용 주입까지 도달한다. 복구 대칭
+        # 가드라 음성 타깃은 전 채널 None → 추가 FP 없음(db_error·숫자불리언이 걸릴 타깃은 아래 투표서 처리).
         if vuln == "sqli":
-            _qsig, _qreason = _atom_check("sqli", sink)
-            if _qsig == "quote-break" and _reconfirm_quotebreak(raw_reg, verbose):
+            _ctx = _reconfirm_context_break(raw_reg, verbose)
+            if _ctx:
                 return {"vulnerable": True, "signal": "quote-break",
-                        "source": "scaffold(quote-break확정)", "reason": _qreason}
+                        "source": f"scaffold(context-break:{_ctx['breaker']})",
+                        "reason": _ctx["reason"]}
         # 순수 scaffold(또는 atom 게이트 음성 longtail): 증거카드 + N=3 자기일관성 투표로 LLM 판정.
         card = _evidence_card(vuln, sink)
         v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose, card=card)

@@ -23,8 +23,23 @@ from ..detectors import xss_oracle
 from ..detectors.sqli import _DB_ERRORS, _summarize_response
 
 
-def _url_with_param(url: str, param: str, value: str) -> str:
+def _url_with_param(url: str, param: str, value: str, raw_encoded: bool = False) -> str:
+    """param=value 를 쿼리에 얹는다. raw_encoded=True 면 value 를 **이미 와이어 인코딩된 문자열**로
+    보고 quote() 없이 그대로 삽입한다 — 와이드바이트(%BF%27)·이중인코딩(%2527) 같은 인코딩-우회
+    페이로드는 quote() 를 거치면 %→%25 로 뭉개지거나 raw 바이트를 못 만들기 때문(다른 param 은 유지)."""
     p = urlsplit(url)
+    if raw_encoded and not p.fragment:
+        # 우리 param 만 raw 삽입, 나머지는 정상 인코딩 유지
+        parts = []
+        seen = False
+        for k, v in parse_qsl(p.query, keep_blank_values=True):
+            if k == param:
+                parts.append(f"{quote(k, safe='')}={value}"); seen = True
+            else:
+                parts.append(f"{quote(k, safe='')}={quote(str(v), safe='')}")
+        if not seen:
+            parts.append(f"{quote(param, safe='')}={value}")
+        return urlunsplit((p.scheme, p.netloc, p.path, "&".join(parts), ""))
     if p.fragment:
         # SPA 해시 라우트(#/search?q=): 파라미터는 fragment 의 쿼리스트링에 '교체'로 얹는다
         #   (기존 q 가 있으면 덮어씀 — append 하면 q=1&q=PAYLOAD 중복으로 페이로드 무시됨).
@@ -56,11 +71,14 @@ def _url_with_path_segment(url: str, value: str) -> str:
     return urlunsplit((p.scheme, p.netloc, base_path + quote(value, safe="/"), p.query, p.fragment))
 
 
-def _sqli_request(target: Any, value: str, cookies: dict | None = None):
-    """바인딩된 타깃의 kind 에 맞게 값을 주입해 요청. query/json_body 지원.
+def _sqli_request(target: Any, value: str, cookies: dict | None = None,
+                  raw_encoded: bool = False):
+    """바인딩된 타깃의 kind 에 맞게 값을 주입해 요청. query/form_body/json_body 지원.
 
     LLM 은 '무슨 값'만 정하고 '어디에(어느 URL/param, 쿼리냐 본문이냐)'는 코드가 고정 —
     이로써 엉뚱한 엔드포인트/본문 미주입 같은 브리틀한 결합을 구조적으로 제거한다.
+    raw_encoded=True 면 value 를 **이미 와이어 인코딩된 문자열**로 보고 quote() 우회로 전송한다
+    (인코딩-우회 SQLi 탐지용 — 와이드바이트/이중인코딩. json_body 는 raw 미지원).
     """
     kind = getattr(target, "kind", "query") or "query"
     method = (getattr(target, "method", "GET") or "GET").upper()
@@ -73,11 +91,21 @@ def _sqli_request(target: Any, value: str, cookies: dict | None = None):
     if kind in ("form_body", "form"):
         # urlencoded POST 본문 주입(나머지 필드는 틀 유지) — GET 로 보내면 폼 핸들러 미도달
         body = dict(getattr(target, "body_template", None) or {})
+        if raw_encoded:
+            # 우리 param 만 raw 삽입한 본문 문자열을 직접 구성(requests 는 str data 를 재인코딩 안 함)
+            parts = [f"{quote(str(k), safe='')}={quote(str(v), safe='')}"
+                     for k, v in body.items() if k != target.param]
+            parts.append(f"{quote(str(target.param), safe='')}={value}")
+            return requests.request(
+                method if method != "GET" else "POST", target.url, data="&".join(parts),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                cookies=ck, timeout=10)
         body[target.param] = value
         return requests.request(method if method != "GET" else "POST",
                                 target.url, data=body, cookies=ck, timeout=10)
     # 기본: 쿼리 파라미터(GET)
-    return requests.get(_url_with_param(target.url, target.param, value), cookies=ck, timeout=10)
+    return requests.get(_url_with_param(target.url, target.param, value, raw_encoded),
+                        cookies=ck, timeout=10)
 
 
 def _observe(r, value: str) -> dict[str, Any]:
@@ -261,14 +289,16 @@ def build_sqli_tools(target: Any = None, cookies: dict | None = None) -> ToolReg
                 "type": "object",
                 "properties": {
                     "value": {"type": "string", "description": "주입할 값/페이로드"},
+                    "raw_encoded": {"type": "boolean", "description":
+                                    "값이 이미 와이어 인코딩됐으면 true(인코딩-우회 페이로드 전송용)"},
                 },
                 "required": ["value"],
             },
         )
-        def sql_probe(value: str) -> dict[str, Any]:
+        def sql_probe(value: str, raw_encoded: bool = False) -> dict[str, Any]:
             t0 = time.monotonic()
             try:
-                r = _sqli_request(target, value, cookies)
+                r = _sqli_request(target, value, cookies, raw_encoded)
             except Exception as exc:  # noqa: BLE001
                 return {"error": str(exc)[:160]}
             out = _observe(r, value)
