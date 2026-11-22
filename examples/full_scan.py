@@ -152,15 +152,15 @@ def main() -> None:
     advisor = None
     if args.llm_crawl:
         from src.recon.form_advisor import LLMFormAdvisor
-        advisor = LLMFormAdvisor()
+        advisor = LLMFormAdvisor(model=args.model)
     surface_advisor = None
     if args.llm_surface:
         from src.recon.surface_advisor import LLMSurfaceAdvisor
-        surface_advisor = LLMSurfaceAdvisor(verbose=True)
+        surface_advisor = LLMSurfaceAdvisor(model=args.model, verbose=True)
     nav_advisor = None
     if args.llm_nav:
         from src.recon.nav_advisor import LLMNavAdvisor
-        nav_advisor = LLMNavAdvisor(verbose=True)
+        nav_advisor = LLMNavAdvisor(model=args.model, verbose=True)
 
     try:
         # 1) 정찰
