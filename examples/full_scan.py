@@ -102,8 +102,10 @@ def main() -> None:
                     "(bWAPP 류 세션쿠키 MPA — 범용 셀렉터로 자동 로그인 후 보호 페이지까지 크롤)")
     ap.add_argument("--form-accounts", help="IDOR용 폼(쿠키-세션) 로그인 계정 'LOGINURL|u1:p1,u2:p2' "
                     "(bWAPP/Mutillidae 류 — JSON 로그인(--accounts) 대신 폼 POST로 세션쿠키 AuthContext)")
-    ap.add_argument("--login", help="자동감지 로그인 'u1:p1[,u2:p2]' — 로그인 URL/폼을 도구가 자동발견해 "
-                    "인증 크롤·탐지·IDOR 계정을 세팅(운영자는 자격증명만, --crawl-login/--form-accounts 불필요)")
+    ap.add_argument("--login", help="자동감지 로그인 'u1:p1[,u2:p2]' — 전송방식(JSON/bearer vs 폼/쿠키)과 "
+                    "로그인 URL/폼을 도구가 자동발견해 인증 크롤·탐지·IDOR 계정을 세팅(운영자는 자격증명만). "
+                    "bearer 앱은 --login-path 로 POST, 폼 앱은 브라우저로 URL 자동발견. "
+                    "--accounts/--form-accounts/--crawl-login 은 전송방식을 강제하는 명시적 오버라이드")
     ap.add_argument("--auto-enumerate", default=True, action=argparse.BooleanOptionalAction,
                     help="드롭다운/select 네비(bWAPP 포털 류)를 자동 열거해 취약 페이지를 시드로 추가 "
                     "[기본 ON, --login 과 함께]. --no-auto-enumerate 로 끔")
@@ -174,28 +176,38 @@ def main() -> None:
         _crawl_login = None
         _auto_login_url = None               # --login 자동발견 결과(form-accounts 재사용)
         _login_pairs = []                    # [(user, pass), ...] (--login)
+        _login_mode = None                   # --login 전송 자동감지: 'bearer'(JSON) / 'form'(쿠키)
         _auto_seeds = []                     # 드롭다운 자동 열거로 발견한 시드 URL
         _SCOPE_KW = ["sql injection", "injection", "cross-site scripting", "xss",
                      "html injection", "insecure dor", "direct object", "idor"]
         if args.login and not args.crawl_login:
-            # 자동감지: 운영자는 자격증명만. 로그인 URL/폼은 도구가 발견(로그인-게이트 앱 자동 인증).
-            from src.recon.authed_recon import auto_login, nav_option_targets
+            # 자동감지: 운영자는 자격증명만. 전송방식(bearer/form)과 로그인 URL/폼을 도구가 발견.
             _login_pairs = [tuple(p.split(":", 1)) for p in args.login.split(",") if ":" in p]
             if _login_pairs:
                 _u0, _p0 = _login_pairs[0][0].strip(), _login_pairs[0][1].strip()
-                with BrowserSession(headless=args.headless) as _ls:
-                    _ok, _auto_login_url = auto_login(_ls, origin, _u0, _p0, verbose=True)
-                    if _ok and _auto_login_url:
-                        _crawl_login = (_auto_login_url, _u0, _p0)
-                        # 드롭다운/select 네비 자동 열거(인증 세션 재사용) → 시드. 링크 아닌 네비 취약면.
-                        if args.auto_enumerate:
-                            _auto_seeds = nav_option_targets(_ls, origin, scope_keywords=_SCOPE_KW,
-                                                             verbose=True)
-                            if _auto_seeds:
-                                _est = len(_auto_seeds) * 0.4   # 대략 페이지당 ~0.4분(탐지 기준)
-                                print(f"    [비용추정] 드롭다운 자동발견 {len(_auto_seeds)}개 → 스캔 약 {_est:.0f}분 예상")
-                if not _ok:
-                    print("    (자동로그인 실패 — 익명 크롤로 진행)")
+                # 전송 자동감지: 먼저 JSON/bearer 로그인(--login-path) 시도 → 토큰 나오면 bearer 앱(Juice 류).
+                # 토큰 없으면 폼(쿠키-세션) 앱(bWAPP 류)으로 간주하고 브라우저로 로그인 URL 자동발견.
+                _probe = login_http(f"{origin}{args.login_path}", _u0, _p0)
+                if _probe and getattr(_probe, "token", None):
+                    _login_mode = "bearer"
+                    print(f"    로그인 전송 자동감지: JSON/bearer ({args.login_path})")
+                else:
+                    _login_mode = "form"
+                    from src.recon.authed_recon import auto_login, nav_option_targets
+                    with BrowserSession(headless=args.headless) as _ls:
+                        _ok, _auto_login_url = auto_login(_ls, origin, _u0, _p0, verbose=True)
+                        if _ok and _auto_login_url:
+                            print("    로그인 전송 자동감지: 폼/쿠키-세션 (자동발견 URL)")
+                            _crawl_login = (_auto_login_url, _u0, _p0)
+                            # 드롭다운/select 네비 자동 열거(인증 세션 재사용) → 시드. 링크 아닌 네비 취약면.
+                            if args.auto_enumerate:
+                                _auto_seeds = nav_option_targets(_ls, origin, scope_keywords=_SCOPE_KW,
+                                                                 verbose=True)
+                                if _auto_seeds:
+                                    _est = len(_auto_seeds) * 0.4   # 대략 페이지당 ~0.4분(탐지 기준)
+                                    print(f"    [비용추정] 드롭다운 자동발견 {len(_auto_seeds)}개 → 스캔 약 {_est:.0f}분 예상")
+                    if not _ok:
+                        print("    (자동로그인 실패 — 익명 크롤로 진행)")
         if args.crawl_login:
             _parts = args.crawl_login.split(",")
             if len(_parts) == 3:
@@ -240,7 +252,17 @@ def main() -> None:
         # 2) 인증 컨텍스트 (IDOR용)
         auth = []
         _hr("[2/6] 인증 컨텍스트 (IDOR용)")
-        if args.login and _auto_login_url and _login_pairs:
+        if args.login and _login_mode == "bearer" and _login_pairs:
+            # 자동감지 JSON/bearer 로그인 — login_path 로 직접 POST해 토큰 AuthContext 세팅(Juice 류).
+            for u, pw in _login_pairs:
+                ctx = login_http(f"{origin}{args.login_path}", u.strip(), pw.strip())
+                if ctx:
+                    auth.append(ctx)
+                    print(f"    로그인 OK(자동 bearer): {u.strip()} (owned_id={ctx.owned_id})")
+                else:
+                    print(f"    로그인 실패: {u.strip()}")
+            stages.append({"name": "인증", "detail": f"자동 bearer 계정 {len(auth)}개"})
+        elif args.login and _auto_login_url and _login_pairs:
             # 자동감지 폼로그인(쿠키-세션) — 발견한 로그인 URL을 재사용해 IDOR 계정 세팅.
             from src.recon.auth import form_login_http
             for u, pw in _login_pairs:
@@ -281,10 +303,11 @@ def main() -> None:
         # 인증 상태 능동크롤 — auth-gated 쓰기 엔드포인트(장바구니 담기 등, anon 은 401) 표면화.
         # 익명 recon 이 못 밟는 쓰기 표면을 보완 → 본문/HPP IDOR 탐지기 구동(R8 등). 범용·발견 전용.
         # UI 로그인을 쓰므로(앱이 토큰+부가 세션상태를 스스로 세팅) 첫 계정의 email:pw 가 필요.
-        if auth and args.accounts:
+        if auth and (args.accounts or _login_mode == "bearer"):
             try:
                 from src.recon.authed_recon import authed_write_endpoints
-                _em0, _, _pw0 = args.accounts.split(",")[0].partition(":")
+                _acct_src = args.accounts if args.accounts else args.login
+                _em0, _, _pw0 = _acct_src.split(",")[0].partition(":")
                 new_ips = authed_write_endpoints(origin, _em0.strip(), _pw0.strip(), verbose=True)
                 existing = {ip.key() for ip in profile.input_points}
                 added = 0
