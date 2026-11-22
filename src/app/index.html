@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>웹취약점 스캐너 — XSS · SQLi · IDOR</title>
+<style>
+  :root{
+    --bg:#0a0d14; --bg2:#0e121c; --surface:#141a26; --surface2:#1a2130;
+    --border:#242d3e; --border2:#2e3a4f;
+    --text:#e8ecf5; --muted:#8c97ad; --faint:#5e6b82;
+    --accent:#7c8cff; --accent2:#4dd6e8; --accent-weak:#7c8cff22;
+    --high:#fb5069; --med:#f5a623; --low:#64748b; --ok:#19c37d;
+    --sqli:#f5a623; --xss:#c77dff; --idor:#4dd6e8;
+    --shadow:0 10px 30px -12px rgba(0,0,0,.6);
+    --radius:16px; --radius-sm:10px;
+    --mono:ui-monospace,"Cascadia Code","JetBrains Mono",Consolas,monospace;
+    --sans:"Segoe UI",system-ui,-apple-system,"Malgun Gothic",sans-serif;
+  }
+  :root[data-theme="light"]{
+    --bg:#eef1f7; --bg2:#e7ecf4; --surface:#ffffff; --surface2:#f4f7fc;
+    --border:#e0e6f0; --border2:#d1dae8;
+    --text:#172033; --muted:#5d6878; --faint:#8a94a6;
+    --accent:#5560ea; --accent2:#0fb5cc; --accent-weak:#5560ea14;
+    --high:#e23350; --med:#d98500; --low:#64748b; --ok:#0a9f66;
+    --sqli:#c47a00; --xss:#9b4dff; --idor:#0a9bb0;
+    --shadow:0 10px 28px -14px rgba(30,50,90,.25);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{
+    background:var(--bg);color:var(--text);font-family:var(--sans);
+    font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;
+    display:flex;flex-direction:column;height:100vh;overflow:hidden;
+  }
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-thumb{background:var(--border2);border-radius:6px;border:2px solid transparent;background-clip:padding-box}
+  ::-webkit-scrollbar-thumb:hover{background:var(--muted)}
+
+  /* ── top bar ── */
+  .topbar{
+    display:flex;align-items:center;gap:14px;padding:13px 20px;
+    border-bottom:1px solid var(--border);background:var(--bg2);flex-shrink:0;
+  }
+  .logo{display:flex;align-items:center;gap:11px;font-weight:700;font-size:15.5px;letter-spacing:-.2px}
+  .logo .mark{
+    width:30px;height:30px;border-radius:9px;display:grid;place-items:center;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));
+    color:#fff;font-size:16px;box-shadow:0 4px 14px -4px var(--accent);
+  }
+  .logo .sub{color:var(--muted);font-weight:500;font-size:12px;margin-left:2px}
+  .spacer{flex:1}
+  .pill{
+    display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:999px;
+    font-size:12px;font-weight:600;background:var(--surface);border:1px solid var(--border);color:var(--muted);
+  }
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+  .dot.live{background:var(--ok);box-shadow:0 0 0 0 var(--ok);animation:pulse 1.6s infinite}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ok) 60%,transparent)}70%{box-shadow:0 0 0 7px transparent}100%{box-shadow:0 0 0 0 transparent}}
+  .icon-btn{
+    width:34px;height:34px;border-radius:9px;border:1px solid var(--border);background:var(--surface);
+    color:var(--muted);cursor:pointer;display:grid;place-items:center;font-size:15px;transition:.15s;
+  }
+  .icon-btn:hover{color:var(--text);border-color:var(--border2);background:var(--surface2)}
+
+  /* ── layout ── */
+  .main{display:flex;flex:1;min-height:0}
+  .sidebar{
+    width:372px;flex-shrink:0;border-right:1px solid var(--border);background:var(--bg2);
+    overflow-y:auto;padding:18px;
+  }
+  .content{flex:1;min-width:0;overflow-y:auto;padding:22px 26px}
+
+  /* ── sidebar form ── */
+  .group{margin-bottom:20px}
+  .group-title{
+    font-size:11px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;
+    color:var(--faint);margin:0 0 10px 2px;display:flex;align-items:center;gap:7px;
+  }
+  label.fld{display:block;margin-bottom:12px}
+  label.fld .lab{display:block;font-size:12px;color:var(--muted);margin-bottom:5px;font-weight:600}
+  input[type=text],input[type=number],select{
+    width:100%;padding:9px 11px;border-radius:var(--radius-sm);border:1px solid var(--border);
+    background:var(--surface);color:var(--text);font-size:13px;font-family:var(--sans);transition:.15s;
+  }
+  input:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-weak)}
+  input::placeholder{color:var(--faint)}
+  .hint{font-size:11px;color:var(--faint);margin-top:4px}
+
+  .presets{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
+  .chip{
+    padding:6px 11px;border-radius:999px;border:1px solid var(--border);background:var(--surface);
+    color:var(--muted);font-size:12px;font-weight:600;cursor:pointer;transition:.15s;
+  }
+  .chip:hover{border-color:var(--accent);color:var(--text)}
+  .chip.on{background:var(--accent-weak);border-color:var(--accent);color:var(--accent)}
+
+  /* toggle switch */
+  .sw{display:flex;align-items:center;justify-content:space-between;padding:7px 0;gap:10px}
+  .sw .t{font-size:13px;color:var(--text);font-weight:500}
+  .sw .t small{display:block;color:var(--faint);font-size:11px;font-weight:400}
+  .toggle{position:relative;width:40px;height:23px;flex-shrink:0}
+  .toggle input{opacity:0;width:0;height:0}
+  .track{position:absolute;inset:0;background:var(--border2);border-radius:999px;transition:.2s;cursor:pointer}
+  .track:before{content:"";position:absolute;height:17px;width:17px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s}
+  .toggle input:checked + .track{background:linear-gradient(135deg,var(--accent),var(--accent2))}
+  .toggle input:checked + .track:before{transform:translateX(17px)}
+
+  details.adv{margin-top:6px;border-top:1px solid var(--border);padding-top:12px}
+  details.adv > summary{cursor:pointer;font-size:12px;font-weight:700;color:var(--muted);list-style:none;user-select:none}
+  details.adv > summary::-webkit-details-marker{display:none}
+  details.adv > summary:before{content:"▸ ";color:var(--faint)}
+  details.adv[open] > summary:before{content:"▾ "}
+  .adv-body{padding-top:12px}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+
+  .cta{
+    width:100%;padding:13px;border-radius:var(--radius-sm);border:none;cursor:pointer;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;
+    font-size:14.5px;font-weight:700;letter-spacing:.2px;margin-top:6px;transition:.15s;
+    box-shadow:0 8px 20px -8px var(--accent);
+  }
+  .cta:hover{filter:brightness(1.07);transform:translateY(-1px)}
+  .cta:disabled{opacity:.5;cursor:not-allowed;transform:none;filter:none}
+  .cta.cancel{background:none;border:1px solid var(--high);color:var(--high);box-shadow:none}
+  .cta.cancel:hover{background:color-mix(in srgb,var(--high) 12%,transparent)}
+
+  /* ── content panels ── */
+  .panel{display:none}
+  .panel.show{display:block;animation:fade .3s ease}
+  @keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+  /* idle hero */
+  .idle{display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;text-align:center;color:var(--muted)}
+  .idle .big{
+    width:72px;height:72px;border-radius:20px;display:grid;place-items:center;font-size:34px;margin-bottom:18px;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;box-shadow:0 16px 40px -14px var(--accent);
+  }
+  .idle h2{color:var(--text);margin:0 0 6px;font-size:19px}
+  .idle p{max-width:420px;font-size:13.5px}
+
+  /* stage rail */
+  .stages{display:flex;align-items:flex-start;margin:4px 0 22px;position:relative}
+  .stage{flex:1;display:flex;flex-direction:column;align-items:center;text-align:center;position:relative;z-index:1}
+  .stage .node{
+    width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:12.5px;font-weight:700;
+    background:var(--surface);border:2px solid var(--border2);color:var(--faint);transition:.3s;
+  }
+  .stage .nm{font-size:11px;margin-top:7px;color:var(--faint);font-weight:600;max-width:92px}
+  .stage:not(:last-child):after{
+    content:"";position:absolute;top:14px;left:calc(50% + 18px);right:calc(-50% + 18px);height:2px;background:var(--border);z-index:-1;transition:.3s;
+  }
+  .stage.done .node{background:var(--ok);border-color:var(--ok);color:#fff}
+  .stage.done .nm{color:var(--muted)}
+  .stage.done:after{background:var(--ok)}
+  .stage.active .node{border-color:var(--accent);color:var(--accent);box-shadow:0 0 0 4px var(--accent-weak);animation:spin-b 1.3s linear infinite}
+  .stage.active .nm{color:var(--text)}
+  @keyframes spin-b{50%{box-shadow:0 0 0 7px transparent}}
+
+  .runbar{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+  .runbar h3{margin:0;font-size:15px}
+  .elapsed{font-family:var(--mono);font-size:13px;color:var(--muted)}
+
+  .term{
+    background:#06080d;border:1px solid var(--border);border-radius:var(--radius-sm);
+    font-family:var(--mono);font-size:12px;line-height:1.65;color:#b9c4d6;
+    padding:14px 16px;height:300px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;
+  }
+  :root[data-theme="light"] .term{background:#0e1320;color:#c3cde0}
+  .term .ok{color:#4ade80}.term .warn{color:#fbbf24}.term .hd{color:#7c8cff;font-weight:700}.term .cmd{color:#64748b}
+
+  /* verdict band */
+  .verdict{
+    border-radius:var(--radius);padding:20px 24px;margin-bottom:18px;position:relative;overflow:hidden;
+    background:linear-gradient(120deg,var(--surface),var(--surface2));border:1px solid var(--border);
+    display:flex;align-items:center;gap:22px;
+  }
+  .verdict:before{content:"";position:absolute;inset:0;opacity:.11;background:radial-gradient(circle at 12% 20%,var(--risk,var(--accent)),transparent 55%)}
+  .risk-badge{
+    display:grid;place-items:center;width:92px;height:92px;border-radius:18px;flex-shrink:0;position:relative;z-index:1;
+    background:color-mix(in srgb,var(--risk,var(--accent)) 16%,transparent);border:1.5px solid var(--risk,var(--accent));
+  }
+  .risk-badge .n{font-size:38px;font-weight:800;color:var(--risk,var(--accent));line-height:1}
+  .risk-badge .l{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin-top:3px;font-weight:700}
+  .verdict .vmeta{z-index:1}
+  .verdict h2{margin:0 0 4px;font-size:21px;letter-spacing:-.3px}
+  .verdict .target{color:var(--muted);font-size:13px;font-family:var(--mono)}
+  .seal{
+    margin-left:auto;z-index:1;display:flex;flex-direction:column;align-items:center;gap:3px;
+    padding:11px 16px;border-radius:12px;background:color-mix(in srgb,var(--ok) 12%,transparent);border:1px solid var(--ok);
+  }
+  .seal .big{font-size:22px;font-weight:800;color:var(--ok)}
+  .seal .cap{font-size:10.5px;color:var(--ok);font-weight:700;letter-spacing:.04em}
+
+  /* kpi */
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+  .kpi{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);padding:14px 16px}
+  .kpi .v{font-size:25px;font-weight:800;letter-spacing:-.5px}
+  .kpi .k{font-size:11.5px;color:var(--muted);margin-top:2px;font-weight:600}
+
+  /* breakdown bars */
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:20px}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px}
+  .card h4{margin:0 0 13px;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--faint)}
+  .bar-row{display:flex;align-items:center;gap:10px;margin-bottom:9px;font-size:12.5px}
+  .bar-row .bl{width:46px;color:var(--muted);font-weight:600}
+  .bar-row .bt{flex:1;height:9px;border-radius:6px;background:var(--bg);overflow:hidden}
+  .bar-row .bf{height:100%;border-radius:6px;transition:width .6s cubic-bezier(.2,.8,.2,1)}
+  .bar-row .bn{width:22px;text-align:right;font-weight:700;font-family:var(--mono)}
+
+  /* findings */
+  .sec-h{display:flex;align-items:center;justify-content:space-between;margin:4px 0 12px}
+  .sec-h h3{margin:0;font-size:15px}
+  .ghost{
+    padding:7px 13px;border-radius:9px;border:1px solid var(--border);background:var(--surface);
+    color:var(--muted);font-size:12.5px;font-weight:600;cursor:pointer;text-decoration:none;transition:.15s;
+  }
+  .ghost:hover{color:var(--text);border-color:var(--border2)}
+  .finding{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);margin-bottom:10px;overflow:hidden;transition:.15s}
+  .finding:hover{border-color:var(--border2)}
+  .f-head{display:flex;align-items:center;gap:12px;padding:13px 16px;cursor:pointer}
+  .sev-dot{width:10px;height:10px;border-radius:50%;flex-shrink:0}
+  .tag{padding:2.5px 9px;border-radius:7px;font-size:11px;font-weight:800;letter-spacing:.03em;text-transform:uppercase;flex-shrink:0}
+  .f-sig{font-family:var(--mono);font-size:12.5px;color:var(--text);font-weight:600}
+  .f-loc{color:var(--muted);font-size:12px;font-family:var(--mono);margin-left:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44%}
+  .vchk{color:var(--ok);font-size:12px;font-weight:700;flex-shrink:0;display:flex;align-items:center;gap:3px}
+  .f-body{display:none;padding:0 16px 15px;border-top:1px solid var(--border)}
+  .finding.open .f-body{display:block}
+  .f-body .kv{margin-top:12px}
+  .f-body .kv .k{font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--faint);font-weight:700;margin-bottom:4px}
+  .f-body .kv .v{font-size:12.5px;color:var(--text)}
+  .f-body pre{
+    margin:0;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;
+    font-family:var(--mono);font-size:11.5px;color:var(--muted);white-space:pre-wrap;word-break:break-word;
+  }
+  .f-ctrl{margin-left:6px;color:var(--faint);transition:.2s;flex-shrink:0}
+  .finding.open .f-ctrl{transform:rotate(90deg)}
+
+  /* history */
+  .runs{display:flex;flex-direction:column;gap:8px}
+  .run-item{display:flex;align-items:center;gap:12px;padding:11px 14px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-sm);cursor:pointer;transition:.15s}
+  .run-item:hover{border-color:var(--accent);transform:translateX(2px)}
+  .run-item .rt{font-family:var(--mono);font-size:12.5px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .run-item .rc{font-size:12px;color:var(--muted)}
+  .empty{color:var(--faint);font-size:13px;text-align:center;padding:26px}
+  @media(max-width:860px){.sidebar{width:320px}.kpis{grid-template-columns:repeat(2,1fr)}.cols{grid-template-columns:1fr}.f-loc{display:none}}
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="logo">
+      <span class="mark">🛡</span>
+      <span>웹취약점 스캐너<span class="sub"> · XSS · SQLi · IDOR</span></span>
+    </div>
+    <div class="spacer"></div>
+    <span class="pill" id="statusPill"><span class="dot" id="statusDot"></span><span id="statusTxt">대기</span></span>
+    <button class="icon-btn" id="themeBtn" title="테마 전환">◐</button>
+  </div>
+
+  <div class="main">
+    <!-- ── config sidebar ── -->
+    <aside class="sidebar">
+      <div class="group">
+        <div class="group-title">대상</div>
+        <div class="presets" id="presets"></div>
+        <label class="fld">
+          <span class="lab">타깃 URL</span>
+          <input type="text" id="url" placeholder="http://localhost:3001  (비우면 내장 테스트 서버)">
+        </label>
+        <label class="fld">
+          <span class="lab">SPA 해시 라우팅</span>
+          <select id="spa"><option value="auto">자동 감지</option><option value="on">강제 ON</option><option value="off">강제 OFF</option></select>
+        </label>
+      </div>
+
+      <div class="group">
+        <div class="group-title">인증 · 계정</div>
+        <label class="fld">
+          <span class="lab">IDOR 계정 (공격자:pw, 피해자:pw)</span>
+          <input type="text" id="accounts" placeholder="id1@x.com:pw1,id2@x.com:pw2">
+        </label>
+        <label class="fld">
+          <span class="lab">관리자 계정 (수직 IDOR)</span>
+          <input type="text" id="admin_account" placeholder="admin@x.com:pw">
+        </label>
+        <label class="fld">
+          <span class="lab">자동감지 로그인 (폼 세션 앱)</span>
+          <input type="text" id="login" placeholder="bee:bug">
+        </label>
+        <label class="fld">
+          <span class="lab">IDOR 객체 경로 (쉼표구분)</span>
+          <input type="text" id="idor_paths" placeholder="/rest/basket/{id},/api/Users/{id}">
+        </label>
+      </div>
+
+      <div class="group">
+        <div class="group-title">옵션</div>
+        <div class="sw"><span class="t">헤드리스 브라우저<small>창 없이 백그라운드</small></span><label class="toggle"><input type="checkbox" id="headless" checked><span class="track"></span></label></div>
+        <div class="sw"><span class="t">능동 크롤(폼 제출)<small>숨은 POST API 발견</small></span><label class="toggle"><input type="checkbox" id="exercise_forms" checked><span class="track"></span></label></div>
+        <div class="sw"><span class="t">완성형 익스플로잇<small>UNION 추출/인증우회</small></span><label class="toggle"><input type="checkbox" id="exploit" checked><span class="track"></span></label></div>
+        <div class="sw"><span class="t">LLM 조언층<small>표면·내비·리포트·트리아지</small></span><label class="toggle"><input type="checkbox" id="llm_layers" checked><span class="track"></span></label></div>
+
+        <details class="adv">
+          <summary>고급 설정</summary>
+          <div class="adv-body">
+            <div class="sw"><span class="t">PoC LLM 전용<small>결정론 바닥 끔</small></span><label class="toggle"><input type="checkbox" id="poc_llm_only" checked><span class="track"></span></label></div>
+            <div class="sw"><span class="t">원격 쓰기 허용<small>비로컬 상태변경(주의)</small></span><label class="toggle"><input type="checkbox" id="allow_remote_writes"><span class="track"></span></label></div>
+            <div class="row2" style="margin-top:10px">
+              <label class="fld"><span class="lab">전문가 예산</span><input type="number" id="max_targets" value="12" min="1"></label>
+              <label class="fld"><span class="lab">크롤 깊이</span><input type="number" id="max_depth" value="1" min="1"></label>
+            </div>
+            <div class="row2">
+              <label class="fld"><span class="lab">최대 페이지</span><input type="number" id="max_pages" placeholder="자동"></label>
+              <label class="fld"><span class="lab">모델</span><input type="text" id="model" value="qwen2.5:7b"></label>
+            </div>
+            <label class="fld"><span class="lab">시드 URL (쉼표구분)</span><input type="text" id="seed_urls" placeholder="숨은 페이지 보강"></label>
+          </div>
+        </details>
+      </div>
+
+      <button class="cta" id="startBtn">⚡ 스캔 시작</button>
+      <button class="cta cancel" id="cancelBtn" style="display:none">■ 중단</button>
+    </aside>
+
+    <!-- ── content ── -->
+    <section class="content">
+      <!-- idle -->
+      <div class="panel show" id="pIdle">
+        <div class="idle">
+          <div class="big">🛡</div>
+          <h2>스캔 준비 완료</h2>
+          <p>왼쪽에서 타깃과 계정을 설정하고 <b>스캔 시작</b>을 누르세요. 프리셋 칩으로 실행 중인 로컬 앱을 바로 선택할 수 있습니다. 확정은 <b>실측 신호</b>가 있을 때만 — 0 오탐 규율.</p>
+        </div>
+        <div id="histWrap" style="margin-top:30px;display:none">
+          <div class="sec-h"><h3>지난 스캔</h3></div>
+          <div class="runs" id="runs"></div>
+        </div>
+      </div>
+
+      <!-- running -->
+      <div class="panel" id="pRun">
+        <div class="runbar"><h3>스캔 진행 중</h3><span class="elapsed" id="elapsed">0s</span></div>
+        <div class="stages" id="stages"></div>
+        <div class="term" id="term"></div>
+      </div>
+
+      <!-- results -->
+      <div class="panel" id="pResult"></div>
+    </section>
+  </div>
+
+<script>
+const $ = s => document.querySelector(s);
+const el = (t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e;};
+const STAGES = ["정찰","인증","멀티에이전트","트리아지","검증","리포트"];
+const PRESETS = [
+  {n:"Juice Shop", url:"http://localhost:3001", set:{spa:"on", accounts:"id1@gmail.com:ididid1,id2@gmail.com:ididid2", admin_account:"admin@juice-sh.op:admin123", idor_paths:"/rest/basket/{id},/api/Users/{id},/api/BasketItems/{id}"}},
+  {n:"bWAPP", url:"http://localhost:8888", set:{spa:"off", login:"bee:bug", accounts:"", admin_account:"", idor_paths:""}},
+  {n:"Mutillidae", url:"http://localhost:8080", set:{spa:"off", accounts:"", admin_account:"", login:"", idor_paths:""}},
+  {n:"DVWA", url:"http://localhost:8081", set:{spa:"off", login:"admin:password", accounts:"", admin_account:"", idor_paths:""}},
+  {n:"로컬 테스트", url:"", set:{spa:"auto", accounts:"", admin_account:"", login:"", idor_paths:""}},
+];
+const VKEYS=["url","accounts","admin_account","login","idor_paths","seed_urls","model","max_pages","max_targets","max_depth"];
+const BKEYS=["headless","exercise_forms","exploit","llm_layers","poc_llm_only","allow_remote_writes"];
+
+/* theme */
+(function(){try{const t=localStorage.getItem("wva-theme");if(t)document.documentElement.dataset.theme=t;}catch(e){}})();
+$("#themeBtn").onclick=()=>{const d=document.documentElement;d.dataset.theme=d.dataset.theme==="dark"?"light":"dark";try{localStorage.setItem("wva-theme",d.dataset.theme);}catch(e){}};
+
+/* presets */
+const pw=$("#presets");
+PRESETS.forEach(p=>{const c=el("button","chip",p.n);c.onclick=()=>{
+  $("#url").value=p.url;
+  for(const k in p.set){const n=$("#"+k);if(n)n.value=p.set[k];}
+  [...pw.children].forEach(x=>x.classList.remove("on"));c.classList.add("on");
+};pw.appendChild(c);});
+
+/* status */
+function setStatus(txt,live){$("#statusTxt").textContent=txt;$("#statusDot").className="dot"+(live?" live":"");}
+function showPanel(id){["pIdle","pRun","pResult"].forEach(p=>$("#"+p).classList.toggle("show",p===id));}
+
+/* stage rail */
+function renderStages(active){
+  const s=$("#stages");s.innerHTML="";
+  STAGES.forEach((nm,i)=>{
+    const st=el("div","stage");
+    if(i<active)st.classList.add("done");else if(i===active)st.classList.add("active");
+    st.appendChild(el("div","node",i<active?"✓":(i+1)));
+    st.appendChild(el("div","nm",nm));
+    s.appendChild(st);
+  });
+}
+function colorLog(line){
+  let c="";const t=line;
+  if(/^\$ /.test(t))c="cmd";else if(/={10,}/.test(t)||/^\s*\[\d\/6\]/.test(t))c="hd";
+  else if(/✅|취약|확정|OK|성공/.test(t))c="ok";else if(/실패|기각|오류|timeout|중단|near-miss|의심/.test(t))c="warn";
+  const d=document.createElement("div");if(c)d.className=c;d.textContent=t;return d;
+}
+
+/* ── run ── */
+let RUN=null, since=0, timer=null;
+function opts(){
+  const o={};
+  VKEYS.forEach(k=>o[k]=$("#"+k).value.trim());
+  BKEYS.forEach(k=>o[k]=$("#"+k).checked);
+  o.spa=$("#spa").value;
+  return o;
+}
+async function start(){
+  const o=opts();
+  $("#startBtn").style.display="none";$("#cancelBtn").style.display="block";
+  showPanel("pRun");$("#term").innerHTML="";renderStages(0);setStatus("스캔 중",true);
+  const r=await fetch("/api/scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)});
+  const j=await r.json();RUN=j.run_id;since=0;
+  clearInterval(timer);timer=setInterval(poll,1100);poll();
+}
+async function poll(){
+  if(!RUN)return;
+  const r=await fetch(`/api/progress?run_id=${RUN}&since=${since}`);
+  if(!r.ok)return;const s=await r.json();since=s.next;
+  const term=$("#term");
+  (s.lines||[]).forEach(l=>term.appendChild(colorLog(l)));
+  if(s.lines&&s.lines.length)term.scrollTop=term.scrollHeight;
+  $("#elapsed").textContent=fmtDur(s.elapsed_s||0);
+  // stage from last [n/6]
+  let act=0;const txt=term.textContent;const m=[...txt.matchAll(/\[(\d)\/6\]/g)];
+  if(m.length)act=parseInt(m[m.length-1][1])-1;renderStages(act);
+  if(s.status!=="running"){
+    clearInterval(timer);$("#cancelBtn").style.display="none";$("#startBtn").style.display="block";
+    if(s.status==="done"&&s.result){setStatus("완료",false);renderResult(s.result,s.report_url);}
+    else{setStatus(s.status==="canceled"?"중단됨":"오류",false);}
+    loadRuns();
+  }
+}
+$("#startBtn").onclick=start;
+$("#cancelBtn").onclick=async()=>{if(RUN)await fetch("/api/cancel",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({run_id:RUN})});};
+
+/* ── result ── */
+function fmtDur(s){s=Math.round(s);if(s<60)return s+"s";const m=Math.floor(s/60);return m+"m "+(s%60)+"s";}
+const SEVC={high:"var(--high)",medium:"var(--med)",low:"var(--low)"};
+const TYPEC={sqli:"var(--sqli)",xss:"var(--xss)",idor:"var(--idor)"};
+const RISK=n=>n===0?["안전","var(--ok)"]:n>=5?["높음","var(--high)"]:n>=2?["중간","var(--med)"]:["낮음","var(--low)"];
+
+function renderResult(res,reportUrl){
+  const m=res.meta||{}, s=res.summary||{}, F=res.findings||[], u=res.usage;
+  const conf=s.confirmed||F.length, fp=s.false_positives||0;
+  const [rl,rc]=RISK(conf);
+  const P=$("#pResult");P.innerHTML="";
+
+  // verdict band
+  const vb=el("div","verdict");vb.style.setProperty("--risk",rc);
+  vb.innerHTML=`
+    <div class="risk-badge"><div class="n">${conf}</div><div class="l">확정</div></div>
+    <div class="vmeta"><h2>위험도 ${rl}</h2><div class="target">${esc(m.target||"내장 테스트 서버")}</div></div>
+    <div class="seal"><div class="big">${fp===0?"0":fp}</div><div class="cap">오탐 (FP)</div></div>`;
+  P.appendChild(vb);
+
+  // kpis
+  const kp=el("div","kpis");
+  const kpi=(v,k)=>`<div class="kpi"><div class="v">${v}</div><div class="k">${k}</div></div>`;
+  kp.innerHTML=kpi(conf,"확정 취약점")+kpi(s.near_miss_worth_review||0,"검토권장")
+    +kpi(fmtDur(m.elapsed_s||0),"소요 시간")+kpi(u?u.calls.toLocaleString():"—","LLM 호출");
+  P.appendChild(kp);
+
+  // breakdown
+  const cols=el("div","cols");
+  cols.appendChild(barCard("유형별",s.by_type||{},TYPEC,{sqli:"SQLi",xss:"XSS",idor:"IDOR"}));
+  cols.appendChild(barCard("심각도",s.by_severity||{},SEVC,{high:"높음",medium:"중간",low:"낮음"}));
+  P.appendChild(cols);
+
+  // findings
+  const sh=el("div","sec-h");sh.innerHTML=`<h3>확정 취약점 <span style="color:var(--muted);font-weight:500">${F.length}</span></h3>`;
+  if(reportUrl){const a=el("a","ghost","↗ 전체 HTML 리포트");a.href=reportUrl;a.target="_blank";sh.appendChild(a);}
+  P.appendChild(sh);
+  F.slice().sort((a,b)=>(b.priority||0)-(a.priority||0)).forEach(f=>P.appendChild(findingCard(f)));
+  if(!F.length)P.appendChild(el("div","empty","확정된 취약점이 없습니다 (0 오탐 규율 — 신호 없으면 확정 안 함)."));
+
+  showPanel("pResult");
+}
+function barCard(title,data,colors,labels){
+  const c=el("div","card");c.appendChild(el("h4",null,title));
+  const max=Math.max(1,...Object.values(data));
+  Object.keys(labels).forEach(k=>{
+    const v=data[k]||0;const row=el("div","bar-row");
+    row.innerHTML=`<span class="bl">${labels[k]}</span><span class="bt"><span class="bf" style="width:${v/max*100}%;background:${colors[k]}"></span></span><span class="bn">${v}</span>`;
+    c.appendChild(row);
+  });
+  return c;
+}
+function findingCard(f){
+  const loc=f.location||{}, ev=f.evidence||{};
+  const sev=f.severity||"low", vt=(f.vuln_type||"").toLowerCase();
+  const card=el("div","finding");
+  const head=el("div","f-head");
+  head.innerHTML=`
+    <span class="sev-dot" style="background:${SEVC[sev]||"var(--low)"}"></span>
+    <span class="tag" style="color:${TYPEC[vt]||"var(--muted)"};background:color-mix(in srgb,${TYPEC[vt]||"var(--muted)"} 15%,transparent)">${vt||"?"}</span>
+    <span class="f-sig">${esc(f.signal||"")}</span>
+    <span class="f-loc">${esc((loc.method||"")+" "+(loc.url||""))}</span>
+    ${f.verified?'<span class="vchk">✓ 검증</span>':''}
+    <span class="f-ctrl">▸</span>`;
+  head.onclick=()=>card.classList.toggle("open");
+  card.appendChild(head);
+  const body=el("div","f-body");
+  const kv=(k,v)=>v?`<div class="kv"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`:"";
+  const pre=(k,v)=>v?`<div class="kv"><div class="k">${k}</div><pre>${esc(v)}</pre></div>`:"";
+  const p=f.proof, proofTxt = p ? (typeof p==="object" ? [p.label,p.detail].filter(Boolean).join(" — ") : p) : "";
+  body.innerHTML=
+    kv("위치", (loc.method||"")+" "+(loc.url||"")+(loc.param?"  ["+loc.param+"]":""))
+    +pre("요청", ev.request)+pre("응답 발췌", ev.response_excerpt)
+    +kv("확정 근거", proofTxt)+kv("검증", f.verify_note)+kv("설명", f.rationale);
+  card.appendChild(body);
+  return card;
+}
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+
+/* ── history ── */
+async function loadRuns(){
+  try{const r=await fetch("/api/runs");const j=await r.json();const runs=j.runs||[];
+    const wrap=$("#histWrap"),box=$("#runs");box.innerHTML="";
+    if(!runs.length){wrap.style.display="none";return;}
+    wrap.style.display="block";
+    runs.slice(0,8).forEach(r=>{
+      const it=el("div","run-item");
+      const types=Object.entries(r.by_type||{}).map(([k,v])=>`${k}:${v}`).join(" · ");
+      it.innerHTML=`<span class="rt">${esc(r.target||r.run_id)}</span><span class="rc">${r.confirmed}건 · ${types||"—"}</span>`;
+      it.onclick=()=>window.open(r.report_url,"_blank");
+      box.appendChild(it);
+    });
+  }catch(e){}
+}
+loadRuns();
+setStatus("대기",false);
+</script>
+</body>
+</html>
