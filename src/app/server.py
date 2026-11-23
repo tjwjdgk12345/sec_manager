@@ -110,12 +110,14 @@ def build_argv(options: dict[str, Any], out_base: Path) -> list[str]:
     return argv
 
 
-def list_run_exports(runs_dir: Path = RUNS_DIR) -> list[dict[str, Any]]:
-    """reports/runs/*.json 의 run-export 를 최신순 메타 요약으로(히스토리용)."""
+def list_run_exports(reports_dir: Path = REPORTS_DIR) -> list[dict[str, Any]]:
+    """reports/ 전체(루트 + runs/ 등 하위)의 run-export(schema webvulnagent.run/1)를
+    최신순 메타 요약으로. 앱 스캔(reports/runs/)뿐 아니라 CLI 로 만든 지난 리포트도 모두
+    노출해 브라우징 가능하게 한다. 리포트 링크는 .html 이 있으면 그걸, 없으면 .json 을 가리킨다."""
     out: list[dict[str, Any]] = []
-    if not runs_dir.exists():
+    if not reports_dir.exists():
         return out
-    for fp in sorted(runs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime,
+    for fp in sorted(reports_dir.rglob("*.json"), key=lambda p: p.stat().st_mtime,
                      reverse=True):
         try:
             d = json.loads(fp.read_text(encoding="utf-8"))
@@ -124,18 +126,23 @@ def list_run_exports(runs_dir: Path = RUNS_DIR) -> list[dict[str, Any]]:
         if not isinstance(d, dict) or d.get("schema") != "webvulnagent.run/1":
             continue
         meta, summ = d.get("meta", {}), d.get("summary", {})
-        rid = fp.stem
+        rel = fp.relative_to(reports_dir).as_posix()   # "runs/run-...json" | "bwapp_haiku.json"
+        rel_base = rel[:-5]                             # .json 제거
+        has_html = fp.with_suffix(".html").exists()
         out.append({
-            "run_id": rid,
+            "run_id": rel_base,
+            "name": fp.stem,
             "target": meta.get("target", ""),
+            "model": meta.get("model", ""),
             "mode": meta.get("mode", ""),
             "generated_at": meta.get("generated_at", ""),
             "elapsed_s": meta.get("elapsed_s", 0),
             "confirmed": summ.get("confirmed", 0),
             "near_review": summ.get("near_miss_worth_review", 0),
             "by_type": summ.get("by_type", {}),
-            "report_url": f"/reports/runs/{rid}.html",
-            "json_url": f"/reports/runs/{rid}.json",
+            "report_url": f"/reports/{rel_base}.html" if has_html else f"/reports/{rel}",
+            "json_url": f"/reports/{rel}",
+            "mtime": fp.stat().st_mtime,
         })
     return out
 
@@ -241,6 +248,15 @@ class ScanManager:
         run.returncode = run.proc.returncode
         if run.status == "canceled":
             run.add("[중단됨]")
+            # 중단돼도 그때까지 생성된 리포트가 있으면 결과·링크를 세팅(볼 수 있게)
+            jp = Path(f"{out_base}.json")
+            if jp.exists():
+                try:
+                    run.result = json.loads(jp.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    pass
+            if Path(f"{out_base}.html").exists():
+                run.report_url = f"/reports/runs/{run.run_id}.html"
             return
         # run-export JSON 읽기 → 결과
         jp = Path(f"{out_base}.json")

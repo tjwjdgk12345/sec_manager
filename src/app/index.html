@@ -243,12 +243,17 @@
   .run-item .rt{font-family:var(--mono);font-size:12.5px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .run-item .rc{font-size:12px;color:var(--muted)}
   .empty{color:var(--faint);font-size:13px;text-align:center;padding:26px}
+  .hist-search{padding:6px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface);
+    color:var(--text);font-size:12px;width:210px;max-width:48%}
+  .run-item{flex-wrap:wrap}
+  .run-item .rtg{flex-basis:100%;width:100%;color:var(--faint);font-size:11px;font-family:var(--mono);margin-top:3px}
+  .runs{max-height:calc(100vh - 320px);overflow-y:auto;padding-right:4px}
   @media(max-width:860px){.sidebar{width:320px}.kpis{grid-template-columns:repeat(2,1fr)}.cols{grid-template-columns:1fr}.f-loc{display:none}}
 </style>
 </head>
 <body>
   <div class="topbar">
-    <div class="logo">
+    <div class="logo" id="homeBtn" style="cursor:pointer" title="홈 · 지난 리포트">
       <span class="mark">🛡</span>
       <span>웹취약점 스캐너<span class="sub"> · XSS · SQLi · IDOR</span></span>
     </div>
@@ -265,7 +270,7 @@
         <div class="presets" id="presets"></div>
         <label class="fld">
           <span class="lab">타깃 URL</span>
-          <input type="text" id="url" placeholder="http://localhost:3001  (비우면 내장 테스트 서버)">
+          <input type="text" id="url" placeholder="http://localhost:3000  (비우면 내장 테스트 서버)">
         </label>
         <label class="fld">
           <span class="lab">SPA 해시 라우팅</span>
@@ -276,16 +281,16 @@
       <div class="group">
         <div class="group-title">인증 · 계정</div>
         <label class="fld">
-          <span class="lab">IDOR 계정 (공격자:pw, 피해자:pw)</span>
+          <span class="lab">IDOR 계정 — JSON/bearer 강제 (공격자:pw, 피해자:pw)</span>
           <input type="text" id="accounts" placeholder="id1@x.com:pw1,id2@x.com:pw2">
         </label>
         <label class="fld">
-          <span class="lab">관리자 계정 (수직 IDOR)</span>
+          <span class="lab">관리자 계정 (수직 IDOR · 폼/bearer 자동)</span>
           <input type="text" id="admin_account" placeholder="admin@x.com:pw">
         </label>
         <label class="fld">
-          <span class="lab">자동감지 로그인 (폼 세션 앱)</span>
-          <input type="text" id="login" placeholder="bee:bug">
+          <span class="lab">자동감지 로그인 (폼/bearer 자동 · 다계정 = 수평 IDOR)</span>
+          <input type="text" id="login" placeholder="공격자:pw,피해자:pw  (단일 계정도 가능)">
         </label>
         <label class="fld">
           <span class="lab">IDOR 객체 경로 (쉼표구분)</span>
@@ -332,14 +337,14 @@
           <p>왼쪽에서 타깃과 계정을 설정하고 <b>스캔 시작</b>을 누르세요. 프리셋 칩으로 실행 중인 로컬 앱을 바로 선택할 수 있습니다. 확정은 <b>실측 신호</b>가 있을 때만 — 0 오탐 규율.</p>
         </div>
         <div id="histWrap" style="margin-top:30px;display:none">
-          <div class="sec-h"><h3>지난 스캔</h3></div>
+          <div class="sec-h"><h3>지난 리포트</h3><input id="histSearch" class="hist-search" placeholder="검색 (이름·타깃·유형)"></div>
           <div class="runs" id="runs"></div>
         </div>
       </div>
 
       <!-- running -->
       <div class="panel" id="pRun">
-        <div class="runbar"><h3>스캔 진행 중</h3><span class="elapsed" id="elapsed">0s</span></div>
+        <div class="runbar"><h3>스캔 진행 중</h3><span class="elapsed" id="elapsed">0s</span><button class="ghost" id="logToggle" type="button" style="margin-left:auto">로그 숨기기</button></div>
         <div class="stages" id="stages"></div>
         <div class="term" id="term"></div>
       </div>
@@ -354,10 +359,10 @@ const $ = s => document.querySelector(s);
 const el = (t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e;};
 const STAGES = ["정찰","인증","멀티에이전트","트리아지","검증","리포트"];
 const PRESETS = [
-  {n:"Juice Shop", url:"http://localhost:3001", set:{spa:"on", accounts:"id1@gmail.com:ididid1,id2@gmail.com:ididid2", admin_account:"admin@juice-sh.op:admin123", idor_paths:"/rest/basket/{id},/api/Users/{id},/api/BasketItems/{id}"}},
+  {n:"Juice Shop", url:"http://localhost:3000", set:{spa:"on", accounts:"id1@gmail.com:ididid1,id2@gmail.com:ididid2", admin_account:"admin@juice-sh.op:admin123", idor_paths:"/rest/basket/{id},/api/Users/{id},/api/BasketItems/{id}"}},
   {n:"bWAPP", url:"http://localhost:8888", set:{spa:"off", login:"bee:bug", accounts:"", admin_account:"", idor_paths:""}},
-  {n:"Mutillidae", url:"http://localhost:8080", set:{spa:"off", accounts:"", admin_account:"", login:"", idor_paths:""}},
-  {n:"DVWA", url:"http://localhost:8081", set:{spa:"off", login:"admin:password", accounts:"", admin_account:"", idor_paths:""}},
+  {n:"Mutillidae", url:"http://localhost:8080", set:{spa:"off", login:"john:monkey,jeremy:password", accounts:"", admin_account:"admin:adminpass", idor_paths:""}},
+  {n:"DVWA", url:"http://localhost:8081", set:{spa:"off", login:"gordonb:abc123,pablo:letmein", accounts:"", admin_account:"admin:password", idor_paths:""}},
   {n:"로컬 테스트", url:"", set:{spa:"auto", accounts:"", admin_account:"", login:"", idor_paths:""}},
 ];
 const VKEYS=["url","accounts","admin_account","login","idor_paths","seed_urls","model","max_pages","max_targets","max_depth"];
@@ -409,7 +414,7 @@ function opts(){
 async function start(){
   const o=opts();
   $("#startBtn").style.display="none";$("#cancelBtn").style.display="block";
-  showPanel("pRun");$("#term").innerHTML="";renderStages(0);setStatus("스캔 중",true);
+  showPanel("pRun");$("#term").innerHTML="";renderStages(0);applyLogHidden();setStatus("스캔 중",true);
   const r=await fetch("/api/scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)});
   const j=await r.json();RUN=j.run_id;since=0;
   clearInterval(timer);timer=setInterval(poll,1100);poll();
@@ -427,8 +432,10 @@ async function poll(){
   if(m.length)act=parseInt(m[m.length-1][1])-1;renderStages(act);
   if(s.status!=="running"){
     clearInterval(timer);$("#cancelBtn").style.display="none";$("#startBtn").style.display="block";
-    if(s.status==="done"&&s.result){setStatus("완료",false);renderResult(s.result,s.report_url);}
-    else{setStatus(s.status==="canceled"?"중단됨":"오류",false);}
+    if((s.status==="done"||s.status==="canceled")&&s.result){
+      setStatus(s.status==="canceled"?"중단됨(부분)":"완료",false);renderResult(s.result,s.report_url);
+    }else if(s.status==="canceled"){setStatus("중단됨",false);showCanceled();}
+    else{setStatus("오류",false);}
     loadRuns();
   }
 }
@@ -514,21 +521,61 @@ function findingCard(f){
 }
 function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 
-/* ── history ── */
+/* ── navigation (로고 = 홈/지난 리포트) ── */
+function goHome(){ showPanel("pIdle"); loadRuns(); }
+$("#homeBtn").onclick=goHome;
+
+/* ── history: reports/ 전체(루트+runs/) 브라우징 + 검색 ── */
+let ALLRUNS=[];
+function fmtAgo(ts){ if(!ts)return ""; const d=Date.now()/1000-ts;
+  if(d<90)return "방금"; if(d<3600)return Math.round(d/60)+"분 전";
+  if(d<86400)return Math.round(d/3600)+"시간 전"; return Math.round(d/86400)+"일 전"; }
+function renderRuns(){
+  const q=($("#histSearch").value||"").toLowerCase().trim();
+  const box=$("#runs");box.innerHTML="";
+  const list=ALLRUNS.filter(r=>{
+    if(!q)return true;
+    const hay=((r.name||"")+" "+(r.target||"")+" "+(r.model||"")+" "+Object.keys(r.by_type||{}).join(" ")).toLowerCase();
+    return hay.includes(q);
+  });
+  if(!list.length){box.appendChild(el("div","empty",q?"일치하는 리포트 없음":"리포트 없음"));return;}
+  list.slice(0,60).forEach(r=>{
+    const it=el("div","run-item");
+    const types=Object.entries(r.by_type||{}).map(([k,v])=>`${k}:${v}`).join(" · ");
+    const meta=[r.model,fmtAgo(r.mtime)].filter(Boolean).join("   ·   ");
+    it.innerHTML=`<span class="rt" title="${esc(r.name||'')}">${esc(r.name||r.run_id)}</span>`
+      +`<span class="rc">${r.confirmed}건${types?" · "+esc(types):""}</span>`
+      +`<span class="rtg">${esc(r.target||"")}${meta?"   ·   "+esc(meta):""}</span>`;
+    it.onclick=()=>window.open(r.report_url,"_blank");
+    box.appendChild(it);
+  });
+}
 async function loadRuns(){
-  try{const r=await fetch("/api/runs");const j=await r.json();const runs=j.runs||[];
-    const wrap=$("#histWrap"),box=$("#runs");box.innerHTML="";
-    if(!runs.length){wrap.style.display="none";return;}
-    wrap.style.display="block";
-    runs.slice(0,8).forEach(r=>{
-      const it=el("div","run-item");
-      const types=Object.entries(r.by_type||{}).map(([k,v])=>`${k}:${v}`).join(" · ");
-      it.innerHTML=`<span class="rt">${esc(r.target||r.run_id)}</span><span class="rc">${r.confirmed}건 · ${types||"—"}</span>`;
-      it.onclick=()=>window.open(r.report_url,"_blank");
-      box.appendChild(it);
-    });
+  try{const r=await fetch("/api/runs");const j=await r.json();ALLRUNS=j.runs||[];
+    const wrap=$("#histWrap");
+    if(!ALLRUNS.length){wrap.style.display="none";return;}
+    wrap.style.display="block";renderRuns();
   }catch(e){}
 }
+$("#histSearch").addEventListener("input",renderRuns);
+
+/* ── 스캔 중 로그 표시 토글 ── */
+let LOGHIDDEN=false; try{LOGHIDDEN=localStorage.getItem("wva-loghide")==="1";}catch(e){}
+function applyLogHidden(){ $("#term").style.display=LOGHIDDEN?"none":"";
+  $("#logToggle").textContent=LOGHIDDEN?"로그 보기":"로그 숨기기"; }
+$("#logToggle").onclick=()=>{ LOGHIDDEN=!LOGHIDDEN;
+  try{localStorage.setItem("wva-loghide",LOGHIDDEN?"1":"0");}catch(e){} applyLogHidden(); };
+applyLogHidden();
+
+/* ── 중단 뷰(완성 리포트 없을 때 홈 복귀 경로 제공) ── */
+function showCanceled(){
+  const P=$("#pResult");P.innerHTML="";
+  P.appendChild(el("div","empty","스캔이 중단되었습니다 — 완성된 리포트가 없습니다."));
+  const b=el("button","ghost","← 지난 리포트 보기");
+  b.style.cssText="display:block;margin:14px auto 0";b.onclick=goHome;
+  P.appendChild(b);showPanel("pResult");
+}
+
 loadRuns();
 setStatus("대기",false);
 </script>
