@@ -1,0 +1,448 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>순수 vs 하이브리드 — 워크플로우 비교</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;700&display=swap">
+<style>
+  /* 레이아웃 개념: 두 워크플로우를 좌(순수)·우(하이브리드)로 대조 → 아래로 "코드가 돕는 5층" 심화.
+     색 = 역할 신호: teal=코드(결정론) / amber=LLM / green=확정 / red=FP·미탐 */
+  :root{
+    --bg:#f4f6f8; --surface:#ffffff; --surface2:#eef1f5; --fg:#161b22; --muted:#596173;
+    --border:#dde2ea; --code:#0e7490; --code-bg:#e0f2f7; --llm:#b45309; --llm-bg:#fbeedb;
+    --ok:#15803d; --ok-bg:#dcf0e3; --bad:#c2410c; --bad-strong:#dc2626; --accent:#0d9488;
+    --shadow:0 1px 2px rgba(20,30,50,.06),0 6px 20px rgba(20,30,50,.05);
+    --f-disp:'Space Grotesk',system-ui,sans-serif; --f-body:'Inter',system-ui,sans-serif;
+    --f-mono:'JetBrains Mono',ui-monospace,'SF Mono',Menlo,monospace;
+    color-scheme:light;
+  }
+  @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+    --bg:#0d1117; --surface:#161b22; --surface2:#1b222c; --fg:#e6edf3; --muted:#8b949e;
+    --border:#283039; --code:#38bdf8; --code-bg:#0c2733; --llm:#f0a848; --llm-bg:#30220f;
+    --ok:#34d399; --ok-bg:#0e2a1e; --bad:#fb923c; --bad-strong:#f87171; --accent:#2dd4bf;
+    --shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.35); color-scheme:dark;
+  }}
+  :root[data-theme="dark"]{
+    --bg:#0d1117; --surface:#161b22; --surface2:#1b222c; --fg:#e6edf3; --muted:#8b949e;
+    --border:#283039; --code:#38bdf8; --code-bg:#0c2733; --llm:#f0a848; --llm-bg:#30220f;
+    --ok:#34d399; --ok-bg:#0e2a1e; --bad:#fb923c; --bad-strong:#f87171; --accent:#2dd4bf;
+    --shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.35); color-scheme:dark;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  img{max-width:100%}
+  [hidden]{display:none!important}
+  body{background:var(--bg);color:var(--fg);font-family:var(--f-body);line-height:1.5;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:1120px;margin:0 auto;padding-left:16px;padding-right:16px}
+  h1,h2,h3{font-family:var(--f-disp);text-wrap:balance;margin:0}
+  .mono{font-family:var(--f-mono)}
+  code{font-family:var(--f-mono);font-size:.85em;background:var(--surface2);
+    padding:.1em .4em;border-radius:5px;border:1px solid var(--border);word-break:break-word}
+
+  /* theme toggle */
+  .theme-btn{position:fixed;top:14px;right:14px;z-index:20;font-family:var(--f-mono);font-size:.72rem;
+    font-weight:700;letter-spacing:.03em;color:var(--fg);background:var(--surface);border:1px solid var(--border);
+    border-radius:8px;padding:.45em .7em;cursor:pointer;box-shadow:var(--shadow)}
+  .theme-btn:hover{border-color:var(--accent)}
+
+  /* ─ hero ─ */
+  header{padding-block:clamp(2.2rem,6vw,3.6rem) 1.4rem}
+  .eyebrow{font-family:var(--f-mono);font-size:.74rem;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--accent);font-weight:700;margin-bottom:.7rem}
+  h1{font-size:clamp(1.9rem,6vw,3.1rem);font-weight:700;letter-spacing:-.02em;line-height:1.04}
+  .sub{color:var(--muted);font-size:clamp(1rem,2.6vw,1.18rem);max-width:66ch;margin-top:.9rem}
+  .legend{display:flex;flex-wrap:wrap;gap:.5rem .9rem;margin-top:1.3rem;font-size:.82rem}
+  .lg{display:inline-flex;align-items:center;gap:.4rem;font-weight:500}
+  .dot{width:.72rem;height:.72rem;border-radius:3px;flex:none}
+  .dot.c{background:var(--code)} .dot.l{background:var(--llm)}
+  .dot.o{background:var(--ok)} .dot.b{background:var(--bad-strong)}
+
+  /* ─ tldr ─ */
+  .tldr{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:.9rem;
+    margin:1.5rem 0 .6rem}
+  .stat{background:var(--surface);border:1px solid var(--border);border-radius:14px;
+    padding:1.1rem 1.15rem;box-shadow:var(--shadow)}
+  .stat .k{font-size:.78rem;color:var(--muted);font-weight:600;margin-bottom:.55rem}
+  .stat .row{display:flex;align-items:baseline;gap:.55rem;font-family:var(--f-mono);font-weight:700}
+  .stat .pure{color:var(--bad-strong);font-size:1.5rem}
+  .stat .hyb{color:var(--ok);font-size:1.5rem}
+  .stat .arrow{color:var(--muted);font-size:1.05rem;font-weight:500}
+  .stat .cap{font-size:.76rem;color:var(--muted);margin-top:.5rem;font-family:var(--f-body)}
+  .tag{display:inline-block;font-family:var(--f-mono);font-size:.68rem;font-weight:700;
+    padding:.12em .5em;border-radius:5px;letter-spacing:.03em;vertical-align:middle}
+  .tag.pure{color:var(--bad);border:1px solid var(--bad)}
+  .tag.hyb{color:var(--ok);border:1px solid var(--ok)}
+
+  section{padding-block:1.7rem}
+  .sec-head{display:flex;align-items:center;gap:.7rem;margin-bottom:1.1rem;flex-wrap:wrap}
+  .sec-head h2{font-size:clamp(1.3rem,3.6vw,1.75rem);font-weight:700;letter-spacing:-.01em}
+  .sec-head .num{font-family:var(--f-mono);color:var(--accent);font-weight:700;font-size:.95rem;
+    border:1.5px solid var(--accent);border-radius:7px;padding:.12em .5em;flex:none}
+  .lead{color:var(--muted);max-width:72ch;margin:-.4rem 0 1.3rem;font-size:.97rem}
+
+  /* ─ two-column flow ─ */
+  .flows{display:grid;grid-template-columns:1fr 1fr;gap:1.1rem}
+  @media (max-width:760px){.flows{grid-template-columns:1fr}}
+  .col{background:var(--surface);border:1px solid var(--border);border-radius:16px;
+    padding:1.15rem 1.1rem 1.3rem;box-shadow:var(--shadow);min-width:0}
+  .col.pure{border-top:4px solid var(--llm)}
+  .col.hyb{border-top:4px solid var(--code)}
+  .col h3{font-size:1.18rem;font-weight:700;display:flex;align-items:center;gap:.5rem}
+  .col .tagline{color:var(--muted);font-size:.85rem;margin:.35rem 0 1rem}
+  .flow{display:flex;flex-direction:column;gap:.1rem}
+  .node{border:1px solid var(--border);border-radius:11px;padding:.7rem .8rem;background:var(--surface2);
+    position:relative}
+  .node.code{border-left:4px solid var(--code);background:var(--code-bg)}
+  .node.llm{border-left:4px solid var(--llm);background:var(--llm-bg)}
+  .node.both{border-left:4px solid var(--accent)}
+  .node .nt{font-weight:700;font-size:.92rem;display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+  .node .nd{font-size:.82rem;color:var(--muted);margin-top:.3rem}
+  .node .who{font-family:var(--f-mono);font-size:.62rem;font-weight:700;padding:.1em .45em;border-radius:4px;
+    letter-spacing:.04em;flex:none}
+  .who.code{color:var(--code);border:1px solid var(--code)}
+  .who.llm{color:var(--llm);border:1px solid var(--llm)}
+  .who.both{color:var(--accent);border:1px solid var(--accent)}
+  .arr{height:16px;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+  .arr svg{width:15px;height:15px}
+  .loopnote{font-size:.74rem;color:var(--muted);text-align:center;font-style:italic;margin-top:.35rem}
+  .verdict{margin-top:1rem;border-radius:11px;padding:.75rem .85rem;font-size:.85rem;line-height:1.45}
+  .verdict.bad{border:1px dashed var(--bad-strong);color:var(--fg)}
+  .verdict.ok{background:var(--ok-bg);border:1px solid var(--ok)}
+  .verdict b{font-family:var(--f-disp)}
+
+  /* ─ 5 layers ─ */
+  .layers{display:flex;flex-direction:column;gap:.95rem}
+  .layer{background:var(--surface);border:1px solid var(--border);border-radius:15px;
+    box-shadow:var(--shadow);overflow:hidden}
+  .layer-h{display:flex;align-items:center;gap:.8rem;padding:.95rem 1.1rem;background:var(--surface2);
+    border-bottom:1px solid var(--border);flex-wrap:wrap}
+  .layer-h .n{font-family:var(--f-mono);font-weight:700;color:var(--code);font-size:1.15rem;flex:none}
+  .layer-h h3{font-size:1.08rem;font-weight:700}
+  .layer-h .pill{margin-left:auto;font-family:var(--f-mono);font-size:.66rem;font-weight:700;
+    color:var(--code);border:1px solid var(--code);border-radius:5px;padding:.14em .5em;letter-spacing:.03em}
+  .layer-b{display:grid;grid-template-columns:1fr 1fr 1fr;gap:0}
+  @media (max-width:720px){.layer-b{grid-template-columns:1fr}}
+  .cell{padding:.9rem 1.05rem;border-right:1px solid var(--border)}
+  .cell:last-child{border-right:none}
+  @media (max-width:720px){.cell{border-right:none;border-bottom:1px solid var(--border)}
+    .cell:last-child{border-bottom:none}}
+  .cell .lab{font-family:var(--f-mono);font-size:.68rem;font-weight:700;letter-spacing:.05em;
+    text-transform:uppercase;margin-bottom:.5rem;display:flex;align-items:center;gap:.4rem}
+  .cell.miss .lab{color:var(--bad-strong)} .cell.give .lab{color:var(--code)} .cell.eff .lab{color:var(--ok)}
+  .cell p{margin:0;font-size:.86rem;line-height:1.5}
+  .cell ul{margin:.4rem 0 0;padding-left:1.05rem;font-size:.82rem;line-height:1.55}
+  .cell li{margin-bottom:.2rem}
+  .oracle-list li b{font-family:var(--f-mono);font-weight:700;color:var(--code);font-size:.92em}
+
+  /* ─ division of labor ─ */
+  .labor{display:grid;grid-template-columns:1fr 1fr;gap:1.1rem}
+  @media (max-width:640px){.labor{grid-template-columns:1fr}}
+  .lcard{border-radius:15px;padding:1.15rem 1.2rem;border:1px solid var(--border);box-shadow:var(--shadow)}
+  .lcard.llm{background:var(--llm-bg)} .lcard.code{background:var(--code-bg)}
+  .lcard h3{font-size:1.12rem;font-weight:700;display:flex;align-items:center;gap:.5rem;margin-bottom:.3rem}
+  .lcard.llm h3{color:var(--llm)} .lcard.code h3{color:var(--code)}
+  .lcard .mot{font-size:.82rem;color:var(--muted);margin-bottom:.8rem}
+  .lcard ul{margin:0;padding-left:1.1rem;font-size:.9rem;line-height:1.7}
+  .lcard li::marker{color:currentColor}
+
+  /* ─ concrete example ─ */
+  .ex{background:var(--surface);border:1px solid var(--border);border-radius:16px;
+    padding:1.2rem 1.25rem;box-shadow:var(--shadow)}
+  .ex h3{font-size:1.12rem;font-weight:700;margin-bottom:.25rem}
+  .ex .exsub{color:var(--muted);font-size:.86rem;margin-bottom:1rem}
+  .ex-grid{display:grid;grid-template-columns:1fr 1fr;gap:.9rem}
+  @media (max-width:680px){.ex-grid{grid-template-columns:1fr}}
+  .ex-side{border-radius:12px;padding:.95rem 1rem;font-size:.85rem;line-height:1.55;min-width:0}
+  .ex-side.p{background:var(--llm-bg);border:1px solid var(--llm)}
+  .ex-side.h{background:var(--ok-bg);border:1px solid var(--ok)}
+  .ex-side .et{font-weight:700;font-family:var(--f-disp);margin-bottom:.5rem;display:flex;gap:.45rem;align-items:center}
+  .ex-side.p .et{color:var(--llm)} .ex-side.h .et{color:var(--ok)}
+  .ex-side ol{margin:0;padding-left:1.2rem} .ex-side li{margin-bottom:.3rem}
+  .res{margin-top:.6rem;font-family:var(--f-mono);font-size:.78rem;font-weight:700;padding:.4em .6em;
+    border-radius:7px;display:inline-block}
+  .res.bad{color:var(--bad-strong);border:1px solid var(--bad-strong)}
+  .res.ok{color:var(--ok);border:1px solid var(--ok)}
+
+  footer{padding-block:2rem 2.6rem;color:var(--muted);font-size:.8rem;border-top:1px solid var(--border);
+    margin-top:1.5rem}
+  footer code{font-size:.78rem}
+  .prov{display:flex;flex-wrap:wrap;gap:.4rem .9rem;margin-top:.6rem}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<button class="theme-btn" id="themeBtn" type="button" aria-label="테마 전환">◐ 테마</button>
+<div class="wrap">
+  <header>
+    <div class="eyebrow">웹 취약점 탐지 에이전트 · 구조 비교</div>
+    <h1>순수 LLM vs 하이브리드</h1>
+    <p class="sub">같은 모델, 같은 앱, 두 가지 구조. 한쪽은 LLM이 혼자 판단하고, 다른 쪽은
+      결정론 코드 5층이 LLM을 감싼다. 무엇이 다른지, 그리고 코드가 <em>정확히 어떻게</em> 모델을 돕는지.</p>
+    <div class="legend">
+      <span class="lg"><span class="dot c"></span>코드 (결정론 확정)</span>
+      <span class="lg"><span class="dot l"></span>LLM (적응·판단)</span>
+      <span class="lg"><span class="dot o"></span>확정 / 0 FP</span>
+      <span class="lg"><span class="dot b"></span>오탐 · 미탐</span>
+    </div>
+  </header>
+
+  <!-- TL;DR -->
+  <div class="tldr">
+    <div class="stat">
+      <div class="k">주스숍 리콜 (발견 루트 수)</div>
+      <div class="row"><span class="pure">4</span><span class="arrow">→</span><span class="hyb">8</span></div>
+      <div class="cap"><span class="tag pure">순수 Opus</span> → <span class="tag hyb">하이브리드 Haiku</span> · 리콜 2배</div>
+    </div>
+    <div class="stat">
+      <div class="k">정밀 — 약한 모델(qwen 7b) 오탐</div>
+      <div class="row"><span class="pure">23</span><span class="arrow">→</span><span class="hyb">0</span></div>
+      <div class="cap"><span class="tag pure">순수</span> FP 공장 → <span class="tag hyb">하이브리드</span> 0 FP</div>
+    </div>
+    <div class="stat">
+      <div class="k">구조적 취약점 (DOM·HPP·수직·인증쓰기)</div>
+      <div class="row"><span class="pure">0</span><span class="arrow">→</span><span class="hyb">4</span></div>
+      <div class="cap">순수 LLM이 <em>자가검증 불가</em>한 것을 오라클이 메움</div>
+    </div>
+  </div>
+
+  <!-- 1. 워크플로우 나란히 -->
+  <section>
+    <div class="sec-head"><span class="num">01</span><h2>워크플로우 — 나란히 보기</h2></div>
+    <p class="lead">왼쪽은 LLM에게 도구 2개만 쥐여주고 "알아서 찾아 선언해라". 오른쪽은 6단계 파이프라인이
+      표면을 발견하고, 증거를 측정하고, 결정론으로 확정한 뒤 남은 것만 LLM에게 넘긴다.</p>
+    <div class="flows">
+
+      <!-- PURE -->
+      <div class="col pure">
+        <h3><span class="dot l"></span>순수 (C-mode)</h3>
+        <div class="tagline"><code>pure_llm.py</code> · 도구 2개: <code>http_request</code> + <code>report_vulnerability</code></div>
+        <div class="flow">
+          <div class="node code"><div class="nt">시작 URL / 엔드포인트 목록 <span class="who code">주어짐</span></div>
+            <div class="nd">코드가 제공하는 유일한 것 — 베이스 URL(C0) 또는 엔드포인트 인벤토리(C1).</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node llm"><div class="nt">LLM이 요청을 결정 <span class="who llm">LLM</span></div>
+            <div class="nd">어디에 무슨 페이로드를 보낼지 전부 모델이 상상. 페이로드 배터리 없음.</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node"><div class="nt mono">http_request → 원시 응답</div>
+            <div class="nd">status · length · headers · body <b>그대로</b>. 해석·판정 오라클 없음.</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node llm"><div class="nt">LLM이 자가판단 <span class="who llm">LLM</span></div>
+            <div class="nd">바디를 읽고 "취약하다/아니다"를 <em>스스로</em> 결론. 외부 진실 없음.</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node llm"><div class="nt mono">report_vulnerability <span class="who llm">자가선언</span></div>
+            <div class="nd">모델이 선언하면 그대로 결과. 검증 게이트 없음.</div></div>
+        </div>
+        <div class="loopnote">↑ 이 루프를 모델이 스스로 반복·종료</div>
+        <div class="verdict bad">
+          <b>결과:</b> 강한 모델(Opus·Haiku)은 0 FP지만 리콜 ~4루트에서 천장.
+          약한 모델(qwen 7b)은 <span style="color:var(--bad-strong);font-weight:700">23 FP</span> —
+          바디 오독·날조·자가모순. DOM 실행·교차계정 같은 <em>자가검증 불가</em> 취약점은 원천적으로 미탐.
+        </div>
+      </div>
+
+      <!-- HYBRID -->
+      <div class="col hyb">
+        <h3><span class="dot c"></span>하이브리드</h3>
+        <div class="tagline"><code>full_scan.py</code> · 6단계 · 탐지기 + 오라클 + LLM</div>
+        <div class="flow">
+          <div class="node code"><div class="nt">[1/6] 정찰 (recon) <span class="who code">코드</span> <span class="who llm">+LLM</span></div>
+            <div class="nd">브라우저 크롤 + 인증 쓰기면 발견 → 입력점 10종. LLM이 라우팅·객체참조 <b>구조 추론</b> → <b>코드 게이트가 검증</b>·교정(nav/surface 자문).</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node code"><div class="nt">[2/6] 인증 컨텍스트 <span class="who code">코드</span></div>
+            <div class="nd">bearer/폼 자동감지 로그인, 공격자·피해자·admin 교차계정 세팅(IDOR용).</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node both"><div class="nt">[3/6] 멀티에이전트 전문가 + 판정 <span class="who both">탐지기+LLM</span></div>
+            <div class="nd">SQLi·XSS·IDOR별 전문가, LLM이 적응탐색+판정. <b>판정도 여기</b> — 기본(llm_probe=True): <b>SQLi/XSS 확정은 scaffold(코드 증거카드·수치가드 + LLM N=3 투표)</b>, quote-break만 코드 선제확정, IDOR만 atom(결정론). 0 FP는 증거+시드+N=3+수치가드에서.</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node both"><div class="nt">[4/6] 통합·우선순위화 (triage) <span class="who both">코드+LLM</span></div>
+            <div class="nd">중복 통합·근본원인 그룹핑. near-miss → <b>'검토 필요' 승격</b>(LLM 트리아지). 확정은 앞 3단계 판정(SQLi/XSS=scaffold LLM, IDOR=atom)에서 끝났고, 트리아지는 우선순위화·승격만.</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node code"><div class="nt">[5/6] 검증 (verify) <span class="who code">코드</span></div>
+            <div class="nd">확정 건 결정론 재확인 + 실행형 PoC 전 최종 게이트(센티넬 오라클 재현).</div></div>
+          <div class="arr" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+          <div class="node both"><div class="nt">[6/6] 리포트 / PoC <span class="who both">LLM</span></div>
+            <div class="nd">확정 증거로 리포트·실행형 PoC 작성.</div></div>
+        </div>
+        <div class="verdict ok">
+          <b>결과:</b> 발견 집합을 <em>코드 스캐폴딩</em>이 결정 →
+          모델 무관 <span style="color:var(--ok);font-weight:700">0 FP</span>(qwen 7b 포함),
+          리콜은 구조적 취약점까지 확장. 같은 주스숍에서 <b>하이브리드 Haiku 8 vs 순수 Opus 4</b>.
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- 2. 코드가 돕는 5층 -->
+  <section>
+    <div class="sec-head"><span class="num">02</span><h2>코드가 모델을 돕는 5층</h2></div>
+    <p class="lead">하이브리드의 핵심. 각 층은 <b style="color:var(--bad-strong)">LLM이 혼자서 못하는 것</b>을
+      <b style="color:var(--code)">코드가 대신 제공</b>하고, 그 <b style="color:var(--ok)">효과</b>로 정밀 또는 리콜을 끌어올린다.
+      요지: 코드는 LLM이 약한 세 가지 — 표면 열거, 진실 검증(오라클), 정량 산수 — 를 떠맡고,
+      LLM은 잘하는 것(적응·구조이해·판단)에 집중한다.</p>
+    <div class="layers">
+
+      <div class="layer">
+        <div class="layer-h"><span class="n">①</span><h3>표면 발견 (recon)</h3><span class="pill">리콜</span></div>
+        <div class="layer-b">
+          <div class="cell miss"><div class="lab">LLM 혼자서는</div>
+            <p>엔드포인트를 상상으로 추측. 인증 뒤 쓰기 엔드포인트(장바구니 담기, 상품 PUT)는 밟아본 적 없어 아예 모름.</p></div>
+          <div class="cell give"><div class="lab">코드가 제공</div>
+            <p>브라우저 크롤 + <code>authed_write_endpoints</code>로 인증 쓰기면·라우트 반사·드롭다운 네비를 자동 열거 → 입력점 10종.</p></div>
+          <div class="cell eff"><div class="lab">효과</div>
+            <p>순수가 못 밟는 공격면 노출. R8(HPP)·R12(인증쓰기) 같은 쓰기 취약점의 <em>표면 자체</em>를 만든다.</p></div>
+        </div>
+      </div>
+
+      <div class="layer">
+        <div class="layer-h"><span class="n">②</span><h3>페이로드 배터리</h3><span class="pill">리콜</span></div>
+        <div class="layer-b">
+          <div class="cell miss"><div class="lab">LLM 혼자서는</div>
+            <p>구문적으로 맞는 깨기/복구 페이로드를 매번 새로 지어내야 함. 약한 모델은 인코딩·따옴표 균형에서 실패.</p></div>
+          <div class="cell give"><div class="lab">코드가 제공</div>
+            <p><code>_SEED_PROBES</code>·<code>_CTX_BREAKERS</code>·quote-break 프리미티브 — 컨텍스트·인코딩 채널을 체계적으로 깨고 복구하는 배터리.</p></div>
+          <div class="cell eff"><div class="lab">효과</div>
+            <p>모델 강도와 무관하게 주입 변이가 일관. LLM은 "어디를 때릴지"에만 집중.</p></div>
+        </div>
+      </div>
+
+      <div class="layer">
+        <div class="layer-h"><span class="n">③</span><h3>관측 오라클 <span style="font-weight:500;font-size:.8rem;color:var(--muted)">— 가장 중요</span></h3><span class="pill">정밀+리콜</span></div>
+        <div class="layer-b">
+          <div class="cell miss"><div class="lab">LLM 혼자서는</div>
+            <p>"실행됐다/권한을 넘었다"를 바디만 읽고 추측 → 약한 모델은 여기서 날조·오독(23 FP의 근원). DOM 실행은 바디에 안 보여 원천적으로 판단 불가.</p></div>
+          <div class="cell give"><div class="lab">코드가 제공 — 결정론 진실</div>
+            <ul class="oracle-list">
+              <li><b>db_error</b> — SQL 엔진 에러 시그니처</li>
+              <li><b>quote-break</b> — 따옴표 깨짐→복구를 길이차로</li>
+              <li><b>executed</b> — 헤드리스로 DOM <em>실제 실행</em> 센티넬</li>
+              <li><b>horizontal-idor</b> — 교차계정 바이트 동일(수평 IDOR)</li>
+              <li><b>body-idor-verified</b> — 요청 본문 id 로 타 계정 리소스 변경</li>
+              <li><b>vertical-idor</b> — 관리자 전용 자원을 일반계정이 읽음</li>
+              <li><b>param-pollution-idor</b> — HPP 리드백 차등</li>
+              <li><b>unauth-write</b> — 센티넬 쓰기→리드백→원복</li>
+            </ul></div>
+          <div class="cell eff"><div class="lab">효과</div>
+            <p>모델이 못 만드는 <em>지상 진실</em>을 공급. 양성은 결정론 확정 → <b>0 FP</b>. DOM·HPP·수직 IDOR 등 자가검증 불가 취약점을 리콜에 추가.</p></div>
+        </div>
+      </div>
+
+      <div class="layer">
+        <div class="layer-h"><span class="n">④</span><h3>증거 카드 (정량 산수)</h3><span class="pill">정밀</span></div>
+        <div class="layer-b">
+          <div class="cell miss"><div class="lab">LLM 혼자서는</div>
+            <p>타이밍 마진·길이 안정성·신규성 같은 수치 비교를 7b가 머릿속으로 하면 틀림 → 오판정.</p></div>
+          <div class="cell give"><div class="lab">코드가 제공</div>
+            <p><code>_evidence_card</code>가 수치를 <em>미리 계산</em>해 카드로 제시(응답 길이 13482→2307→13482 식).</p></div>
+          <div class="cell eff"><div class="lab">효과</div>
+            <p>LLM은 산수가 아니라 <em>판단</em>만. 3런 반복측정에서 LLM 판정이 결정론(atom)급 정밀.</p></div>
+        </div>
+      </div>
+
+      <div class="layer">
+        <div class="layer-h"><span class="n">⑤</span><h3>판정 게이트</h3><span class="pill">정밀</span></div>
+        <div class="layer-b">
+          <div class="cell miss"><div class="lab">LLM 혼자서는</div>
+            <p>모든 후보를 LLM이 최종판정하면 약한 모델일수록 FP가 샌다.</p></div>
+          <div class="cell give"><div class="lab">코드가 제공</div>
+            <p>코드가 <b>정량 산수</b>(증거카드·신규성·수치 재확인 가드)를 대신 계산해 주면, 같은 7b의 N=3 투표가 결정론급으로 SQLi/XSS를 판정(quote-break 등 순수 구조신호만 코드 선제확정). IDOR만 atom(결정론).</p></div>
+          <div class="cell eff"><div class="lab">효과</div>
+            <p>FP 상한을 구조적으로 고정. qwen 7b조차 하이브리드에선 0 FP(순수 23 FP와 대비).</p></div>
+        </div>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- 3. 역할 분담 -->
+  <section>
+    <div class="sec-head"><span class="num">03</span><h2>역할 분담 — 한 줄 요약</h2></div>
+    <p class="lead">"LLM은 제안·탐색(리콜), 코드는 검증·측정(정밀)." 각자 잘하는 것만 맡는다.</p>
+    <div class="labor">
+      <div class="lcard llm">
+        <h3><span class="dot l"></span>LLM이 맡는 것</h3>
+        <div class="mot">사람처럼 유연·창의가 필요한 일</div>
+        <ul>
+          <li>새 앱 구조 이해 (라우팅·객체참조 추론)</li>
+          <li>창의적 longtail 탐색 (배터리 밖 변이)</li>
+          <li>증거 카드 위에서의 최종 판단</li>
+          <li>리포트·PoC 작성</li>
+        </ul>
+      </div>
+      <div class="lcard code">
+        <h3><span class="dot c"></span>코드가 맡는 것</h3>
+        <div class="mot">정확·반복·검증이 필요한 일</div>
+        <ul>
+          <li>공격 표면 열거 (크롤·인증 쓰기면)</li>
+          <li>페이로드 배터리 (체계적 주입 변이)</li>
+          <li>관측 오라클 (지상 진실 — 실행·교차계정·에러)</li>
+          <li>정량 산수 (타이밍·길이·신규성)</li>
+          <li>양성 결정론 확정 (0 FP 백스톱)</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. 구체 사례 -->
+  <section>
+    <div class="sec-head"><span class="num">04</span><h2>구체 사례 — DOM XSS (R3)</h2></div>
+    <p class="lead">같은 취약점을 두 구조가 어떻게 다르게 다루는지. 주스숍 검색 <code>#/search?q=</code>의 DOM XSS.</p>
+    <div class="ex">
+      <h3>“검색어가 정화 없이 DOM에 실행된다”를 어떻게 확인하나?</h3>
+      <div class="exsub">핵심 난점: 페이로드의 실행 여부는 <b>응답 바디에 안 나타난다</b> — 브라우저가 DOM을 렌더·실행해야 보인다.</div>
+      <div class="ex-grid">
+        <div class="ex-side p">
+          <div class="et"><span class="dot l"></span>순수 LLM</div>
+          <ol>
+            <li><code>http_request</code>로 검색 → 원시 HTML 바디 수신</li>
+            <li>바디엔 Angular 템플릿만, 실행 결과는 안 보임</li>
+            <li>모델이 "실행됐는지" 바디만 보고 <em>추측</em></li>
+            <li>강한 모델은 확신 못 해 보고 안 함(미탐) / 약한 모델은 날조(FP 위험)</li>
+          </ol>
+          <div class="res bad">결과: 미탐 (순수 4·5건에 R3 없음)</div>
+        </div>
+        <div class="ex-side h">
+          <div class="et"><span class="dot c"></span>하이브리드</div>
+          <ol>
+            <li>정찰이 라우트 반사 <code>q</code>를 XSS 입력점으로 승격</li>
+            <li>XSS 배터리가 센티넬 페이로드 주입</li>
+            <li><b>헤드리스 브라우저가 DOM 실행</b> → <code>executed</code> 센티넬 발화 여부 관측</li>
+            <li>정화된 반영은 반사만·실행 안 됨 → 자동 기각(0 FP)</li>
+          </ol>
+          <div class="res ok">결과: R3 확정 (하이브리드 8건에 포함)</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div><b>출처</b> — 이번 세션 실측. 주스숍 순수: Opus 4 / Haiku 5(0 FP). 주스숍 하이브리드: Haiku 8 = 확정 8루트(0 FP).
+      순수 qwen 7b 23 FP vs 하이브리드 qwen 0 FP.</div>
+    <div class="prov">
+      <span>코드: <code>pure_llm.py</code> · <code>full_scan.py</code></span>
+      <span>리포트: <code>reports/juice_haiku_hybrid.*</code> · <code>juice_pure_opus_fullsurface.*</code></span>
+      <span>표/상세: <code>docs/experiment-results.md</code></span>
+    </div>
+  </footer>
+</div>
+<script>
+  (function(){
+    var btn=document.getElementById('themeBtn');
+    var root=document.documentElement;
+    function cur(){
+      var a=root.getAttribute('data-theme');
+      if(a) return a;
+      return window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light';
+    }
+    try{var s=localStorage.getItem('wf-theme'); if(s) root.setAttribute('data-theme',s);}catch(e){}
+    btn.addEventListener('click',function(){
+      var next=cur()==='dark'?'light':'dark';
+      root.setAttribute('data-theme',next);
+      try{localStorage.setItem('wf-theme',next);}catch(e){}
+    });
+  })();
+</script>
+</body>
+</html>

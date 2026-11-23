@@ -13,7 +13,7 @@
 - 7b는 약한 "판정자"가 아니라 강한 "오케스트레이터". **판정도 LLM이 하되(기본 llm_scaffold),
   코드는 7b가 못 하는 정량 산수(타이밍 마진·신규성·길이 안정성)만 '증거 카드'로 대신 계산**한다.
   3런 반복측정으로 확증: 수치비교만 코드가 해주면 LLM 판정이 결정론(atom) 급(2안정TP·0FP)[§5].
-- 탐지기 양성(표준 배터리 명중)은 모드 무관 결정론 확정(비용↓·고정밀). LLM 판정층은 음성 longtail 전용.
+- **기본(full_scan llm_probe=True)에선 SQLi/XSS 확정을 LLM이 한다**: scaffold(코드 증거카드·수치가드 + LLM N=3 투표), quote-break만 코드 선제확정. IDOR만 atom(결정론). "표준 탐지기 양성=결정론 확정"은 비기본(use_detector) 모드로, 기본에선 탐지기가 SQLi/XSS 판정에 쓰이지 않는다.
 
 ## 2. 파이프라인 (5단계)
 
@@ -29,12 +29,17 @@
 ## 3. 멀티에이전트 내부 (전문가 공통 루프)
 
 ```
-입력점 → 결정론 탐지기 → [양성: 확정(7b 생략)] / [음성: 7b DIG → scaffold 판정]
-                                                     (코드 증거카드 → LLM N=3 투표)
+기본(llm_probe=True):
+  입력점 → SQLi/XSS: _dig_expert(LLM 프로브) → scaffold 판정(코드 증거카드·수치가드 + LLM N=3 투표)
+                     (quote-break만 코드 선제확정)
+           IDOR:     고정배터리 → atom(결정론 교차접근)
+비기본(use_detector, llm_probe/scaffold_only OFF):
+  입력점 → 결정론 탐지기 → [양성: 확정(7b 생략)] / [음성: 7b DIG → scaffold 판정]
 ```
 
-- **탐지기**(SQLiDetector/XSSDetector/IDORDetector): 표준 배터리 + 판정. 양성이면 7b 생략(비용↓·고정밀).
-- **7b DIG**: 음성 longtail만 비표준 컨텍스트(특이닫기·필터우회) 적응 탐색 → 증거(sink) 생성.
+- **scaffold 판정(기본)**: 코드가 증거카드·정량수치·재확인 가드를 계산, LLM N=3 자기일관성 투표가 SQLi/XSS 확정. 0 FP는 증거+시드+N=3+수치가드에서.
+- **탐지기**(SQLiDetector/XSSDetector/IDORDetector): 비기본 use_detector 모드의 판정자. 기본(llm_probe)에선 SQLi/XSS에 쓰이지 않는다.
+- **7b DIG(_dig_expert)**: 기본에서 SQLi/XSS 프로브·판정 엔진. 비표준 컨텍스트(특이닫기·필터우회) 적응 탐색 → 증거(sink) → scaffold 판정.
 - **판정 = scaffold(기본)**: 코드가 정량 산수만 '증거 카드'로 계산(db_error 신규성·boolean 길이마진/
   안정성·time-delay 대조군 마진), **최종 취약 판정은 LLM**(N=3 자기일관성 과반). "수치비교는 코드, 판단은 LLM".
   선택형 arm: `atom`(순수 결정론 `_atom_check`·0FP 기준점) / `llm`·`llm_verify`·`llm_hybrid`(실험)[§5].
@@ -98,8 +103,9 @@
   ④일반성: Mutillidae scaffold==atom(무회귀).
 - **scaffold 기본 승격** — [DONE] 사용자 결정("수치비교는 코드, 나머지는 LLM"). 기본 판정 경로를
   atom→llm_scaffold 로 전환(`_JUDGE_MODE`·`run_multiagent_scan(judge_mode=)`·`full_scan --judge`·빈값 폴백,
-  GUI 는 서브프로세스라 자동 전파). atom 은 `--judge atom` 선택형 기준점으로 유지. 탐지기 양성은 모드
-  무관 결정론 확정(음성 longtail 판정에만 적용). 테스트 9/9 green·무회귀.
+  GUI 는 서브프로세스라 자동 전파). atom 은 `--judge atom` 선택형 기준점으로 유지. **CLI 기본
+  (llm_probe=True)에선 표준 탐지기를 SQLi/XSS 판정에 쓰지 않는다** — scaffold(코드 수치가드 + LLM
+  N=3 투표)가 확정, IDOR만 atom('탐지기 양성=확정'은 비기본 use_detector 모드). 테스트 9/9 green·무회귀.
   남은 선택: 적대검증 완전 폐기 or cross-access 전용 유지 / 2번째앱 scaffold SQLi 실측.
 - **scaffold-only(`--scaffold-only`)** — [DONE] 탐지기(결정론) 아예 스킵 → scaffold(증거카드+N=3)가
   SQLi/XSS **1차 판정**. mt_raw(날것 7b)와 달리 코드가 증거카드는 계산. 주스숍 end-to-end **5건 0FP**
