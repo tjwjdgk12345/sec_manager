@@ -1,4 +1,5 @@
-"""Orchestrated 멀티에이전트 (실험) — 진짜 멀티에이전트의 '줄기'를 가져오되 판정은 결정론.
+"""Orchestrated 멀티에이전트 (실험) — 진짜 멀티에이전트의 '줄기'를 가져오되 판정 리프는 유지
+(기본 llm_probe=True: SQLi/XSS=scaffold LLM N=3 투표+코드 수치가드, IDOR=atom 결정론).
 
 기존 run_multiagent_scan 은 코드가 고정 for-loop 로 전문가를 순차 호출하고, 전문가끼리
 통신하지 않는 '멀티-스페셜리스트 파이프라인'이다. 이 모듈은 교과서적 멀티에이전트의 세 축 중
@@ -10,8 +11,13 @@
      취약점 후속**이 자동 제안되고, 디스패치 직전 다른 전문가 관측이 goal 에 힌트로 주입된다.
   3) 자율성   — 오케스트레이터는 '무엇을/언제'를 자율 결정. 단 **판정('취약/아님')은 절대 안 함**.
 
-'리프'(판정)는 그대로 결정론: 각 전문가는 기존 _run_expert(탐지기/증거카드+N=3/atom)로 판정해
-개별 finding 의 0-FP 를 유지한다. **단, 결정론 드레인(편법) 없음** — 오케스트레이터가 안 돌린
+'리프'(판정)는 전문가가 한다. **기본 경로(full_scan 은 llm_probe=True)에서 SQLi/XSS 확정은
+LLM 이 한다**: _run_expert→_dig_expert→_judge_verdict(llm_scaffold) — quote-break 만 코드가
+선제 확정(구조측정), 나머지는 코드가 증거카드(정량수치)를 계산하고 **LLM N=3 자기일관성 투표가
+판정**하며 코드는 time-delay·boolean·db_error 를 재현/신규성 **수치가드**로 검문(실패 시 기각)한다.
+순수 결정론 탐지기-확정 분기는 이 기본에서 도달 안 함. **IDOR 만** 고정배터리+atom(결정론 교차접근).
+0-FP 는 '증거(코드 정량계산+시드고정+N=3)와 수치 재확인 가드'에서 오지 단일 결정론 탐지기가 아니다.
+**단, 결정론 드레인(편법) 없음** — 오케스트레이터가 안 돌린
 plan 과제는 미처리로 남긴다(사용자 결정). 그래야 'LLM 오케스트레이터가 스스로 커버리지를
 달성하는가'를 정직하게 측정할 수 있다(드레인이 있으면 오케스트레이터가 뭘 하든 커버리지가
 baseline 과 같아져 실력 측정이 불가능). 미처리 수는 커버리지 손실 지표로 보고한다.
@@ -30,7 +36,7 @@ from typing import Any
 from ..core.finding import Finding
 from ..llm.client import OllamaClient
 from . import multiagent as MA
-from .blackboard import Blackboard, Task
+from .blackboard import Blackboard, Task, endpoint_id, _path_prefix, _short_url
 
 
 _ORCH_SYS = (
@@ -74,13 +80,16 @@ def _goal_with_hints(bb: Blackboard, vuln: str, url: str, base_goal: str) -> str
 
 
 def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
-    """한 과제를 알맞은 전문가에게 돌린다. 판정은 _run_expert(결정론 리프)가 한다.
+    """한 과제를 알맞은 전문가에게 돌린다. 판정은 _run_expert 가 한다.
 
-    세 취약점 모두 _run_expert 를 거쳐 baseline 과 **동일한 판정 경로**(llm_probe/scaffold/
-    탐지기 + near-miss 기록)를 탄다. SQLi 는 확정 시 완성형 PoC(exploit)를 추가 부착한다.
+    세 취약점 모두 _run_expert 를 거쳐 baseline 과 **동일한 판정 경로**를 탄다. 기본
+    llm_probe=True: **SQLi/XSS 확정은 scaffold(LLM N=3 투표 + 코드 증거카드·수치가드)가, IDOR 는
+    atom(결정론 교차접근)이** 한다(+near-miss 기록). SQLi 는 확정 시 완성형 PoC(exploit)를 추가 부착한다.
     """
     vuln = task.vuln
     t = task.payload
+    if vuln in ("sqli", "xss") and t is not None:
+        bb._seen_targets[task.id] = t           # B(near-miss 재조사)가 재구성 없이 재시도하도록 보관
     fs: list[Finding] = []
     if vuln == "sqli":
         raw = MA.build_sqli_tools(target=t, cookies=ctx.cookies)
@@ -178,6 +187,28 @@ def _build_tasks(profile: Any, base_url: str, auth: list, bb: Blackboard,
                        "attacker": attacker, "victim": victim}
             bb.add_plan_task(Task(vuln="idor", url=vurl, param="id", payload=payload))
 
+    # ── A(패턴추론) 후보 풀: 플랜에 '안 든' grounded (vuln, target) ─────────────────
+    # 정적 _build_tasks 가 kind 필터로 떨군 입력면(api_param 등)·교차채널을 모아둔다. 확정 발견의
+    # 패턴(같은 param 이름·같은 경로 prefix)에 걸리면 _infer_and_expand 가 동적 과제로 승격 →
+    # 통신이 '정적 플랜 밖'을 건드려 non-redundant 해진다(recon 이 본 표면만 쓰므로 환각 아님).
+    from .blackboard import endpoint_id as _eid
+    planned = set(bb.pending)
+    cands: list = []
+    seen_c: set = set()
+    for ip in ips:
+        t = MA._target_with_context(ip, base_url)
+        if t is None or getattr(t, "kind", "") not in ("query", "json_body", "form_body"):
+            continue                              # 디스패치 가능한 주입 채널만(sqli/xss _run_expert 호환)
+        for v in ("sqli", "xss"):
+            cid = _eid(v, t.url, t.param)
+            if cid in planned or cid in bb.done or cid in seen_c:
+                continue
+            seen_c.add(cid)
+            cands.append((v, t))
+    bb.set_candidates(cands)
+    if verbose and cands:
+        print(f"    [A 후보 풀] 플랜 밖 grounded 표적 {len(cands)}개(발견 패턴 걸리면 동적 승격)")
+
 
 def _flow_passes(profile: Any, base_url: str, auth: list, admin: Any,
                  allow_writes: bool, session: Any, bb: Blackboard,
@@ -238,6 +269,136 @@ def _flow_passes(profile: Any, base_url: str, auth: list, admin: Any,
     return out
 
 
+def _infer_and_expand(bb: Blackboard, verbose: bool, cap: int = 8) -> int:
+    """A(교차-엔드포인트 패턴 추론): 확정 발견들을 **가로질러** 체계적 패턴(같은 param 이름·같은 경로
+    prefix)을 뽑고, 그 패턴에 맞는 grounded 후보를 **동적 과제로 승격**한다.
+
+    for-loop 는 전 엔드포인트 균일검사만 하지 '발견 A·B 를 보고 C 를 표적화'하는 일반화 추론을 못 한다
+    — 이게 멀티에이전트 통신이 for-loop 를 이기는 지점. 판정은 그대로 리프(0-FP 불변); 여긴 표적만 넓힌다.
+    """
+    by_param, by_prefix = bb.confirmed_patterns()
+    if not by_param and not by_prefix:
+        return 0
+    promoted = 0
+    for v, t in list(bb._candidates):
+        if promoted >= cap:
+            break
+        reason = ""
+        if t.param in by_param:
+            reason = (f"'{t.param}' 가 {'/'.join(sorted(by_param[t.param]))} 로 확정된 패턴 — "
+                      f"같은 param 명 표적 확장")
+        else:
+            pref = _path_prefix(t.url)
+            if pref in by_prefix:
+                reason = (f"{_short_url(pref)} 영역에 {'/'.join(sorted(by_prefix[pref]))} 확정 — "
+                          f"구조적 이웃 표적 확장")
+        if reason and bb.promote_candidate(v, t, reason, origin="inferred"):
+            promoted += 1
+            if verbose:
+                print(f"    [패턴추론→표적확장] {v} @ {_short_url(t.url)} [{t.param}] ← {reason}")
+    return promoted
+
+
+def _mine_surface(task: Task, ctx: "_Ctx", bb: Blackboard, verbose: bool, cap: int = 4) -> int:
+    """채널2(응답 채굴): 디스패치한 엔드포인트를 1회 fetch 해 **같은 엔드포인트의 미검사 입력 필드**
+    (폼 input/textarea/select name + 쿼리 param)를 추출, 플랜에 없는 param 을 동적 과제로 추가한다.
+
+    정적 _build_tasks 가 엔드포인트당 보통 1개 param 만 테스트하는 공백을 메운다(grounded — 응답에
+    실재하는 필드만, 환각 아님). 판정은 그대로 리프(0-FP 불변). 저노이즈: 같은 엔드포인트로 한정 + cap.
+    """
+    t = task.payload
+    if task.vuln not in ("sqli", "xss") or t is None:
+        return 0
+    url = getattr(t, "url", "") or ""
+    if not url:
+        return 0
+    import copy
+    import re
+    from urllib.parse import urlsplit, parse_qs
+    try:
+        sess = ctx.session
+        if sess is not None and hasattr(sess, "get"):
+            r = sess.get(url, timeout=6)
+        else:
+            import requests
+            r = requests.get(url, cookies=ctx.cookies or {}, timeout=6)
+        body = getattr(r, "text", "") or ""
+    except Exception:  # noqa: BLE001 - 채굴 실패가 스캔을 막지 않도록
+        return 0
+    names = set(re.findall(r'<(?:input|textarea|select)[^>]*\bname=["\']?([\w\[\].\-]+)', body, re.I))
+    names |= set(parse_qs(urlsplit(url).query).keys())
+    added = 0
+    for p in sorted(names):
+        if added >= cap:
+            break
+        if not p or p == getattr(t, "param", ""):
+            continue
+        t2 = copy.copy(t)
+        t2.param = p
+        bt = getattr(t2, "body_template", None)
+        if isinstance(bt, dict) and p not in bt:
+            bt = dict(bt)
+            bt[p] = "test"
+            t2.body_template = bt
+        hit = False
+        for v in ("sqli", "xss"):
+            if bb.promote_candidate(v, t2, f"응답 채굴: {_short_url(url)} 의 미검사 필드 '{p}'",
+                                    origin="discovered"):
+                hit = True
+        if hit:
+            added += 1
+            if verbose:
+                print(f"    [응답채굴→신규필드] {_short_url(url)} [{p}] (sqli+xss)")
+    return added
+
+
+def _reinvestigate_near_misses(bb: Blackboard, ctx: "_Ctx", verbose: bool, cap: int = 10) -> int:
+    """B(near-miss 재조사 에이전트): 1차 llm-probe 가 '의심'만 남긴 입력점을 **다른 프리미티브**
+    (결정론 탐지기 표준 배터리 — llm_probe 경로에선 스킵됨)로 2차 재조사한다.
+
+    배터리가 LLM 자가프로빙이 놓친 걸 결정론으로 확정하면 리콜 순증. 탐지기는 0-FP 설계라 FP 위험
+    없이 추가 발견만. (수동 near-miss 티어를 '능동 2차 조사'로 승격 — for-loop 엔 없는 역할.)
+    """
+    if not bb.near_misses:
+        return 0
+    confirmed = set()
+    for f in bb.findings:
+        loc = getattr(f, "location", {}) or {}
+        confirmed.add((getattr(f, "vuln_type", ""), loc.get("url", ""), loc.get("param", "")))
+    seen_nm: set = set()
+    recovered = 0
+    for nm in list(bb.near_misses):
+        if recovered >= cap:
+            break
+        loc = getattr(nm, "location", {}) or {}
+        vuln = getattr(nm, "vuln_type", "") or ""
+        url = loc.get("url", "") or ""
+        param = loc.get("param", "") or ""
+        key = (vuln, url, param)
+        if vuln not in ("sqli", "xss") or not url or key in confirmed or key in seen_nm:
+            continue
+        seen_nm.add(key)
+        t = bb._seen_targets.get(endpoint_id(vuln, url, param))
+        if t is None:
+            continue
+        det: list = []
+        try:
+            if vuln == "sqli":
+                det = MA.SQLiDetector().run(ctx.session, t) or []
+            else:
+                det = MA.XSSDetector().run(ctx.session, t) or []
+        except Exception:  # noqa: BLE001 - 재조사 실패가 스캔을 막지 않도록
+            det = []
+        if det:
+            for f in det:
+                bb.post_finding(f)
+            confirmed.add(key)
+            recovered += 1
+            if verbose:
+                print(f"    [near-miss 재조사→확정] {vuln} @ {_short_url(url)} [{param}] (결정론 배터리)")
+    return recovered
+
+
 def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                           session: Any = None, auth: list | None = None,
                           max_targets: int = 12, verbose: bool = True,
@@ -253,7 +414,8 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
                           orch_steps: int | None = None) -> list[Finding]:
     """LLM 오케스트레이터 + 공유 블랙보드 위에서 전문가를 조율. Finding 목록 반환.
 
-    판정은 결정론 리프(_run_expert)가 유지한다. **드레인 없음** — 오케스트레이터가 안 돌린
+    판정은 _run_expert 가 유지한다(기본 llm_probe=True: SQLi/XSS=scaffold LLM N=3 투표+코드
+    수치가드, IDOR=atom 결정론). **드레인 없음** — 오케스트레이터가 안 돌린
     plan 과제는 미처리로 남기고 그 수를 측정값으로 보고한다(LLM 조율 실력을 정직하게 잰다).
     """
     auth = auth or []
@@ -270,7 +432,7 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
     n_plan = len(bb.pending)
     if verbose:
         print(f"    [오케스트레이터] 계획 과제 {n_plan}개 — LLM 이 순서·후속을 조율 "
-              f"(판정은 결정론 리프 · 드레인 없음 = LLM 커버리지 정직 측정)")
+              f"(판정 리프: SQLi/XSS=scaffold LLM N=3+코드 수치가드, IDOR=atom · 드레인 없음 = LLM 커버리지 정직 측정)")
 
     # ── LLM 오케스트레이터(유계 히스토리): 매 사이클 [system + 현재 블랙보드 상태]만으로 재프롬프트 ──
     # 히스토리를 누적하지 않아 컨텍스트가 과제 수 N 과 무관하게 O(1) — 주스숍/bWAPP 처럼 큰 표면도
@@ -292,12 +454,18 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
             "parameters": {"type": "object", "properties": {"note": {"type": "string"}}}}},
     ]
     steps = orch_steps if orch_steps is not None else (n_plan * 3 + 10)
-    budget_s = max(600, n_plan * MA._LLM_PROBE_TIME_S)   # 시간 상한(실제론 거의 안 닿음)
     max_steps = max(6, steps)
     max_noprog = max(8, n_plan // 3)      # 연속 무진전 허용 상한 → 넘으면 '7b 가 조율 못 함'으로 정직 포기
+    # 주 제한 = **디스패치 수**(max_steps) + 무진전(max_noprog). budget_s 는 '진짜 안전퓨즈'(런어웨이
+    # 방지)일 뿐이다. 과거 max(600, n_plan*60)은 qwen 느린 디그(~130s/건)보다 작아 ~46%에서
+    # '시간상한'이 **주 제한**이 됐다 → 커버리지 손실이 조율신호가 아니라 **모델속도 아티팩트**였다
+    # (같은 표면·설정에서 빠른 Haiku 는 35/35 완주·finish 도달, 느린 qwen 만 중도 컷). 이제 디스패치
+    # 수가 바운드하고 budget_s 는 넉넉(기본 per-dig*전과제커버*여유), env WVA_ORCH_BUDGET_S 로 하드실링.
+    _fuse_default = max(1800, n_plan * MA._LLM_PROBE_TIME_S * 4)   # 넉넉 — 디스패치 수가 먼저 바운드
+    budget_s = int(os.environ.get("WVA_ORCH_BUDGET_S", str(_fuse_default)))
     if verbose:
         print(f"    [오케스트레이터] 유계 히스토리 모드 · num_ctx={orch_ctx} · max_steps={max_steps} "
-              f"· 무진전상한={max_noprog} (컨텍스트 O(1) = N 무관)")
+              f"· 무진전상한={max_noprog} · 안전퓨즈={budget_s}s (주제한=디스패치수, 시간은 퓨즈만)")
 
     start = time.monotonic()
     last_outcome = "아직 없음"
@@ -305,7 +473,7 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
     orch_end = "정상완료"
     for step in range(1, max_steps + 1):
         if time.monotonic() - start >= budget_s:
-            orch_end = "시간상한 도달"; break
+            orch_end = "안전퓨즈(시간) 도달 — 조율 아닌 런타임 상한(WVA_ORCH_BUDGET_S)"; break
         remaining = bb.remaining_plan()
         if not remaining and not bb.followups:
             orch_end = "정상완료(대기 0)"; break
@@ -352,12 +520,16 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
                         print(f"    [무효 핸들] {tid} — 대기 목록의 t<숫자> 를 다시 고르도록 요구")
                 else:
                     if verbose:
-                        tag = "계획" if task.origin == "plan" else "후속"
+                        tag = {"plan": "계획", "followup": "후속",
+                               "discovered": "발견", "inferred": "추론"}.get(task.origin, task.origin)
                         print(f"\n=== [오케스트레이터→{tag} {task.vuln} 전문가] "
                               f"{task.url} [{task.param}] ===")
                     fs = _dispatch_task(task, ctx, bb)
                     last_outcome = _outcome_summary(task, fs)
                     progressed = True
+                    _mine_surface(task, ctx, bb, verbose)   # 채널2: 미검사 필드 응답 채굴
+                    if fs:                        # A: 새 확정 → 패턴 추론으로 표적 확장(동적 과제)
+                        _infer_and_expand(bb, verbose)
             else:
                 last_outcome = f"알 수 없는 도구: {tc.name}"
         if progressed:
@@ -367,6 +539,11 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
 
     if verbose:
         print(f"    [오케스트레이터 종료] {orch_end}  (num_ctx={orch_ctx}, {step}스텝)")
+
+    # ── B(near-miss 재조사): '의심'만 남은 입력점을 결정론 배터리로 2차 조사(리콜↑, 0-FP 유지) ──
+    rec = _reinvestigate_near_misses(bb, ctx, verbose)
+    if verbose and rec:
+        print(f"    [near-miss 재조사] 결정론 배터리로 +{rec}건 확정 복구")
 
     # ── 드레인 없음(사용자 결정): 오케스트레이터 미처리 plan 은 그대로 남겨 정직하게 측정 ──
     # 드레인(편법)이 있으면 오케스트레이터가 무엇을 하든 커버리지가 baseline 과 같아져 'LLM 이

@@ -1,5 +1,10 @@
 """멀티에이전트 스캔 — 취약점별 전문가가 '결정론 탐지기(도구) + raw 적응 + conclude'.
 
+**현재 CLI 기본(full_scan 은 llm_probe=True): SQLi/XSS 확정은 scaffold 가 한다 — 코드가
+증거카드·정량수치·재확인 가드를 계산하고 LLM N=3 자기일관성 투표가 판정(quote-break 만 코드
+선제확정). IDOR 만 atom(결정론 교차접근). 아래 '결정론 탐지기 먼저 → 양성=확정' 서술은 설계
+기층이자 비기본 모드(use_detector 분기, llm_probe/scaffold_only OFF)다 — 기본에선 도달 안 함.**
+
 재설계(사용자/포크 결정): 7b 는 약한 '판정자'가 아니라 강한 '오케스트레이터'다.
 각 전문가는 고수준 결정론 탐지기(SQLiDetector/XSSDetector/IDORDetector)를 먼저 돌려
 판정을 결정론에 위임한다(표준 배터리 — error/boolean/time, 브라우저 실행, 2계정 교차).
@@ -2075,8 +2080,9 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     """취약점별 전문가 멀티에이전트 → Finding 목록.
 
     orchestrated=True(실험): 고정 for-loop 대신 LLM 오케스트레이터 + 공유 블랙보드가 전문가
-    디스패치 순서·교차 후속을 조율한다('멀티에이전트 줄기'). 판정은 그대로 결정론 리프를
-    유지한다. **드레인(편법) 없음** — 오케스트레이터가 안 돌린 과제는 미처리로 남겨 LLM 조율
+    디스패치 순서·교차 후속을 조율한다('멀티에이전트 줄기'). 판정 리프는 baseline 과 동일하게
+    유지한다(기본 llm_probe=True: SQLi/XSS=scaffold LLM N=3 투표+코드 수치가드, IDOR=atom 결정론).
+    **드레인(편법) 없음** — 오케스트레이터가 안 돌린 과제는 미처리로 남겨 LLM 조율
     커버리지를 정직하게 측정한다. 기본 OFF — baseline A/B 용.
 
     완결성(#1): 노이즈 제외한 **모든 distinct testable 엔드포인트**에 탐지기(결정론)를 돌린다
