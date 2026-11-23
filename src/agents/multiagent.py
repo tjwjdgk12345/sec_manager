@@ -531,8 +531,9 @@ _ATOM_GATE = False
 # 신규성·불리언 길이·시간 재확인 + N=3 투표)이 한다("수치비교는 코드"). 시간 무제한 전제라 탐색
 # 스텝·시간상한을 넉넉히. 목표=고정 배터리(scaffold-only) 수준의 탐지 리콜을 LLM 주도 프로빙으로 달성.
 _LLM_PROBE = False
-_LLM_PROBE_STEPS = 16          # LLM 적응 프로빙 최대 스텝(배터리 15값을 스스로 재현+적응할 여유)
-_LLM_PROBE_TIME_S = 600        # 엔드포인트당 탐색 시간상한(시간 무제한 전제 → 넉넉히)
+import os as _os  # 실험용 per-dig 예산 오버라이드(빠른 A/B 용, 기본값은 production 과 동일)
+_LLM_PROBE_STEPS = int(_os.environ.get("WVA_PROBE_STEPS", "16"))   # LLM 적응 프로빙 최대 스텝
+_LLM_PROBE_TIME_S = int(_os.environ.get("WVA_PROBE_TIME_S", "600"))  # 엔드포인트당 탐색 시간상한
 
 # near-miss(의심) 티어: 코드가 '확정'은 못 했으나 신호는 있던 입력점을 모은다(확정=findings 와 격리).
 # 0-FP 는 findings 쪽이 결정론 전용이라 보존하고, 여기에 '검토 필요'를 쌓아 FN 을 침묵 대신 가시화.
@@ -2069,8 +2070,14 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         atom_gate: bool = False,
                         llm_probe: bool = False,
                         admin: Any = None,
-                        allow_writes: bool = True) -> list[Finding]:
+                        allow_writes: bool = True,
+                        orchestrated: bool = False) -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
+
+    orchestrated=True(실험): 고정 for-loop 대신 LLM 오케스트레이터 + 공유 블랙보드가 전문가
+    디스패치 순서·교차 후속을 조율한다('멀티에이전트 줄기'). 판정은 그대로 결정론 리프를
+    유지한다. **드레인(편법) 없음** — 오케스트레이터가 안 돌린 과제는 미처리로 남겨 LLM 조율
+    커버리지를 정직하게 측정한다. 기본 OFF — baseline A/B 용.
 
     완결성(#1): 노이즈 제외한 **모든 distinct testable 엔드포인트**에 탐지기(결정론)를 돌린다
     — 드롭 없음(툴박스 커버리지처럼). 비싼 7b 적응 탐색(음성 longtail)만 dig_quota 로 캡.
@@ -2082,6 +2089,15 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     scaffold_only=True: 탐지기(결정론) 없이 scaffold(증거카드+N=3 투표)가 SQLi/XSS 1차 판정
     (가설 "scaffold 만으로도 탐지기급?"). mt_raw 와 달리 코드가 증거카드는 계산. IDOR 는 결정론 유지.
     """
+    if orchestrated:   # 실험: LLM 오케스트레이터 + 블랙보드 경로로 위임(판정 리프·완결성은 동일)
+        from .orchestrated import run_orchestrated_scan
+        return run_orchestrated_scan(
+            profile, base_url, model=model, session=session, auth=auth,
+            max_targets=max_targets, verbose=verbose, use_detector=use_detector,
+            advisor=advisor, poc_fixed=poc_fixed, run_exploit=run_exploit,
+            judge_mode=judge_mode, judge_positives=judge_positives,
+            scaffold_only=scaffold_only, atom_gate=atom_gate, llm_probe=llm_probe,
+            admin=admin, allow_writes=allow_writes)
     auth = auth or []
     set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate, llm_probe)   # 판정층: llm_scaffold 기본
     if verbose:

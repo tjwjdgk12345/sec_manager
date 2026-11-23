@@ -80,6 +80,11 @@ def main() -> None:
                     "오염/파괴한 사고 방지). 본인 소유 원격 테스트 타깃에서만 켜라.")
     ap.add_argument("--exploit", action=_OnOff, default=True,
                     help="SQLi 완성형 익스플로잇 부착(UNION 추출/인증우회) [기본 ON]")
+    ap.add_argument("--orchestrated", action="store_true",
+                    help="[실험] 멀티에이전트 줄기: 고정 for-loop 대신 LLM 오케스트레이터 + 공유 "
+                    "블랙보드가 전문가 디스패치 순서·교차후속을 조율. 판정은 그대로 결정론 리프. "
+                    "드레인(편법) 없음 — 오케스트레이터 미처리 과제는 커버리지 손실로 측정. "
+                    "baseline 과 A/B 용 [기본 OFF]")
     ap.add_argument("--max-pages", type=int, default=None,
                     help="크롤 페이지 예산. 적응형(기본)에선 '안전 상한'(미지정 시 100), "
                     "--no-adaptive-pages 에선 '고정 예산'(미지정 시 15)")
@@ -177,6 +182,7 @@ def main() -> None:
         _auto_login_url = None               # --login 자동발견 결과(form-accounts 재사용)
         _login_pairs = []                    # [(user, pass), ...] (--login)
         _login_mode = None                   # --login 전송 자동감지: 'bearer'(JSON) / 'form'(쿠키)
+        _auto_login_url = None               # 폼 자동감지 로그인 URL(관리자·추가계정 재사용)
         _auto_seeds = []                     # 드롭다운 자동 열거로 발견한 시드 URL
         _SCOPE_KW = ["sql injection", "injection", "cross-site scripting", "xss",
                      "html injection", "insecure dor", "direct object", "idor"]
@@ -341,16 +347,28 @@ def main() -> None:
             except Exception as exc:  # noqa: BLE001
                 print(f"    라우트 반사 생략: {str(exc)[:80]}")
 
-        # 관리자 계정(수직 IDOR 권한 오라클) — 선택
+        # 관리자 계정(수직 IDOR 권한 오라클) — 선택. 메인 로그인과 같은 전송방식 자동감지:
+        # 폼앱(DVWA/Mutillidae 류)은 발견한 로그인 URL로 폼로그인, bearer앱(Juice)은 JSON/bearer.
         admin_ctx = None
         if args.admin_account:
             email, _, pw = args.admin_account.partition(":")
-            admin_ctx = login_http(f"{origin}{args.login_path}", email.strip(), pw.strip())
+            email, pw = email.strip(), pw.strip()
+            _admin_tr = "bearer"
+            if args.login and _login_mode == "form" and _auto_login_url:
+                from src.recon.auth import form_login_http
+                admin_ctx = form_login_http(_auto_login_url, email, pw)
+                _admin_tr = "폼"
+            elif args.form_accounts:
+                from src.recon.auth import form_login_http
+                admin_ctx = form_login_http(args.form_accounts.partition("|")[0].strip(), email, pw)
+                _admin_tr = "폼"
+            else:
+                admin_ctx = login_http(f"{origin}{args.login_path}", email, pw)
             if admin_ctx:
                 admin_ctx.role = "admin"
-                print(f"    관리자 로그인 OK: {email.strip()} (수직 IDOR 오라클)")
+                print(f"    관리자 로그인 OK({_admin_tr}): {email} (수직 IDOR 오라클)")
             else:
-                print(f"    관리자 로그인 실패: {email.strip()} — 수직 IDOR 생략")
+                print(f"    관리자 로그인 실패: {email} — 수직 IDOR 생략")
 
         # 3) 멀티에이전트 탐지/익스플로잇 — 취약점별 전문가(sqli/xss/idor)가 각자 '바운드 도구'로
         #    적응형 조사하고(LLM 이 프로브 자가생성 — 고정배터리 없음), 판정은 코드가 떠받친다
@@ -371,7 +389,8 @@ def main() -> None:
                 session=session, auth=auth, max_targets=args.max_targets,
                 verbose=True, advisor=poc_adv, poc_fixed=not args.poc_llm_only,
                 run_exploit=args.exploit, llm_probe=True,   # 유일 프로빙 경로(고정배터리 없음)
-                admin=admin_ctx, allow_writes=_allow_writes)
+                admin=admin_ctx, allow_writes=_allow_writes,
+                orchestrated=args.orchestrated)   # [실험] LLM 오케스트레이터+블랙보드 줄기
         from src.agents.multiagent import get_last_near_misses
         a_near = get_last_near_misses()   # 확정 못 했으나 신호 있던 '검토 필요'(별도 티어)
         report = ScanReport(findings=a_find, near_misses=a_near)

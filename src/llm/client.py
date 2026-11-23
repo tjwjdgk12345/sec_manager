@@ -78,11 +78,16 @@ class OllamaClient:
         host: str = "http://localhost:11434",
         timeout: int = 300,  # 콜드 스타트(모델을 메모리에 처음 로드) 대비 넉넉히
         think: bool = False,  # 추론 모델일 때 사고 과정(thinking)을 별도로 받기
+        num_ctx: int | None = None,  # Ollama 컨텍스트 창(미지정 시 Ollama 기본값 2048!)
     ) -> None:
         self.model = model
         self.host = host.rstrip("/")
         self.timeout = timeout
         self.think = think
+        # 멀티스텝 오케스트레이션처럼 히스토리가 길게 누적되는 경우, 기본 2048 창에 갇히면
+        # 오래된 메시지(시스템 프롬프트·과제목록·자기 디스패치 기록)가 잘려 모델이 길을 잃는다.
+        # 호출부가 필요 창을 명시하면 options.num_ctx 로 넘겨 창을 넓힌다(VRAM 여유 내에서).
+        self.num_ctx = num_ctx
 
     def chat(
         self,
@@ -96,6 +101,8 @@ class OllamaClient:
         }
         if tools:
             payload["tools"] = tools
+        if self.num_ctx:
+            payload["options"] = {"num_ctx": self.num_ctx}  # 창 넓힘(기본 2048 탈출)
         if self.think:
             payload["think"] = True  # deepseek-r1, qwen3 등 추론 모델에서 유효
 
