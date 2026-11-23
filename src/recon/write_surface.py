@@ -466,15 +466,132 @@ def _match_field(body: dict) -> str | None:
     return None
 
 
+# ---------------- (C) 읽기-추론: 관측 요청 없이 기존 레코드에서 create 본문 복원 ----------------
+
+# 서버가 관리하는(생성 본문에 넣지 않을) 필드 — PK·타임스탬프. 그 외 스칼라만 본문 후보.
+_PP_SERVER_FIELD = re.compile(r"^(_?id|createdat|updatedat|deletedat)$", re.IGNORECASE)
+
+
+def _default_get_json(url: str, headers: dict, timeout: float = 8.0):
+    """주입 가능한 GET(오프라인 결정론 테스트용) — (status, json|None)."""
+    import requests
+    try:
+        r = requests.get(url, headers=headers or {}, timeout=timeout)
+        try:
+            return r.status_code, r.json()
+        except Exception:  # noqa: BLE001
+            return r.status_code, None
+    except Exception:  # noqa: BLE001
+        return 0, None
+
+
+def _records_of(js: Any) -> list[dict]:
+    """응답에서 레코드(dict) 리스트 추출 — 배열 자체거나 {data:[...]}·{data:{...}} 등."""
+    if isinstance(js, list):
+        return [x for x in js if isinstance(x, dict)]
+    if isinstance(js, dict):
+        data = js.get("data")
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)]
+        if isinstance(data, dict):
+            return [data]
+        for v in js.values():
+            if isinstance(v, list) and any(isinstance(x, dict) for x in v):
+                return [x for x in v if isinstance(x, dict)]
+    return []
+
+
+def _collection_create_candidates(profile: Any, cap: int = 12) -> dict[str, set]:
+    """정찰 관측에서 'create 가능 컬렉션' 후보 → {컬렉션경로: {관측된 구체 id,…}}.
+
+    `/X/{id}`(path_id 템플릿)와 `/X/123`(구체 항목 URL) 둘 다에서 컬렉션 `/X` 를 역산한다.
+    create POST 를 한 번도 관측 못 했어도(UI 상태로 수량 PUT 만 보임) 항목 조회 흔적만
+    있으면 컬렉션을 짚어낸다 — 상태 의존 미탐 제거의 핵심. 과대제안은 탐지기 게이트가 거름."""
+    cols: dict[str, set] = {}
+    locs: list[str] = [ip.location or "" for ip in getattr(profile, "input_points", []) or []]
+    try:
+        locs += [ep.get("path") or "" for ep in profile.network.api_endpoints()]
+    except Exception:  # noqa: BLE001
+        pass
+    for loc in locs:
+        base = (loc or "").split("?")[0].rstrip("/")
+        m = re.match(r"^(.*)/\{id\}$", base)      # 템플릿형 /X/{id}
+        if m:
+            cols.setdefault(m.group(1), set())
+            continue
+        m = re.match(r"^(.*?)/(\d+)$", base)       # 구체형 /X/123
+        if m:
+            cols.setdefault(m.group(1), set()).add(m.group(2))
+    return {c: ids for c, ids in cols.items()
+            if c and not c.lower().endswith(_STATIC_EXT)}
+
+
+def _read_inferred_pp_target(col: str, ids: set, base_url: str, a: Any, b: Any,
+                             read_tpls: list, sweep: list, seen_write: set,
+                             get_fn: Any) -> Any:
+    """컬렉션 `col` 의 기존 레코드 1건을 GET 으로 읽어 param-pollution create 타깃을 복원.
+
+    소유-참조 필드(BasketId 등) + 필수 본문(ProductId·quantity 등)을 레코드 '형태'에서 뽑는다
+    (앱 자신의 데이터 → 하드코딩 아님, UI 상태 무관). 값/필드가 틀리면 탐지기의 자기쓰기 2xx·
+    대조군 401·리드백 차등이 0-FP 로 거른다. 소유값은 owned_id(관측경로와 동일 가정)."""
+    from ..detectors.param_pollution_idor import ParamPollutionIDORTarget
+    write_abs = _abs(base_url, col)
+    if write_abs in seen_write:
+        return None
+    rec = None
+    st, js = get_fn(write_abs, dict(a.headers or {}))     # 컬렉션 목록 시도
+    if st == 200:
+        rs = _records_of(js)
+        rec = rs[0] if rs else None
+    if rec is None:                                        # 구체 항목 폴백(관측 id + 1,2,3)
+        for iid in list(ids) + ["1", "2", "3"]:
+            st, js = get_fn(f"{write_abs}/{iid}", dict(a.headers or {}))
+            if st == 200:
+                rs = _records_of(js)
+                if rs:
+                    rec = rs[0]
+                    break
+    if not isinstance(rec, dict):
+        return None
+    owner_f = next((k for k in rec if isinstance(k, str) and _is_owner_field(k)), None)
+    if not owner_f:
+        return None
+    body = {k: v for k, v in rec.items()
+            if isinstance(k, str) and k != owner_f and not _PP_SERVER_FIELD.match(k)
+            and isinstance(v, (str, int, float, bool))}
+    match_field = _match_field(body)
+    if not body or not match_field:
+        return None
+    kw = _resource_keyword(owner_f)
+    verify_tpl = next((t for t in read_tpls if kw and kw in t.lower()), None)
+    verify_single = (_abs(base_url, verify_tpl.replace("{id}", str(b.owned_id)))
+                     if verify_tpl else None)
+    if not verify_single and not sweep:
+        return None
+    return ParamPollutionIDORTarget(
+        write_url=write_abs, pollute_param=owner_f,
+        attacker_value=str(a.owned_id), victim_value=str(b.owned_id),
+        body_fields=body, attacker_headers=dict(a.headers or {}),
+        verify_url=verify_single, verify_urls=sweep,
+        verify_headers=dict(b.headers or {}),
+        match_value_field=match_field, item_id_field="id",
+        delete_url_template=write_abs + "/{id}")
+
+
 def build_param_pollution_targets(profile: Any, base_url: str,
                                   auth_contexts: list[Any] | None,
-                                  max_targets: int = 3) -> list:
-    """소유-참조 필드를 가진 json_body POST + 그 자원의 조회(/x/{id}) + 2계정(A/B) →
+                                  max_targets: int = 3, get_fn: Any = None) -> list:
+    """소유-참조 필드를 가진 create POST + 그 자원의 조회(/x/{id}) + 2계정(A/B) →
     ParamPollutionIDORTarget. '검사=첫값/사용=끝값' 서버에서 중복 파라미터로 피해자
     객체에 쓰는 HPP IDOR(Manipulate Basket). 확정은 탐지기의 리드백 차등 게이트(0-FP).
 
-    조회 엔드포인트를 못 찾으면(리드백 불가) 만들지 않는다. autonomous 발화는 recon 이
-    그 쓰기 엔드포인트를 표면화했을 때만(안 보이면 표면 발견 갭 — 탐지기 자체는 무관).
+    본문 획득 2경로(둘 다 앱 하드코딩 없음):
+      1) 관측 경로: 능동크롤이 create POST 를 관측했으면 그 본문(body_example) 사용.
+      2) 읽기-추론 경로(C): create 를 관측 못 했어도(UI 상태로 수량 PUT 만 보이는 등) 같은
+         컬렉션의 기존 레코드 1건을 GET 으로 읽어 소유-참조 필드+필수 본문을 '형태'에서 복원.
+         상태 의존 미탐 제거 — 취약점은 엔드포인트에 있지 바스켓 상태에 있지 않다.
+    조회 엔드포인트를 못 찾으면(리드백 불가) 만들지 않는다. 값/필드가 틀리면 탐지기의
+    자기쓰기 2xx·대조군 401·리드백 차등이 0-FP 로 거른다(과대제안 안전).
     """
     from ..detectors.param_pollution_idor import ParamPollutionIDORTarget
     auth = auth_contexts or []
@@ -488,6 +605,8 @@ def build_param_pollution_targets(profile: Any, base_url: str,
     sweep = victim_read_urls(profile, base_url)   # 범용 리드백 후보 전수(관측 GET)
     out: list = []
     seen: set = set()
+    seen_write: set = set()   # 생성한 write_url(절대) — 관측·읽기추론 경로 간 중복 방지
+    # --- 1) 관측 경로: 관측된 create POST 본문 사용 ---
     for ip in getattr(profile, "input_points", []) or []:
         if ip.kind != "json_body" or (ip.method or "POST").upper() != "POST":
             continue
@@ -509,14 +628,26 @@ def build_param_pollution_targets(profile: Any, base_url: str,
                          if verify_tpl else None)
         if not verify_single and not sweep:
             continue   # 리드백 소스 전무(단일도 스윕도) → 0-FP 확정 불가 → 정직하게 스킵
+        write_abs = _abs(base_url, ip.location)
         out.append(ParamPollutionIDORTarget(
-            write_url=_abs(base_url, ip.location), pollute_param=ip.param,
+            write_url=write_abs, pollute_param=ip.param,
             attacker_value=str(a.owned_id), victim_value=str(b.owned_id),
             body_fields=body, attacker_headers=dict(a.headers or {}),
             verify_url=verify_single, verify_urls=sweep,
             verify_headers=dict(b.headers or {}),
             match_value_field=match_field, item_id_field="id",
-            delete_url_template=_abs(base_url, ip.location) + "/{id}"))
+            delete_url_template=write_abs + "/{id}"))
+        seen_write.add(write_abs)
+        if len(out) >= max_targets:
+            return out
+    # --- 2) 읽기-추론 경로(C): create 관측이 없어도 기존 레코드 형태에서 본문 복원 ---
+    _get = get_fn or _default_get_json
+    for col, ids in _collection_create_candidates(profile).items():
         if len(out) >= max_targets:
             break
+        tgt = _read_inferred_pp_target(col, ids, base_url, a, b,
+                                       read_tpls, sweep, seen_write, _get)
+        if tgt is not None:
+            out.append(tgt)
+            seen_write.add(tgt.write_url)
     return out

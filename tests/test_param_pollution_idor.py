@@ -218,6 +218,64 @@ def test_builder_constructs_basket_target():
     assert t.match_value_field == "ProductId"
 
 
+def test_builder_read_inference_without_observed_create():
+    # create POST 를 한 번도 관측 못 해도(UI 상태로 수량 PUT 만 보임) 항목 조회 흔적
+    # (/api/BasketItems/{id})만 있으면 (C) 읽기-추론이 기존 레코드에서 본문을 복원한다.
+    prof = _Prof([
+        _IP2("path_id", "/api/BasketItems/{id}"),
+        _IP2("path_id", "/rest/basket/{id}"),
+    ])
+    sample = {"id": 42, "BasketId": 6, "ProductId": 4, "quantity": 2,
+              "createdAt": "x", "updatedAt": "y"}
+
+    def fake_get(url, headers):
+        if url.rstrip("/").endswith("/api/BasketItems"):   # 컬렉션 목록 GET
+            return 200, [sample]
+        return 404, None
+
+    ts = build_param_pollution_targets(prof, "http://t", [_AC("6", "A"), _AC("7", "B")],
+                                       get_fn=fake_get)
+    assert len(ts) == 1, ts
+    t = ts[0]
+    assert t.write_url == "http://t/api/BasketItems"
+    assert t.pollute_param == "BasketId" and t.attacker_value == "6" and t.victim_value == "7"
+    # PK·타임스탬프·소유참조는 본문에서 제외, 필수 스칼라만 복원
+    assert "BasketId" not in t.body_fields and "id" not in t.body_fields
+    assert "createdAt" not in t.body_fields and "updatedAt" not in t.body_fields
+    assert t.body_fields.get("ProductId") == 4 and t.body_fields.get("quantity") == 2
+    assert t.match_value_field == "ProductId"
+
+
+def test_builder_read_inference_item_fallback():
+    # 컬렉션 목록 GET 이 안 되면 구체 항목 GET(/api/BasketItems/{n}) 으로 폴백해 형태를 얻는다.
+    prof = _Prof([_IP2("path_id", "/api/BasketItems/{id}"),
+                  _IP2("path_id", "/rest/basket/{id}")])
+
+    def fake_get(url, headers):
+        if re.search(r"/api/BasketItems/\d+$", url):
+            return 200, {"data": {"id": 1, "BasketId": 6, "ProductId": 9, "quantity": 1}}
+        return 500, None
+
+    ts = build_param_pollution_targets(prof, "http://t", [_AC("6", "A"), _AC("7", "B")],
+                                       get_fn=fake_get)
+    assert len(ts) == 1 and ts[0].pollute_param == "BasketId", ts
+    assert ts[0].body_fields.get("ProductId") == 9
+
+
+def test_builder_read_inference_skips_when_no_owner_field():
+    # 레코드에 소유-참조 필드가 없으면(평범한 값 컬렉션) 만들지 않는다(과대제안 억제).
+    prof = _Prof([_IP2("path_id", "/api/Quantitys/{id}"),
+                  _IP2("path_id", "/rest/basket/{id}")])
+
+    def fake_get(url, headers):
+        if url.rstrip("/").endswith("/api/Quantitys"):
+            return 200, [{"id": 1, "quantity": 3, "label": "x"}]
+        return 404, None
+
+    assert build_param_pollution_targets(prof, "http://t", [_AC("6", "A"), _AC("7", "B")],
+                                         get_fn=fake_get) == []
+
+
 def test_builder_skips_without_read_endpoint():
     # 조회(/x/{id}) 없으면 리드백 불가 → 0-FP 확정 불가 → 대상 안 만듦
     prof = _Prof([_IP2("json_body", "/api/BasketItems", "POST", "BasketId",
