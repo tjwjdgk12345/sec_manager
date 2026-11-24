@@ -80,11 +80,11 @@ def main() -> None:
                     "오염/파괴한 사고 방지). 본인 소유 원격 테스트 타깃에서만 켜라.")
     ap.add_argument("--exploit", action=_OnOff, default=True,
                     help="SQLi 완성형 익스플로잇 부착(UNION 추출/인증우회) [기본 ON]")
-    ap.add_argument("--orchestrated", action="store_true",
-                    help="[실험] 멀티에이전트 줄기: 고정 for-loop 대신 LLM 오케스트레이터 + 공유 "
+    ap.add_argument("--orchestrated", action=argparse.BooleanOptionalAction, default=True,
+                    help="멀티에이전트 줄기(기본 ON): 고정 for-loop 대신 LLM 오케스트레이터 + 공유 "
                     "블랙보드가 전문가 디스패치 순서·교차후속을 조율. 판정은 그대로 결정론 리프. "
                     "드레인(편법) 없음 — 오케스트레이터 미처리 과제는 커버리지 손실로 측정. "
-                    "baseline 과 A/B 용 [기본 OFF]")
+                    "--no-orchestrated 로 고정 for-loop(classic baseline)로 전환(A/B용) [기본 ON]")
     ap.add_argument("--max-pages", type=int, default=None,
                     help="크롤 페이지 예산. 적응형(기본)에선 '안전 상한'(미지정 시 100), "
                     "--no-adaptive-pages 에선 '고정 예산'(미지정 시 15)")
@@ -390,7 +390,7 @@ def main() -> None:
                 verbose=True, advisor=poc_adv, poc_fixed=not args.poc_llm_only,
                 run_exploit=args.exploit, llm_probe=True,   # 유일 프로빙 경로(고정배터리 없음)
                 admin=admin_ctx, allow_writes=_allow_writes,
-                orchestrated=args.orchestrated)   # [실험] LLM 오케스트레이터+블랙보드 줄기
+                orchestrated=args.orchestrated)   # [기본 ON] LLM 오케스트레이터+블랙보드 줄기 (--no-orchestrated=classic for-loop)
         from src.agents.multiagent import get_last_near_misses
         a_near = get_last_near_misses()   # 확정 못 했으나 신호 있던 '검토 필요'(별도 티어)
         report = ScanReport(findings=a_find, near_misses=a_near)
