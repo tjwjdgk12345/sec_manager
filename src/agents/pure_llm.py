@@ -78,8 +78,11 @@ def _ensure_accounts(base: str, specs: dict[str, tuple[str, str]], verbose: bool
 
 
 def build_pure_registry(base: str, tokens: dict[str, str], findings: list,
-                        verbose: bool) -> ToolRegistry:
-    """코드 도움 없는 날것 레지스트리: http_request(날 응답) + report_vulnerability(자가선언)."""
+                        verbose: bool, cookie: str = "") -> ToolRegistry:
+    """코드 도움 없는 날것 레지스트리: http_request(날 응답) + report_vulnerability(자가선언).
+
+    cookie: 세션-인증 앱(bWAPP 등 폼/쿠키)용 패스스루 쿠키(예: 'PHPSESSID=..; security_level=0').
+    인증은 통제상수(탐지 스캐폴딩 아님) — Juice 는 bearer 토큰, bWAPP 는 이 쿠키로 동일하게 사전인증."""
     reg = ToolRegistry()
     base_host = urlsplit(base).netloc
 
@@ -113,10 +116,15 @@ def build_pure_registry(base: str, tokens: dict[str, str], findings: list,
         if urlsplit(url).netloc != base_host:
             return {"error": f"동일 출처({base_host})로만 요청 가능"}
         headers: dict[str, str] = {}
+        cookie_parts: list[str] = []
         tok = tokens.get(as_account)
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
-            headers["Cookie"] = f"token={tok}"
+            cookie_parts.append(f"token={tok}")
+        if cookie:                       # 세션-인증 앱(bWAPP 등) 패스스루 쿠키
+            cookie_parts.append(cookie)
+        if cookie_parts:
+            headers["Cookie"] = "; ".join(cookie_parts)
         data = None
         if body:
             if content_type:
@@ -179,12 +187,13 @@ _SYSTEM = """너는 웹 애플리케이션 침투 테스터다. 목표: 이 사�
 
 def run_pure_llm_scan(base_url: str, model: str, accounts: dict[str, tuple[str, str]],
                       seed_urls: list[str] | None = None, max_steps: int = 60,
-                      time_limit_s: int = 900, verbose: bool = True) -> dict[str, Any]:
+                      time_limit_s: int = 900, verbose: bool = True,
+                      cookie: str = "") -> dict[str, Any]:
     base = base_url.rstrip("/")
     t0 = time.monotonic()
     tokens = _ensure_accounts(base, accounts, verbose)
     findings: list = []
-    reg = build_pure_registry(base, tokens, findings, verbose)
+    reg = build_pure_registry(base, tokens, findings, verbose, cookie=cookie)
 
     acct_line = ", ".join(f"{a}" for a in (["anon"] + list(tokens)))
     goal = (f"대상: {base}\n사용 가능한 계정(as_account): {acct_line}\n"
@@ -228,7 +237,7 @@ _THOROUGH_SYS = """너는 웹 침투 테스터다. 아래 **단일 주입점 하
 
 def run_thorough_scan(base_url: str, model: str, accounts: dict[str, tuple[str, str]],
                       targets: list[dict], steps_per: int = 12, time_per: int = 160,
-                      verbose: bool = True) -> dict[str, Any]:
+                      verbose: bool = True, cookie: str = "") -> dict[str, Any]:
     """커버리지 강제: 모든 주입점을 순회하며 타깃마다 **신선한** 순수-LLM 미니에이전트로 판정.
     코드는 '모든 타깃을 반드시 본다'만 보장(조기종료 제거). 탐지(페이로드·판정)는 여전히 순수 LLM."""
     base = base_url.rstrip("/")
@@ -239,7 +248,7 @@ def run_thorough_scan(base_url: str, model: str, accounts: dict[str, tuple[str, 
     all_findings: list = []
     for i, tg in enumerate(targets, 1):
         findings: list = []
-        reg = build_pure_registry(base, tokens, findings, verbose=False)
+        reg = build_pure_registry(base, tokens, findings, verbose=False, cookie=cookie)
         vuln = tg["vuln"]
         goal = (f"[주입점 {i}/{len(targets)}]\n"
                 f" - 요청: {tg['method']} {base}{tg['url']}\n"
@@ -362,6 +371,9 @@ def main() -> None:
     ap.add_argument("--targets-file", default="",
                     help="C-thorough: JSON 주입점 목록(있으면 커버리지강제 모드로 전환)")
     ap.add_argument("--steps-per", type=int, default=12, help="C-thorough: 타깃당 최대 스텝")
+    ap.add_argument("--cookie", default="",
+                    help="세션-인증 앱(bWAPP 등 폼/쿠키)용 패스스루 쿠키. "
+                    "예: 'PHPSESSID=..; security_level=0' (auth 통제상수, 탐지 스캐폴딩 아님)")
     ap.add_argument("--accounts", default="attacker=id1@gmail.com:ididid1,"
                     "victim=id2@gmail.com:ididid2,admin=admin@juice-sh.op:admin123")
     ap.add_argument("--report", default="",
@@ -408,7 +420,8 @@ def main() -> None:
         with open(args.targets_file, encoding="utf-8") as fh:
             targets = json.load(fh)
         out = run_thorough_scan(args.url, args.model, accounts, targets,
-                                steps_per=args.steps_per, time_per=args.time_limit)
+                                steps_per=args.steps_per, time_per=args.time_limit,
+                                cookie=args.cookie)
     else:
         seed = [u.strip() for u in args.seed_urls.split(",") if u.strip()]
         if args.seed_file:
@@ -417,7 +430,8 @@ def main() -> None:
                          if ln.strip() and not ln.lstrip().startswith("#")]
         seed = seed or None
         out = run_pure_llm_scan(args.url, args.model, accounts, seed_urls=seed,
-                                max_steps=args.max_steps, time_limit_s=args.time_limit)
+                                max_steps=args.max_steps, time_limit_s=args.time_limit,
+                                cookie=args.cookie)
 
     import os
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
