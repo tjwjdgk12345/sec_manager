@@ -155,8 +155,14 @@ class XSSDetector(Detector):
         if target.submit_selector:
             driver.find_element(By.CSS_SELECTOR, target.submit_selector).click()
         else:
-            # 제출 버튼 미지정 시 폼 자체를 제출
-            driver.execute_script("arguments[0].form && arguments[0].form.submit();", field)
+            # 제출 버튼을 '클릭'해 버튼 name=value 도 본문에 실린다 — 쿼리라우팅 PHP(bWAPP 류)는
+            # 핸들러가 isset($_POST['제출버튼'])로 게이트해, form.submit()(버튼 생략)로는 취약 코드가
+            # 아예 안 돈다. 폼 내 제출 컨트롤을 찾아 클릭, 없으면 form.submit() 폴백(범용).
+            driver.execute_script(
+                "var f=arguments[0].form; if(!f){return;}"
+                "var b=f.querySelector('button[type=submit],input[type=submit],"
+                "input[type=image],button:not([type])');"
+                "if(b){b.click();}else{f.submit();}", field)
         return driver.current_url
 
     # --- 근거 발췌 ----------------------------------------------------------

@@ -217,6 +217,24 @@ def _priority(ip: Any, t: Any) -> int:
     return s
 
 
+# 반사형 XSS 싱크가 될 수 있는 '텍스트형' 입력 타입(값 자유 + HTML 로 되비칠 소지).
+# select/checkbox/radio/hidden/file/number/date 등 상태·컨트롤 타입은 제외(예산 절감, 비과적합:
+# 필드명 아닌 타입 기준). 타입 미상("")은 text 기본값으로 간주.
+_FORM_XSS_TEXT_TYPES = frozenset({"", "text", "search", "textarea", "url", "email", "tel"})
+
+
+def _form_xss_dispatch_ok(ip: Any, t: Any) -> bool:
+    """브라우저 제출(form) 반사 XSS 디스패치 대상인지 — POST 폼의 '텍스트형 보이는' 필드만.
+
+    GET 폼 필드는 같은 이름의 query 입력점이 URL 주입으로 XSS 를 이미 담당(중복 회피) → POST 만.
+    POST 폼은 쿼리 주입으로 핸들러에 못 닿아(폼기반 반사 XSS 통째 사각) 브라우저 제출/본문 POST 가
+    유일한 경로. select/hidden 등 컨트롤 타입은 반사 싱크가 아니라 예산 낭비라 텍스트형만 통과.
+    실제 확정은 실행 오라클(window 마커)이 게이트하므로 느슨해도 0-FP 유지."""
+    return (getattr(t, "kind", "") == "form"
+            and (getattr(t, "method", "GET") or "GET").upper() == "POST"
+            and (getattr(ip, "input_type", "") or "").lower() in _FORM_XSS_TEXT_TYPES)
+
+
 def _dedup_by_endpoint(items: list, route_param: str | None = None) -> list:
     """엔드포인트(경로)당 가장 유망한 대상 하나만 — 단, **주입 채널(kind)이 다르면 별개로 유지**.
 
@@ -2138,7 +2156,8 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             sqli_q.append((_priority(ip, t), ip, t))
         # XSS 전문가 채널: 쿼리·PHP_SELF 경로 + 비-query 반사 채널(헤더·쿠키). 실행 오라클은
         # 채널 무관(페이로드가 헤더/쿠키로 들어와도 페이지 로드 후 window 마커만 봄) → 0-FP 유지.
-        if "xss" in hint and t.kind in ("query", "path_self", "header", "cookie"):
+        if "xss" in hint and (t.kind in ("query", "path_self", "header", "cookie")
+                              or _form_xss_dispatch_ok(ip, t)):
             xss_q.append((_priority(ip, t), ip, t))
     sqli_q = _dedup_by_endpoint(sqli_q, route_param)   # distinct 엔드포인트 — 전부 돈다(드롭 아님)
     xss_q = _dedup_by_endpoint(xss_q, route_param)

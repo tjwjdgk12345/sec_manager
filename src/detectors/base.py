@@ -112,7 +112,8 @@ def target_from_input_point(ip: Any, base_url: str) -> InjectionTarget | None:
         if ip.source.startswith("page:"):
             page = ip.source[len("page:"):].split(" ")[0]
         return InjectionTarget(
-            url=abs_url, param=ip.param, method=ip.method, kind="form", page_url=page
+            url=abs_url, param=ip.param, method=ip.method, kind="form", page_url=page,
+            body_template=dict(getattr(ip, "body_example", None) or {}),
         )
     # path_self: 경로 반사(PHP_SELF 류) — 스크립트 경로 자체가 입력. 값은 경로 세그먼트로 덧붙는다
     #   (param 은 위치 표기 '__PATH__'; XSS 전용 — build_xss_tools 가 kind 보고 경로에 주입).

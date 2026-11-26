@@ -227,6 +227,37 @@ def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
                     return {"prefix": prefix, "reflected": False, "dom_parsed": False,
                             "executed": False, "note": f"쿠키 설정 실패(값 제약): {str(exc)[:60]}"}
                 return _xss_observe(session, target.url, probe, prefix)
+            if k == "form":
+                # POST 폼 반사 XSS: **라이브 폼을 브라우저로 제출**(페이지 로드 → 대상 필드에 페이로드 →
+                # 제출버튼 클릭) → 결과 페이지 실행 관측. recon body_template 이 불완전(제출버튼·select
+                # 누락)해도 라이브 폼은 모든 필드/세션 보안레벨/게이트 버튼을 갖춰 핸들러에 도달한다.
+                # 0-FP: 실행 오라클(window 마커)만 최종 확정(헤더/쿼리 채널과 동일 게이트).
+                import time as _t
+
+                from selenium.webdriver.common.by import By
+                page = getattr(target, "page_url", None) or target.url
+                try:
+                    drv.get(page)
+                    field = drv.find_element(By.NAME, target.param)
+                    field.clear()
+                    field.send_keys(probe.payload)
+                    # 형제 빈 텍스트 필드를 benign 값으로 채운다 — 핸들러가 전 필드 비어있지 않아야 반사하는
+                    # 폼(bWAPP 'Welcome first last' 류)에서 대상만 채우면 반사 안 됨. + 제출 컨트롤 클릭
+                    # (버튼 name=value 가 본문에 실려 isset($_POST['form']) 게이트 통과); 없으면 form.submit().
+                    drv.execute_script(
+                        "var t=arguments[0]; var f=t.form; if(!f){return;}"
+                        "for (var el of f.elements){ if(el!==t && el.name && !el.value &&"
+                        " /^(text|textarea|email|search|url|tel|)$/i.test(el.type||'')){el.value='wva';} }"
+                        "var b=f.querySelector('button[type=submit],input[type=submit],"
+                        "input[type=image],button:not([type])');"
+                        "if(b){b.click();}else{f.submit();}", field)
+                    _t.sleep(0.6)
+                    r = xss_oracle.observe(drv, probe)
+                except Exception as exc:  # noqa: BLE001
+                    return {"prefix": prefix, "error": f"폼 제출 실패: {str(exc)[:80]}"}
+                return {"prefix": prefix,
+                        "reflected": bool(r.reflected_raw or r.parsed or r.executed),
+                        "dom_parsed": r.parsed, "executed": r.executed}
             # kind-aware URL 주입: path_self(PHP_SELF 류)는 '경로'에, 그 외는 쿼리 파라미터에.
             if k == "path_self":
                 inject_url = _url_with_path_segment(target.url, probe.payload)

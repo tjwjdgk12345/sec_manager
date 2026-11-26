@@ -245,9 +245,11 @@ def build_web_profile(
                                param=name, input_type="file", source=src,
                                vuln_hint=[]))
                 continue
-            # form: 브라우저로 채워 제출 → 실행형 XSS
+            # form: 브라우저로 채워 제출 → 실행형 XSS. body_example(형제필드+제출버튼 틀)을 함께
+            #   실어, 스캐폴드 백스톱이 POST 본문을 직접 실어 렌더·관측할 때 핸들러 게이트를 통과.
             add(InputPoint(kind="form", method=method, location=loc, param=name,
-                           input_type=itype or None, source=src, vuln_hint=["xss"]))
+                           input_type=itype or None, source=src, vuln_hint=["xss"],
+                           body_example=dict(body_example)))
             # form_body: urlencoded POST 본문 주입 → SQLi. GET 폼은 쿼리스트링이라 제외
             # (GET 폼 필드의 서버 주입면은 query 입력점이 담당 — 아래).
             if method == "POST":

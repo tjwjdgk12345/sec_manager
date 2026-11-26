@@ -158,7 +158,8 @@ def _build_tasks(profile: Any, base_url: str, auth: list, bb: Blackboard,
             continue
         if "sqli" in hint and t.kind in ("query", "json_body", "form_body"):
             sqli_q.append((MA._priority(ip, t), ip, t))
-        if "xss" in hint and t.kind in ("query", "path_self", "header", "cookie"):
+        if "xss" in hint and (t.kind in ("query", "path_self", "header", "cookie")
+                              or MA._form_xss_dispatch_ok(ip, t)):
             xss_q.append((MA._priority(ip, t), ip, t))
     sqli_q = MA._dedup_by_endpoint(sqli_q, route_param)
     xss_q = MA._dedup_by_endpoint(xss_q, route_param)
@@ -197,9 +198,16 @@ def _build_tasks(profile: Any, base_url: str, auth: list, bb: Blackboard,
     seen_c: set = set()
     for ip in ips:
         t = MA._target_with_context(ip, base_url)
-        if t is None or getattr(t, "kind", "") not in ("query", "json_body", "form_body"):
-            continue                              # 디스패치 가능한 주입 채널만(sqli/xss _run_expert 호환)
-        for v in ("sqli", "xss"):
+        kind = getattr(t, "kind", "") if t is not None else ""
+        if t is None:
+            continue
+        if kind == "form":                        # form=브라우저 제출 XSS 전용(POST·보이는 필드만)
+            vulns = ("xss",) if MA._form_xss_dispatch_ok(ip, t) else ()
+        elif kind in ("query", "json_body", "form_body"):
+            vulns = ("sqli", "xss")               # 디스패치 가능한 주입 채널(sqli/xss _run_expert 호환)
+        else:
+            continue
+        for v in vulns:
             cid = _eid(v, t.url, t.param)
             if cid in planned or cid in bb.done or cid in seen_c:
                 continue
