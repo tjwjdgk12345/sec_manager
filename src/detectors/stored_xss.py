@@ -163,6 +163,18 @@ class StoredXSSDetector(Detector):
                 return []  # 저장은 됐으나 어느 조회 뷰에서도 실행/파싱 안 됨 → 취약 아님
 
             view = hit_url or target.view_url
+            # 완성형 PoC: 저장형은 쓰기(write_url)→조회(view) 흐름이라 GET-반사 curl 로는 재현되지 않는다.
+            # 실행 확정(stored-executed)만 '브라우저 실행' PoC 를 싣는다(제네릭 GET-반사 PoC 오도 방지).
+            stored_cp = None
+            if res.executed:
+                stored_cp = {
+                    "type": "xss",
+                    "browser_url": view,
+                    "weaponized": probe.payload,
+                    "note": (f"저장형 XSS: '{target.write_param}' 에 페이로드를 "
+                             f"{target.method} {target.write_url} 로 저장한 뒤 {view} 를 브라우저로 열면 "
+                             f"실행됨(실측: window 마커 HIT). curl 반사(GET)로는 재현되지 않는다."),
+                }
             return [Finding(
                 vuln_type=self.vuln_type,
                 location={"url": view, "method": "GET", "param": target.write_param},
@@ -175,7 +187,8 @@ class StoredXSSDetector(Detector):
                     detail={"payload": probe.payload, "dom_parsed_count": res.parsed_count,
                             "script_executed": res.executed,
                             "write_url": target.write_url, "view_url": view,
-                            "views_checked": target.views(), "cleanup": cleanup},
+                            "views_checked": target.views(), "cleanup": cleanup,
+                            **({"complete_poc": stored_cp} if stored_cp else {})},
                 ),
                 repro_steps=[
                     f"쓰기: {target.write_param} 에 페이로드 저장 → {target.write_url}",

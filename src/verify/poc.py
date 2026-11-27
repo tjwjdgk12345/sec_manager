@@ -47,6 +47,12 @@ class PoCRetriever:
         if finding.vuln_type == VULN_XSS:
             return d.get("payload", "")
         if finding.vuln_type == VULN_SQLI:
+            # 멀티에이전트 경로가 실측한 '실제로 깬 페이로드'가 있으면(완성형 미부착 시) 우선 사용.
+            # 단 직접치환 kind 에서만 — json_body/form_body 는 base+payload 로 합쳐지므로 제외(이중화 방지).
+            pp = d.get("poc_payload")
+            if pp and (finding.location or {}).get("kind", "query") in (
+                    "query", "header", "cookie", "path_self", ""):
+                return pp
             signals = d.get("signals", {})
             e = signals.get("error-based")
             b = signals.get("boolean-based")
