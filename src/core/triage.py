@@ -11,10 +11,25 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from .finding import VULN_IDOR, VULN_SQLI, VULN_XSS, Finding
+
+# 끝 세그먼트가 객체 id(숫자/UUID/긴 hex)면 {id} 로 — 같은 엔드포인트의 다른 객체 인스턴스를
+# 한 근본결함으로 접기 위함. src/agents/multiagent._endpoint_template 과 동일 규칙(순환 import 회피 복제).
+_OBJ_SEG_RE = re.compile(r"^(\d+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{20,}|[0-9a-fA-F]{16,})$")
+
+
+def _endpoint_template(url: str) -> str:
+    """구체 객체 URL → 엔드포인트 템플릿(끝 객체 세그먼트를 {id}로). `/x/1`·`/x/52`·`/x/{uuid}` → `/x/{id}`."""
+    p = urlsplit(url)
+    segs = p.path.rstrip("/").split("/")
+    if segs and _OBJ_SEG_RE.match(segs[-1]):
+        segs[-1] = "{id}"
+    return urlunsplit((p.scheme, p.netloc, "/".join(segs), "", ""))
 
 # 취약점 유형별 기본 영향도 가중치
 IMPACT_WEIGHT: dict[str, float] = {
@@ -64,18 +79,31 @@ def _severity(priority: float) -> str:
 
 
 def _dedup(findings: list[Finding]) -> list[Finding]:
-    """(유형, url, param, signal) 기준 중복 제거. 신뢰도 높은 쪽을 남긴다."""
-    best: dict[tuple[str, str, str, str], Finding] = {}
+    """중복 제거(신뢰도 높은 쪽 유지).
+
+    - IDOR: **엔드포인트 템플릿** 기준(param/signal 무관) — 같은 객체 엔드포인트의 다른 인스턴스
+      (`/api/BasketItems/9`·`/10`·`/11`, 트레일링 슬래시 변형)와 같은-싱크 다른-목표를 한 root 로 접는다.
+      서로 다른 엔드포인트/싱크(`/rest/basket/{id}` vs `/api/BasketItems` vs `/api/BasketItems/{id}`)는
+      템플릿이 달라 유지 — 프로젝트 root 정의("같은 싱크 다른 목표=같은 root / 엔드포인트 다르면 별개 싱크").
+    - SQLi/XSS: 기존대로 (url, param, signal) 기준(주입점별 구분 유지).
+    """
+    best: dict[tuple, Finding] = {}
+    members: dict[tuple, list[Finding]] = {}
     for f in findings:
-        key = (
-            f.vuln_type,
-            f.location.get("url", ""),
-            f.location.get("param", ""),
-            f.signal,
-        )
+        if f.vuln_type == VULN_IDOR:
+            key = (f.vuln_type, _endpoint_template(f.location.get("url", "")))
+        else:
+            key = (f.vuln_type, f.location.get("url", ""),
+                   f.location.get("param", ""), f.signal)
+        members.setdefault(key, []).append(f)
         cur = best.get(key)
         if cur is None or f.confidence > cur.confidence:
             best[key] = f
+    # 접힌 인스턴스(같은 엔드포인트의 다른 객체 id)를 대표 finding 에 주석 — 정보 보존(리포트 표기용).
+    for key, win in best.items():
+        folded = [m.location.get("url", "") for m in members[key] if m is not win]
+        if folded and isinstance(win.evidence.detail, dict):
+            win.evidence.detail["folded_instances"] = folded[:20]
     return list(best.values())
 
 
