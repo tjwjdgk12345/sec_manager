@@ -47,7 +47,8 @@ def generate_html(candidates: list[Any], target: str,
                   title: str = "웹취약점 AI Agent — 실측 리포트",
                   near_misses: list[Any] | None = None,
                   timings: list | None = None,
-                  usage: dict | None = None) -> str:
+                  usage: dict | None = None,
+                  model: str = "") -> str:
     stages = stages or []
     near_misses = near_misses or []
     timings = timings or []
@@ -206,6 +207,7 @@ def generate_html(candidates: list[Any], target: str,
 
     return _TEMPLATE.format(
         title=_esc(title), target=_esc(target), today=date.today().isoformat(),
+        model_html=(f' · 모델 <code>{_esc(model)}</code>' if model else ''),
         total=len(candidates), verified=verified,
         stages=stage_html, cards="".join(cards), near_misses=nm_html,
         stats=stats_html,
@@ -286,12 +288,12 @@ background:rgba(220,38,38,.05)}}
 padding-top:14px}}
 </style></head><body><div class="wrap">
 <h1>{title}</h1>
-<div class="sub">대상 <code>{target}</code> · 생성 {today}</div>
+<div class="sub">대상 <code>{target}</code> · 생성 {today}{model_html}</div>
 <div class="counts">
 <div class="pill"><b>{total}</b><br>탐지 후보</div>
 <div class="pill"><b>{verified}</b><br>검증 확정</div>
 </div>
-<h2 style="font-size:15px;color:var(--mut)">파이프라인</h2>
+<h2 style="font-size:15px;color:var(--mut)">파이프라인 · 오케스트레이티드 멀티에이전트</h2>
 <div class="flow">{stages}</div>
 {stats}
 <h2 style="font-size:15px;color:var(--mut)">발견 (확정 · 0 FP)</h2>

@@ -451,7 +451,7 @@ def main() -> None:
             report_advisor = LLMReportAdvisor(verbose=True)
         md = ReportGenerator(advisor=report_advisor).generate(
             rep.candidates, target=base, near_misses=report_near_misses,
-            timings=timings, usage=_Olc.usage())
+            timings=timings, usage=_Olc.usage(), model=args.model)
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(md, encoding="utf-8")
         print(f"    저장: {args.out} ({len(md)} bytes)")
@@ -462,7 +462,7 @@ def main() -> None:
         # lap 은 ~0s 라 무시 가능). 투명화: 시간 병목·토큰 비용을 리포트에서 바로 확인.
         htmlr = generate_html(rep.candidates, target=base, stages=stages,
                               near_misses=report_near_misses,
-                              timings=timings, usage=_Olc.usage())
+                              timings=timings, usage=_Olc.usage(), model=args.model)
         Path(args.html).write_text(htmlr, encoding="utf-8")
         print(f"    저장: {args.html} ({len(htmlr)} bytes)")
 
@@ -470,7 +470,7 @@ def main() -> None:
         export = build_run_export(
             rep.candidates, target=base, near_misses=report.near_misses,
             elapsed_s=sum(s for _n, s in timings), scans_run=getattr(report, "scans_run", 0),
-            stages=stages, timings=timings, mode="agent")
+            stages=stages, timings=timings, mode="agent", model=args.model)
         jp = write_run_export(args.json_out, export)
         print(f"    저장: {jp} (run-export, 확정 {export['summary']['confirmed']}건)")
 

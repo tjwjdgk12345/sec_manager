@@ -117,6 +117,7 @@ def build_run_export(
     stages: list[dict] | None = None,
     timings: list[tuple[str, float]] | None = None,
     mode: str = "deterministic",
+    model: str = "",
 ) -> dict[str, Any]:
     """triage 후보 + near-miss → 대쉬보드용 구조화 dict.
 
@@ -162,6 +163,8 @@ def build_run_export(
             "target": target,
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "mode": mode,
+            "model": model or None,
+            "pipeline": "orchestrated-multiagent",
             "elapsed_s": round(float(elapsed_s), 1),
             "scans_run": int(scans_run),
             "stages": stages,

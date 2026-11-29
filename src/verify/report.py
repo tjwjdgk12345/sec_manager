@@ -36,6 +36,7 @@ class ReportGenerator:
         near_misses: list[Any] | None = None,   # 게이트가 버린 미확정 반응(전건 노출)
         timings: list | None = None,             # [(단계명, 초)] — 실행 통계 표기용
         usage: dict | None = None,               # LLM 토큰 집계 {calls,prompt,completion,total}
+        model: str = "",                         # 사용 LLM 모델명(헤더 표기)
     ) -> str:
         extra_headers_by_url = extra_headers_by_url or {}
         near_misses = near_misses or []
@@ -57,6 +58,10 @@ class ReportGenerator:
         lines.append(f"- 생성일: {date.today().isoformat()}")
         if target:
             lines.append(f"- 대상: {target}")
+        if model:
+            lines.append(f"- 모델: {model}")
+        lines.append("- 파이프라인: 오케스트레이티드 멀티에이전트 "
+                     "(정찰 → 인증 → 멀티에이전트[라우팅·SQLi·XSS·IDOR·익스플로잇] → 트리아지 → 검증 → 리포트)")
         lines.append(f"- 탐지 후보: {len(candidates)}건 (검증 확정 {len(verified)}건)")
         total_s = sum(s for _n, s in timings)
         if total_s:
