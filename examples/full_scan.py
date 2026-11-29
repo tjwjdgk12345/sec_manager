@@ -13,9 +13,9 @@
 예:
   # 로컬 테스트 서버 (자체 포함)
   python examples/full_scan.py
-  # 실제 Juice Shop — IDOR 는 테스트 계정 2개 필요
+  # 실제 Juice Shop — IDOR 는 테스트 계정 2개(+선택 admin). 객체 경로는 recon 이 자동발견(--idor-paths 불필요).
   python examples/full_scan.py --url http://localhost:3000 --spa --headless \\
-      --accounts "<EMAIL1>:<PW1>,<EMAIL2>:<PW2>" --idor-paths "/rest/basket/{id}"
+      --login "<EMAIL1>:<PW1>,<EMAIL2>:<PW2>" --admin-account "admin@juice-sh.op:admin123"
 """
 
 from __future__ import annotations
@@ -97,11 +97,13 @@ def main() -> None:
                     help="적응형 크롤 예산 [기본 ON]: 고정 페이지수 대신, 새 주입면(엔드포인트/폼)이 "
                     "patience 회 정체되면 조기종료하고 상한까지 확장(메뉴 많은 MPA 커버리지↑, SPA 무영향). "
                     "--no-adaptive-pages 로 고정 예산")
-    ap.add_argument("--accounts", help="IDOR용 'e1:p1,e2:p2'")
+    ap.add_argument("--accounts", help="IDOR용 'e1:p1,e2:p2' — bearer 강제(프로브 생략·폼 폴백 없음) "
+                    "오버라이드. 일반적으론 --login(전송 자동감지) 권장.")
     ap.add_argument("--admin-account", dest="admin_account",
                     help="수직 IDOR(권한상승)용 관리자 계정 'email:pass' — 권한 전용 리소스 발견 오라클")
-    ap.add_argument("--idor-paths", help="IDOR 검사할 객체 엔드포인트 템플릿(쉼표구분), "
-                    "예: '/rest/basket/{id}'. recon 이 못 찾은 것을 보강")
+    ap.add_argument("--idor-paths", help="(선택) IDOR 객체 엔드포인트 템플릿(쉼표구분) 강제 추가, "
+                    "예: '/rest/basket/{id}'. recon(JS정적분석+관측)이 자동발견하므로 보통 불필요 — "
+                    "특정 엔드포인트를 반드시 검사하도록 못 박는 보증용")
     ap.add_argument("--login-path", default="/rest/user/login", help="로그인 엔드포인트")
     ap.add_argument("--crawl-login", help="로그인-게이트 앱 인증 크롤용 폼로그인 'LOGINURL,USER,PASS' "
                     "(bWAPP 류 세션쿠키 MPA — 범용 셀렉터로 자동 로그인 후 보호 페이지까지 크롤)")

@@ -81,16 +81,15 @@ ollama pull qwen2.5:7b      # 도구 호출(tool calling) 지원 모델
 # 로컬 테스트 서버 (자체 포함) — 멀티에이전트 + scaffold 판정 + 완성형 익스플로잇
 .venv\Scripts\python examples\full_scan.py
 
-# 실제 OWASP Juice Shop — IDOR 는 테스트 계정 2개(+선택 admin) 필요
+# 실제 OWASP Juice Shop — IDOR 는 테스트 계정 2개(+선택 admin). 객체 경로는 recon 이 자동발견.
 .venv\Scripts\python examples\full_scan.py --url http://localhost:3000 --spa --headless ^
-    --accounts "<EMAIL1>:<PW1>,<EMAIL2>:<PW2>" ^
-    --admin-account "admin@juice-sh.op:admin123" ^
-    --idor-paths "/rest/basket/{id}"
+    --login "<EMAIL1>:<PW1>,<EMAIL2>:<PW2>" ^
+    --admin-account "admin@juice-sh.op:admin123"
 ```
 주요 플래그:
 - `--url`/`--spa`(해시 라우팅, 미지정 시 자동감지)/`--headless`
-- `--accounts "e1:p1,e2:p2"`(IDOR 교차접근 2계정) · `--admin-account "e:p"`(수직 IDOR·권한상승 오라클) ·
-  `--idor-paths "/rest/basket/{id}"`(recon 이 못 찾은 객체 엔드포인트 보강) · `--login`(로그인 자동감지)
+- `--login "e1:p1,e2:p2"`(로그인 자동감지 — 전송방식·URL 발견, IDOR 2계정 세팅; **권장 기본**) · `--admin-account "e:p"`(수직 IDOR·권한상승 오라클) ·
+  `--accounts "e1:p1,e2:p2"`(bearer 강제·폼 폴백 없는 오버라이드) · `--idor-paths "/rest/basket/{id}"`(선택 — recon 이 자동발견, 특정 엔드포인트 보증용)
 - `--exploit`(완성형 UNION 익스플로잇 실측 부착, 기본 ON) · `--exercise-forms`(능동 크롤, 기본 ON)
 - `--llm-crawl`/`--llm-surface`/`--llm-nav`/`--llm-report`/`--llm-triage`(LLM 조언층, 전부 기본 ON) ·
   `--poc-llm-only`(기본 ON) · `--max-targets N`(전문가별 예산, 기본 12) · `--model`(기본 qwen2.5:7b)
