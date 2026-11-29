@@ -248,6 +248,9 @@
   .run-item{flex-wrap:wrap}
   .run-item .rtg{flex-basis:100%;width:100%;color:var(--faint);font-size:11px;font-family:var(--mono);margin-top:3px}
   .runs{max-height:calc(100vh - 320px);overflow-y:auto;padding-right:4px}
+  .viewer-bar{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+  .viewer-title{font-family:var(--mono);font-size:13px;color:var(--muted);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #viewerFrame{width:100%;height:calc(100vh - 118px);min-height:420px;border:1px solid var(--border);border-radius:10px;background:#fff;display:block}
   @media(max-width:860px){.sidebar{width:320px}.kpis{grid-template-columns:repeat(2,1fr)}.cols{grid-template-columns:1fr}.f-loc{display:none}}
 </style>
 </head>
@@ -351,6 +354,16 @@
 
       <!-- results -->
       <div class="panel" id="pResult"></div>
+
+      <!-- report viewer (앱 창 안에서 리포트 HTML 표시) -->
+      <div class="panel" id="pViewer">
+        <div class="viewer-bar">
+          <button class="ghost" id="viewerBack" type="button">← 뒤로</button>
+          <span class="viewer-title" id="viewerTitle">리포트</span>
+          <a class="ghost" id="viewerExt" href="#" target="_blank" title="기본 브라우저에서 열기">↗ 브라우저</a>
+        </div>
+        <iframe id="viewerFrame" title="리포트"></iframe>
+      </div>
     </section>
   </div>
 
@@ -382,7 +395,23 @@ PRESETS.forEach(p=>{const c=el("button","chip",p.n);c.onclick=()=>{
 
 /* status */
 function setStatus(txt,live){$("#statusTxt").textContent=txt;$("#statusDot").className="dot"+(live?" live":"");}
-function showPanel(id){["pIdle","pRun","pResult"].forEach(p=>$("#"+p).classList.toggle("show",p===id));}
+let _curPanel="pIdle", _scanState="idle", _hasResult=false;
+function showPanel(id){_curPanel=id;["pIdle","pRun","pResult","pViewer"].forEach(p=>$("#"+p).classList.toggle("show",p===id));}
+/* 상단 상태칩 클릭: 스캔 중 → 진행 화면, 완료 → 결과 (리포트 열람 중에도 복귀/확인) */
+$("#statusPill").style.cursor="pointer";
+$("#statusPill").title="스캔 중 → 진행 화면 · 완료 → 결과";
+$("#statusPill").onclick=()=>{ if(_scanState==="running")showPanel("pRun"); else if(_hasResult)showPanel("pResult"); };
+
+/* ── 앱 내 리포트 뷰어 (외부 브라우저 대신 iframe 으로) ── */
+let _viewerBack="pIdle";
+function openReport(url,title){
+  if(!url)return;
+  $("#viewerFrame").src=url;
+  $("#viewerTitle").textContent=title||"리포트";
+  $("#viewerExt").href=url;
+  showPanel("pViewer");
+}
+$("#viewerBack").onclick=()=>{ $("#viewerFrame").src="about:blank"; showPanel(_viewerBack); };
 
 /* stage rail */
 function renderStages(active){
@@ -414,7 +443,7 @@ function opts(){
 async function start(){
   const o=opts();
   $("#startBtn").style.display="none";$("#cancelBtn").style.display="block";
-  showPanel("pRun");$("#term").innerHTML="";renderStages(0);applyLogHidden();setStatus("스캔 중",true);
+  _scanState="running";_hasResult=false;showPanel("pRun");$("#term").innerHTML="";renderStages(0);applyLogHidden();setStatus("스캔 중",true);
   const r=await fetch("/api/scan",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)});
   const j=await r.json();RUN=j.run_id;since=0;
   clearInterval(timer);timer=setInterval(poll,1100);poll();
@@ -430,14 +459,18 @@ async function poll(){
   // stage from last [n/6]
   let act=0;const txt=term.textContent;const m=[...txt.matchAll(/\[(\d)\/6\]/g)];
   if(m.length)act=parseInt(m[m.length-1][1])-1;renderStages(act);
-  if(s.status!=="running"){
-    clearInterval(timer);$("#cancelBtn").style.display="none";$("#startBtn").style.display="block";
-    if((s.status==="done"||s.status==="canceled")&&s.result){
-      setStatus(s.status==="canceled"?"중단됨(부분)":"완료",false);renderResult(s.result,s.report_url);
-    }else if(s.status==="canceled"){setStatus("중단됨",false);showCanceled();}
-    else{setStatus("오류",false);}
-    loadRuns();
-  }
+  if(s.status==="running"){ setStatus("스캔 중 "+fmtDur(s.elapsed_s||0),true); return; }
+  // ── 종료 ── 리포트 열람 중(pRun 이 아님)이면 결과 화면으로 강제 전환하지 않는다.
+  clearInterval(timer);_scanState="done";$("#cancelBtn").style.display="none";$("#startBtn").style.display="block";
+  const onRun=_curPanel==="pRun";
+  if((s.status==="done"||s.status==="canceled")&&s.result){
+    renderResult(s.result,s.report_url);
+    const base=(s.status==="canceled"?"중단됨(부분)":"완료");
+    if(onRun){ setStatus(base,false); showPanel("pResult"); }
+    else { setStatus(base+" · 결과 보기",false); }   // 열람 유지 + 칩 클릭으로 결과
+  }else if(s.status==="canceled"){ setStatus("중단됨",false); if(onRun)showCanceled(); }
+  else{ setStatus("오류",false); }
+  loadRuns();
 }
 $("#startBtn").onclick=start;
 $("#cancelBtn").onclick=async()=>{if(RUN)await fetch("/api/cancel",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({run_id:RUN})});};
@@ -477,12 +510,12 @@ function renderResult(res,reportUrl){
 
   // findings
   const sh=el("div","sec-h");sh.innerHTML=`<h3>확정 취약점 <span style="color:var(--muted);font-weight:500">${F.length}</span></h3>`;
-  if(reportUrl){const a=el("a","ghost","↗ 전체 HTML 리포트");a.href=reportUrl;a.target="_blank";sh.appendChild(a);}
+  if(reportUrl){const a=el("button","ghost","↗ 전체 HTML 리포트");a.type="button";
+    a.onclick=()=>{_viewerBack="pResult";openReport(reportUrl,"전체 리포트");};sh.appendChild(a);}
   P.appendChild(sh);
   F.slice().sort((a,b)=>(b.priority||0)-(a.priority||0)).forEach(f=>P.appendChild(findingCard(f)));
   if(!F.length)P.appendChild(el("div","empty","확정된 취약점이 없습니다 (0 오탐 규율 — 신호 없으면 확정 안 함)."));
-
-  showPanel("pResult");
+  _hasResult=true;   // 결과 준비됨 — 패널 전환은 호출측(poll)이 결정
 }
 function barCard(title,data,colors,labels){
   const c=el("div","card");c.appendChild(el("h4",null,title));
@@ -546,7 +579,7 @@ function renderRuns(){
     it.innerHTML=`<span class="rt" title="${esc(r.name||'')}">${esc(r.name||r.run_id)}</span>`
       +`<span class="rc">${r.confirmed}건${types?" · "+esc(types):""}</span>`
       +`<span class="rtg">${esc(r.target||"")}${meta?"   ·   "+esc(meta):""}</span>`;
-    it.onclick=()=>window.open(r.report_url,"_blank");
+    it.onclick=()=>{_viewerBack="pIdle";openReport(r.report_url, r.name||r.target||"리포트");};
     box.appendChild(it);
   });
 }
