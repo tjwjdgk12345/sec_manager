@@ -443,6 +443,12 @@ def main() -> None:
 
         # 6) 리포트(Markdown + HTML + run-export) — MD/HTML 를 한 단계로 통합
         _hr("[6/6] 리포트 (Markdown + HTML)")
+        # 트리아지 칩([4/6] 에서 수행·[6/6]서 stages 에 담아 순서상 멀티에이전트→트리아지→검증 유지).
+        _worth = sum(1 for nm in report_near_misses
+                     if (nm.evidence.detail or {}).get("triage", {}).get("worth_review"))
+        stages.append({"name": "트리아지",
+                       "detail": (f"near-miss {len(report_near_misses)}건 · 검토권장 {_worth}건"
+                                  if report_near_misses else "검토 대상 없음")})
         stages.append({"name": "검증", "detail": f"확정 {sum(1 for c in rep.candidates if c.finding.verified)}"})
         stages.append({"name": "리포트", "detail": "MD + HTML"})
         report_advisor = None
