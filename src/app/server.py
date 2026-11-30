@@ -41,7 +41,8 @@ FULL_SCAN = ROOT / "examples" / "full_scan.py"
 # 값 플래그(빈 값이면 생략). UI key → full_scan 플래그.
 _VALUE_FLAGS = {
     "url": "--url",
-    "accounts": "--accounts",
+    # 계정은 GUI 에서 --login 단일 필드로 통합(전송방식 자동감지) → accounts 매핑 제거.
+    # --accounts(폼 폴백 없는 bearer 강제)는 엔진에 오버라이드로 잔존하나 GUI 는 쓰지 않음.
     "admin_account": "--admin-account",
     "idor_paths": "--idor-paths",
     "login": "--login",

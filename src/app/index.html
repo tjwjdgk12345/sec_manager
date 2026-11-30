@@ -95,6 +95,21 @@
   .chip:hover{border-color:var(--accent);color:var(--text)}
   .chip.on{background:var(--accent-weak);border-color:var(--accent);color:var(--accent)}
 
+  /* ── demo mode ── */
+  .demo-group{
+    border:1px solid var(--accent);border-radius:var(--radius-sm);
+    background:linear-gradient(135deg,var(--accent-weak),transparent);
+    padding:9px 12px;margin-bottom:20px;
+  }
+  .demo-group .sw{padding:3px 0}
+  .demo-group .sw .t{font-weight:700;font-size:13.5px}
+  .demo-note{
+    font-size:11.5px;color:var(--muted);line-height:1.6;margin-top:9px;
+    padding:8px 10px;border-left:2px solid var(--accent);background:var(--surface);border-radius:6px;
+  }
+  .demo-note b{color:var(--accent);font-weight:700}
+  body.demo-on .cta{box-shadow:0 0 0 2px var(--accent),0 10px 24px -10px var(--accent)}
+
   /* toggle switch */
   .sw{display:flex;align-items:center;justify-content:space-between;padding:7px 0;gap:10px}
   .sw .t{font-size:13px;color:var(--text);font-weight:500}
@@ -268,50 +283,44 @@
   <div class="main">
     <!-- ── config sidebar ── -->
     <aside class="sidebar">
+      <div class="group demo-group" id="demoGroup">
+        <div class="sw demo-sw">
+          <span class="t">🎬 데모 모드<small>주스숍 · qwen · 계정 자동 설정</small></span>
+          <label class="toggle"><input type="checkbox" id="demoMode"><span class="track"></span></label>
+        </div>
+        <div class="demo-note" id="demoNote" style="display:none">
+          <b>주스숍</b>(localhost:3001) · 모델 <b>qwen2.5:7b</b> · 공격자/피해자 <b>2계정</b> + <b>관리자</b> 자동 설정됨(IDOR 객체 경로는 자동발견). <b>스캔 시작</b>만 누르면 됩니다.
+        </div>
+      </div>
+
       <div class="group">
         <div class="group-title">대상</div>
         <div class="presets" id="presets"></div>
         <label class="fld">
           <span class="lab">타깃 URL</span>
-          <input type="text" id="url" placeholder="http://localhost:3000  (비우면 내장 테스트 서버)">
-        </label>
-        <label class="fld">
-          <span class="lab">SPA 해시 라우팅</span>
-          <select id="spa"><option value="auto">자동 감지</option><option value="on">강제 ON</option><option value="off">강제 OFF</option></select>
+          <input type="text" id="url" placeholder="http://localhost:3001  (비우면 내장 테스트 서버)">
         </label>
       </div>
 
       <div class="group">
         <div class="group-title">인증 · 계정</div>
         <label class="fld">
-          <span class="lab">IDOR 계정 — JSON/bearer 강제 (공격자:pw, 피해자:pw)</span>
-          <input type="text" id="accounts" placeholder="id1@x.com:pw1,id2@x.com:pw2">
+          <span class="lab">계정 (공격자:pw, 피해자:pw) — 전송방식·로그인 자동감지 · 다계정 = 수평 IDOR</span>
+          <input type="text" id="login" placeholder="id1@x.com:pw1,id2@x.com:pw2  (단일 계정도 가능)">
         </label>
         <label class="fld">
-          <span class="lab">관리자 계정 (수직 IDOR · 폼/bearer 자동)</span>
+          <span class="lab">관리자 계정 (수직 IDOR · 전송방식 자동)</span>
           <input type="text" id="admin_account" placeholder="admin@x.com:pw">
-        </label>
-        <label class="fld">
-          <span class="lab">자동감지 로그인 (폼/bearer 자동 · 다계정 = 수평 IDOR)</span>
-          <input type="text" id="login" placeholder="공격자:pw,피해자:pw  (단일 계정도 가능)">
-        </label>
-        <label class="fld">
-          <span class="lab">IDOR 객체 경로 (쉼표구분)</span>
-          <input type="text" id="idor_paths" placeholder="/rest/basket/{id},/api/Users/{id}">
         </label>
       </div>
 
       <div class="group">
         <div class="group-title">옵션</div>
         <div class="sw"><span class="t">헤드리스 브라우저<small>창 없이 백그라운드</small></span><label class="toggle"><input type="checkbox" id="headless" checked><span class="track"></span></label></div>
-        <div class="sw"><span class="t">능동 크롤(폼 제출)<small>숨은 POST API 발견</small></span><label class="toggle"><input type="checkbox" id="exercise_forms" checked><span class="track"></span></label></div>
-        <div class="sw"><span class="t">완성형 익스플로잇<small>UNION 추출/인증우회</small></span><label class="toggle"><input type="checkbox" id="exploit" checked><span class="track"></span></label></div>
-        <div class="sw"><span class="t">LLM 조언층<small>표면·내비·리포트·트리아지</small></span><label class="toggle"><input type="checkbox" id="llm_layers" checked><span class="track"></span></label></div>
 
         <details class="adv">
           <summary>고급 설정</summary>
           <div class="adv-body">
-            <div class="sw"><span class="t">PoC LLM 전용<small>결정론 바닥 끔</small></span><label class="toggle"><input type="checkbox" id="poc_llm_only" checked><span class="track"></span></label></div>
             <div class="sw"><span class="t">원격 쓰기 허용<small>비로컬 상태변경(주의)</small></span><label class="toggle"><input type="checkbox" id="allow_remote_writes"><span class="track"></span></label></div>
             <div class="row2" style="margin-top:10px">
               <label class="fld"><span class="lab">전문가 예산</span><input type="number" id="max_targets" value="12" min="1"></label>
@@ -372,14 +381,18 @@ const $ = s => document.querySelector(s);
 const el = (t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e;};
 const STAGES = ["정찰","인증","멀티에이전트","트리아지","검증","리포트"];
 const PRESETS = [
-  {n:"Juice Shop", url:"http://localhost:3000", set:{spa:"on", accounts:"id1@gmail.com:ididid1,id2@gmail.com:ididid2", admin_account:"admin@juice-sh.op:admin123", idor_paths:"/rest/basket/{id},/api/Users/{id},/api/BasketItems/{id}"}},
-  {n:"bWAPP", url:"http://localhost:8888", set:{spa:"off", login:"bee:bug", accounts:"", admin_account:"", idor_paths:""}},
-  {n:"Mutillidae", url:"http://localhost:8080", set:{spa:"off", login:"john:monkey,jeremy:password", accounts:"", admin_account:"admin:adminpass", idor_paths:""}},
-  {n:"DVWA", url:"http://localhost:8081", set:{spa:"off", login:"gordonb:abc123,pablo:letmein", accounts:"", admin_account:"admin:password", idor_paths:""}},
-  {n:"로컬 테스트", url:"", set:{spa:"auto", accounts:"", admin_account:"", login:"", idor_paths:""}},
+  {n:"Juice Shop", url:"http://localhost:3001", set:{login:"id1@gmail.com:ididid1,id2@gmail.com:ididid2", admin_account:"admin@juice-sh.op:admin123"}},
+  {n:"bWAPP", url:"http://localhost:8888", set:{login:"bee:bug", admin_account:""}},
+  {n:"Mutillidae", url:"http://localhost:8080", set:{login:"john:monkey,jeremy:password", admin_account:"admin:adminpass"}},
+  {n:"DVWA", url:"http://localhost:8081", set:{login:"gordonb:abc123,pablo:letmein", admin_account:"admin:password"}},
+  {n:"로컬 테스트", url:"", set:{admin_account:"", login:""}},
 ];
-const VKEYS=["url","accounts","admin_account","login","idor_paths","seed_urls","model","max_pages","max_targets","max_depth"];
-const BKEYS=["headless","exercise_forms","exploit","llm_layers","poc_llm_only","allow_remote_writes"];
+// SPA 해시 라우팅은 엔진 자동감지(--spa default=None)에 위임 — UI 선택 제거.
+// 완성형 익스플로잇·LLM 조언층·PoC-LLM 전용·능동 크롤은 항상 ON(build_argv 기본 True) — UI 토글 제거.
+// IDOR 객체 경로는 recon 자동발견(path_id JS 정적분석)이 커버 — UI 입력 제거(--idor-paths 플래그는 선택 잔존).
+// 계정은 --login 하나로 통합(전송방식 bearer/폼 자동감지) — --accounts(bearer 강제)는 엔진에 오버라이드로 잔존.
+const VKEYS=["url","admin_account","login","seed_urls","model","max_pages","max_targets","max_depth"];
+const BKEYS=["headless","allow_remote_writes"];
 
 /* theme */
 (function(){try{const t=localStorage.getItem("wva-theme");if(t)document.documentElement.dataset.theme=t;}catch(e){}})();
@@ -391,7 +404,29 @@ PRESETS.forEach(p=>{const c=el("button","chip",p.n);c.onclick=()=>{
   $("#url").value=p.url;
   for(const k in p.set){const n=$("#"+k);if(n)n.value=p.set[k];}
   [...pw.children].forEach(x=>x.classList.remove("on"));c.classList.add("on");
+  setDemo(false);           // 프리셋 수동 선택 → 데모 모드 표시 해제(필드는 유지)
 };pw.appendChild(c);});
+
+/* ── 데모 모드: 주스숍 + qwen 원클릭 구성 (2계정·관리자·IDOR 경로 자동 주입) ── */
+const DEMO={
+  url:"http://localhost:3001",
+  login:"id1@gmail.com:ididid1,id2@gmail.com:ididid2",
+  admin_account:"admin@juice-sh.op:admin123",
+  seed_urls:"", model:"qwen2.5:7b",
+  bool:{headless:true,allow_remote_writes:false},
+};
+function applyDemo(){
+  for(const k of ["url","admin_account","login","seed_urls","model"])$("#"+k).value=DEMO[k];
+  for(const k in DEMO.bool)$("#"+k).checked=DEMO.bool[k];
+  [...pw.children].forEach((x,i)=>x.classList.toggle("on",i===0));  // 주스숍 칩 강조
+  const adv=$("details.adv");if(adv)adv.open=true;                   // 모델(qwen) 보이게 고급 펼침
+}
+function setDemo(on){
+  if($("#demoMode").checked!==on)$("#demoMode").checked=on;
+  document.body.classList.toggle("demo-on",on);
+  $("#demoNote").style.display=on?"block":"none";
+}
+$("#demoMode").onchange=e=>{ const on=e.target.checked; setDemo(on); if(on)applyDemo(); };
 
 /* status */
 function setStatus(txt,live){$("#statusTxt").textContent=txt;$("#statusDot").className="dot"+(live?" live":"");}
@@ -437,7 +472,8 @@ function opts(){
   const o={};
   VKEYS.forEach(k=>o[k]=$("#"+k).value.trim());
   BKEYS.forEach(k=>o[k]=$("#"+k).checked);
-  o.spa=$("#spa").value;
+  // spa 는 UI 에서 제거 → 생략 시 build_argv 가 "auto"(엔진 자동감지)로 처리.
+  // exploit·llm_layers·poc_llm_only 도 생략 → build_argv 기본 True(항상 ON).
   return o;
 }
 async function start(){
