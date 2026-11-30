@@ -65,7 +65,7 @@ def main() -> None:
     ap.add_argument("--llm-report", action=_OnOff, default=True,
                     help="LLM 리포트 자문(확정 finding 위 문맥 수정가이드·근본원인 그룹핑) [기본 ON]")
     ap.add_argument("--llm-triage", action=_OnOff, default=True,
-                    help="LLM FN 트리아지(near-miss → '검토 필요' 승격; 확정은 결정론 전용, 0 FP) [기본 ON]")
+                    help="LLM FN 트리아지(near-miss → '검토 필요' 승격; 확정은 scaffold N=3+수치 백스톱, 0 FP) [기본 ON]")
     ap.add_argument("--poc-llm-only", action=_OnOff, default=True,
                     help="PoC 생성 시 결정론 고정 스타일을 끄고 LLM 이 제안한 컨텍스트만 사용"
                     "(확정은 센티넬 오라클 0 FP 유지) [기본 ON — --no-poc-llm-only 로 결정론 바닥 복구]. "

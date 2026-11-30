@@ -198,8 +198,8 @@ def generate_html(candidates: list[Any], target: str,
             nm_html = (
                 f'<h2 style="font-size:15px;color:var(--mut)">검토 필요 '
                 f'(LLM 트리아지 {len(shown)}건 · 미확정)</h2>'
-                '<div class="nm-note">⚠️ 확정 취약점이 아님. 게이트(0 FP)가 확정 못한 반응 중 '
-                'LLM 트리아지(다수결)가 검토 가치 있다 본 것. 사람이 직접 검증 대상.'
+                '<div class="nm-note">⚠️ 확정 취약점이 아님. 확정 판정(증거카드+N=3 다수결+수치 백스톱, '
+                '0 FP)이 확정하지 못한 반응 중 LLM 트리아지(다수결)가 검토 가치 있다 본 것. 사람이 직접 검증 대상.'
                 f'{drop_note}</div>'
                 '<table class="nm-tbl"><thead><tr><th>#</th><th>투표</th>'
                 '<th>추정</th><th>위치</th><th>반응</th><th>사유</th></tr></thead>'
