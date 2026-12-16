@@ -25,7 +25,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 class BrowserSession:
     def __init__(
         self,
-        headless: bool = False,
+        headless: bool = True,
         window_size: tuple[int, int] = (1280, 900),
         page_load_timeout: int = 30,
         enable_cdp_logging: bool = True,
@@ -33,9 +33,20 @@ class BrowserSession:
         options = Options()
         if headless:
             options.add_argument("--headless=new")
+            # 일부 Chrome/driver 조합에서 --headless=new 가 순간적으로 창을 띄우는 버그가 있다.
+            # 창이 생기더라도 화면 밖(off-screen)에 두고 GPU 를 끄면 사용자에게 보이지 않는다
+            # (크롤/렌더 동작은 불변 — 순전히 '창이 안 뜨게' 하는 방어막).
+            options.add_argument("--window-position=-32000,-32000")
+            options.add_argument("--disable-gpu")
         options.add_argument(f"--window-size={window_size[0]},{window_size[1]}")
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
+        # Chrome 159(2026-12 자동업데이트)부터 --headless=new 에서도 로그인 폼 상호작용 시
+        # 네이티브 Windows 패스키(WebAuthn/WinHello) 피커가 데스크톱에 뜬다. 이 OS 모달은
+        # 브라우저 밖이라 unhandledPromptBehavior 로 못 막고, ① 사용자를 방해하며 ② 페이지 JS 를
+        # 블로킹해 오라클 관측을 막는다(alert 문제와 동형). 네이티브 WinHello 경로를 끈다
+        # (버전에 따라 무시될 수 있어 아래 가상 인증기로 이중 방어).
+        options.add_argument("--disable-features=WebAuthenticationUseNativeWinApi")
         # 예기치 않은 JS 다이얼로그(alert/confirm/prompt)는 자동 해제 — 타깃 페이지에 기존
         # alert 기반 XSS 가 저장돼 있으면 다이얼로그가 자동화를 통째로 막아(UnexpectedAlert)
         # 이후 오라클 관측이 전부 실패한다. 우리 프로브는 window 마커(다이얼로그 안 씀)라
@@ -50,6 +61,17 @@ class BrowserSession:
             )
 
         self.driver = webdriver.Chrome(options=options)
+        # 빈 가상 인증기를 붙이면 Chrome 이 WebAuthn 요청(조건부 UI 포함)을 소프트웨어 인증기로
+        # 라우팅해 네이티브 OS 패스키 다이얼로그를 띄우지 않는다. 등록된 자격증명이 없어 get() 은
+        # UI 없이 실패하고, 이는 취약점 스캐닝에 무해하다. best-effort — 실패해도 스캔을 막지 않는다.
+        try:
+            from selenium.webdriver.common.virtual_authenticator import (
+                VirtualAuthenticatorOptions,
+            )
+
+            self.driver.add_virtual_authenticator(VirtualAuthenticatorOptions())
+        except Exception:
+            pass
         self.driver.set_page_load_timeout(page_load_timeout)
 
     # --- 기본 탐색 ---------------------------------------------------------

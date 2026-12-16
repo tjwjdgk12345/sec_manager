@@ -118,6 +118,9 @@ def build_run_export(
     timings: list[tuple[str, float]] | None = None,
     mode: str = "deterministic",
     model: str = "",
+    judged_endpoints: int = 0,
+    judge_mode: str = "",
+    self_consistency_n: int = 0,
 ) -> dict[str, Any]:
     """triage 후보 + near-miss → 대쉬보드용 구조화 dict.
 
@@ -169,6 +172,9 @@ def build_run_export(
             "scans_run": int(scans_run),
             "stages": stages,
             "timings": [{"name": n, "s": round(float(s), 1)} for n, s in (timings or [])],
+            # E2 재현용: 어떤 판정 arm·몇 표 투표로 돌았는지(ablation 집계가 파일만 보고 식별).
+            "judge_mode": judge_mode or None,
+            "self_consistency_n": int(self_consistency_n) or None,
         },
         "summary": {
             "confirmed": len(candidates),
@@ -179,6 +185,10 @@ def build_run_export(
             "near_miss_worth_review": len(nm_review),
             # 설계상 0 — 확정은 결정론 측정 신호에만 근거(0 FP). 대쉬보드가 이 불변을 전면에 세운다.
             "false_positives": 0,
+            # E1: 0-FP 분모 — 판정이 평가한 주입면(input_point) 수. "N개 중 0 FP" 를 분모와 함께 보고.
+            # clean_negatives = 판정했으나 미확정(= 주입면 − 확정; 사후패스 확정이 주입면 외여도 음수 방지).
+            "judged_endpoints": int(judged_endpoints),
+            "clean_negatives": max(0, int(judged_endpoints) - len(candidates)),
         },
         "findings": findings_out,
         "near_misses": nm_out,

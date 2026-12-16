@@ -164,11 +164,19 @@ def _build_tasks(profile: Any, base_url: str, auth: list, bb: Blackboard,
     sqli_q = MA._dedup_by_endpoint(sqli_q, route_param)
     xss_q = MA._dedup_by_endpoint(xss_q, route_param)
 
+    def _ev(ip: Any, t: Any) -> dict:
+        # evidence prior/bandit 셀 산정용 recon 무비용 구조증거(추가 요청 0).
+        return {"vuln_hint": list(getattr(ip, "vuln_hint", []) or []),
+                "input_type": getattr(ip, "input_type", "") or "",
+                "channel": getattr(t, "kind", "") or ""}
+
     for pr, _ip, t in sqli_q:
         bb.add_plan_task(Task(vuln="sqli", url=t.url, param=t.param,
-                              method=getattr(t, "method", "GET"), priority=pr, payload=t))
+                              method=getattr(t, "method", "GET"), priority=pr,
+                              payload=t, evidence=_ev(_ip, t)))
     for pr, _ip, t in xss_q:
-        bb.add_plan_task(Task(vuln="xss", url=t.url, param=t.param, priority=pr, payload=t))
+        bb.add_plan_task(Task(vuln="xss", url=t.url, param=t.param, priority=pr,
+                              payload=t, evidence=_ev(_ip, t)))
 
     # IDOR: path_id 엔드포인트 × 2계정 (baseline 과 동일 타게팅)
     if len(auth) >= 2:
@@ -417,6 +425,7 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
                           scaffold_only: bool = True,
                           atom_gate: bool = False,
                           llm_probe: bool = False,
+                          agent_confirm: bool = False,
                           admin: Any = None,
                           allow_writes: bool = True,
                           orch_steps: int | None = None) -> list[Finding]:
@@ -427,7 +436,8 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
     plan 과제는 미처리로 남기고 그 수를 측정값으로 보고한다(LLM 조율 실력을 정직하게 잰다).
     """
     auth = auth or []
-    MA.set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate, llm_probe)
+    MA.set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate, llm_probe,
+                      agent_confirm)
     MA._NEAR_MISSES = []                           # near-miss 티어 리셋(get_last_near_misses 로 회수)
 
     bb = Blackboard()
@@ -471,9 +481,21 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
     # 수가 바운드하고 budget_s 는 넉넉(기본 per-dig*전과제커버*여유), env WVA_ORCH_BUDGET_S 로 하드실링.
     _fuse_default = max(1800, n_plan * MA._LLM_PROBE_TIME_S * 4)   # 넉넉 — 디스패치 수가 먼저 바운드
     budget_s = int(os.environ.get("WVA_ORCH_BUDGET_S", str(_fuse_default)))
+    _prioritize = os.environ.get("WVA_ORCH_PRIORITIZE", "1") != "0"
+    _prior_mode = os.environ.get("WVA_ORCH_PRIOR", "lexical").lower()
+    _bandit = _prioritize and os.environ.get("WVA_ORCH_BANDIT", "0") != "0"
     if verbose:
         print(f"    [오케스트레이터] 유계 히스토리 모드 · num_ctx={orch_ctx} · max_steps={max_steps} "
               f"· 무진전상한={max_noprog} · 안전퓨즈={budget_s}s (주제한=디스패치수, 시간은 퓨즈만)")
+        if not _prioritize:
+            _desc = "OFF — id 사전식(baseline ≈ 무작위)"
+        else:
+            _p = {"lexical": "lexical(라우트·param·채널 사전)",
+                  "evidence": "evidence(recon 무비용 구조증거)"}.get(_prior_mode, _prior_mode)
+            _desc = (f"ON · prior={_p}"
+                     + (f" · bandit=Thompson(cell=vuln×채널×param, 온라인 확정/미확정 갱신)"
+                        if _bandit else " · bandit=OFF(정적)"))
+        print(f"    [우선순위화] {_desc} · recall@budget 최적화 (순서만; 판정·완결성 불변)")
 
     start = time.monotonic()
     last_outcome = "아직 없음"
@@ -488,10 +510,12 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
         if no_progress >= max_noprog:
             orch_end = f"무진전 {no_progress}연속 — 정직 포기(7b 조율실패)"; break
         # 유계 컨텍스트: 히스토리 없이 '현재 상태'만 담은 단일 user 메시지로 재프롬프트
+        _hint = ("목록은 **가능성(juiciness) 높은 순**으로 정렬돼 있으니 되도록 위쪽부터 골라라. "
+                 if _prioritize else "")
         user = (f"현재 상태:\n{bb.render_state()}\n\n직전 결과: {last_outcome}\n\n"
                 f"대기 중인 계획 과제 {len(remaining)}개가 남아 **아직 끝나지 않았다**. 위 대기 목록에서 "
                 f"다음 과제 하나의 **핸들**(예: t7)을 그대로 골라 지금 dispatch 를 호출하라(sqli·xss·idor 고르게). "
-                f"대기가 0 이 되면 그때만 finish.")
+                f"{_hint}대기가 0 이 되면 그때만 finish.")
         messages = [{"role": "system", "content": _ORCH_SYS},
                     {"role": "user", "content": user}]
         try:

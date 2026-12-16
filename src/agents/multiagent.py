@@ -661,6 +661,13 @@ import os as _os  # 실험용 per-dig 예산 오버라이드(빠른 A/B 용, 기
 _LLM_PROBE_STEPS = int(_os.environ.get("WVA_PROBE_STEPS", "16"))   # LLM 적응 프로빙 최대 스텝
 _LLM_PROBE_TIME_S = int(_os.environ.get("WVA_PROBE_TIME_S", "600"))  # 엔드포인트당 탐색 시간상한
 
+# A(사용자결정 2026-12-15): 에이전트-확정 모드. _dig_expert 루프에 결정론 confirm 툴을 노출해
+# 전문가 LLM 이 probe→confirm(ground-truth)→(미확정이면 각도 바꿔 더 프로브)→done 으로 '툴을
+# 호출해' 판정을 운전한다. confirm = _judge_verdict(현재 sink): SQLi/XSS=선구제+N=3 투표+후필터,
+# IDOR=오라클(가드)+음성 longtail 투표. 최종 emit 게이트도 동일 _judge_verdict 라 0-FP 불변.
+# _LLM_PROBE 프로빙(idor seed=True·sqli/xss seed=False) 위에 confirm 툴만 얹는다. 기본 False(현행 불변).
+_AGENT_CONFIRM = False
+
 # near-miss(의심) 티어: 코드가 '확정'은 못 했으나 신호는 있던 입력점을 모은다(확정=findings 와 격리).
 # 0-FP 는 findings 쪽이 결정론 전용이라 보존하고, 여기에 '검토 필요'를 쌓아 FN 을 침묵 대신 가시화.
 # IDOR 은 atom 이 확정 못 한 교차접근 후보를 LLM 이 '한 번 판단'(의심만, 확정 아님)해 여기로 올린다.
@@ -674,14 +681,26 @@ def get_last_near_misses() -> list:
 
 def set_judge_mode(mode: str, judge_positives: bool = False,
                    scaffold_only: bool = False, atom_gate: bool = False,
-                   llm_probe: bool = False) -> None:
+                   llm_probe: bool = False, agent_confirm: bool = False) -> None:
     """판정층 arm 설정(연구 토글). run_multiagent_scan 가 스캔 시작 시 호출."""
-    global _JUDGE_MODE, _JUDGE_POSITIVES, _SCAFFOLD_ONLY, _ATOM_GATE, _LLM_PROBE
+    global _JUDGE_MODE, _JUDGE_POSITIVES, _SCAFFOLD_ONLY, _ATOM_GATE, _LLM_PROBE, _AGENT_CONFIRM
     _JUDGE_MODE = (mode or "llm_scaffold").strip()
     _JUDGE_POSITIVES = bool(judge_positives)
     _SCAFFOLD_ONLY = bool(scaffold_only)
     _ATOM_GATE = bool(atom_gate)
     _LLM_PROBE = bool(llm_probe)
+    _AGENT_CONFIRM = bool(agent_confirm)
+    _FLOW_CONFIRM["calls"] = 0                    # step-2: 흐름 verdict 게이트 회계 스캔마다 리셋
+
+
+def set_self_consistency_n(n: int | None) -> None:
+    """자기일관성 투표 샘플 수 N 설정(ablation E2/재현용). None·비정상이면 기존값 유지.
+
+    모듈 전역이라 비(非)orchestrated·orchestrated 양 경로의 판정(_llm_vote)이 동일하게 읽는다.
+    run_multiagent_scan 이 스캔 시작 시(orchestrated 위임 전에) 호출 → 두 경로 모두 적용."""
+    global _SELF_CONSISTENCY_N
+    if n is not None and int(n) >= 1:
+        _SELF_CONSISTENCY_N = int(n)
 
 
 def _llm_rejudge_positive(vuln: str, raw_reg: ToolRegistry, model: str, verbose: bool,
@@ -988,6 +1007,104 @@ def _reconfirm_boolean(raw_reg: ToolRegistry, verbose: bool) -> bool:
     return ok
 
 
+# 기본 OR-항진식 쌍(LLM 미사용/보강용). 참/거짓은 **동일 길이**(끝 1↔2)라 길이차=데이터차(반사 FP 차단).
+# AND 전용 원자(_atom_check boolean)가 못 뒤집는 **빈 기준**(예: [])을 OR 로 깨 블라인드 SQLi 를 건진다.
+_OR_PAIRS = [
+    ("string",         "1' OR '1'='1",      "1' OR '1'='2"),
+    ("string-comment", "1' OR '1'='1' -- ", "1' OR '1'='2' -- "),
+    ("numeric",        "1 OR 1=1",          "1 OR 1=2"),
+    ("paren-string",   "1') OR ('1'='1",    "1') OR ('1'='2"),
+]
+
+
+def _reconfirm_boolean_pair(raw_reg: ToolRegistry, true_p: str, false_p: str,
+                            verbose: bool, ctx: str = "") -> str:
+    """일반 boolean-쌍 오라클(AND·OR 양 체제·반사안전) — "수치비교는 코드" 원칙의 확장.
+
+    base/참/거짓을 직접 sql_probe 로 2회씩 재서, **참·거짓이 jitter 를 넘어 재현적으로 다르고**
+    + **참·거짓 중 정확히 하나만 기준과 같을 때**(XOR, 비대칭)만 확정. 비대칭이 핵심:
+      - AND 체제: 참(1=1)=no-op≈기준, 거짓(1=2)만 달라짐.
+      - OR  체제: 거짓(1=2)=no-op≈기준, 참(1=1)만 전체 반환(빈 기준 [] → 전체덤프).
+    반사(참·거짓 동일길이 → 차≈0)·양쪽 에러(둘 다 기준과 다름 → XOR 실패)는 기각 → 0-FP.
+    확정 시 reason, 아니면 ""(bound sql_probe 재호출, 쿠키 바인딩됨)."""
+    def ln(v: str):
+        try:
+            r = raw_reg.call("sql_probe", {"value": v})
+            if isinstance(r, dict) and "error" not in r:
+                return int(r.get("length", 0))
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+    b1, b2 = ln("1"), ln("1")
+    if not b1 or not b2:
+        return ""
+    base, jitter = b1, abs(b1 - b2)
+    t1, f1 = ln(true_p), ln(false_p)
+    t2, f2 = ln(true_p), ln(false_p)
+    if None in (t1, f1, t2, f2):
+        return ""
+    d1, d2 = abs(t1 - f1), abs(t2 - f2)
+    thr = max(80, jitter * 3)                       # 참거짓차가 변동폭을 크게 넘어야
+    tol = max(50, jitter * 2)                        # 기준과 '같음' 허용오차
+    diff_ok = min(d1, d2) > thr and abs(d1 - d2) <= max(60, jitter * 2)   # 재현적 차등
+    true_match = abs(t1 - base) <= tol and abs(t2 - base) <= tol
+    false_match = abs(f1 - base) <= tol and abs(f2 - base) <= tol
+    ok = diff_ok and (true_match != false_match)     # XOR: 정확히 하나만 기준과 같음(비대칭)
+    if verbose:
+        print(f"    [boolean-pair {'확정' if ok else '기각'}] {ctx} base={base} "
+              f"참={t1}/{t2} 거짓={f1}/{f2} jitter={jitter} "
+              f"(참≈기준={true_match} 거짓≈기준={false_match})")
+    if ok:
+        changer = "참(OR 항진식 류)" if false_match else "거짓"
+        return (f"boolean 참/거짓 차등 len {t1} vs {f1}(기준 {base}, {ctx}) — "
+                f"{changer} 조건만 결과 변화 → 조건이 쿼리 제어(블라인드 SQLi)")
+    return ""
+
+
+def _boolean_pair_rescue(raw_reg: ToolRegistry, model: str, verbose: bool,
+                         use_llm: bool = True) -> tuple[str, str]:
+    """탐지 구제 — 결정론 atom·컨텍스트깨짐이 음성인 **블라인드 boolean SQLi** 를 건진다.
+
+    LLM 이 기준 컨텍스트를 보고 참/거짓 쌍을 **제안**(recall, 모델 주도)하고, 코드 오라클
+    (_reconfirm_boolean_pair)이 **확정**(precision, 0-FP). AND 전용 원자가 못 뒤집는 빈-기준
+    OR-항진식(예: bWAPP sqli_10-2 — `[]` → `' OR '1'='1` 전체덤프)까지 커버. (signal, reason)|("","").
+    기본 OR-쌍을 먼저(싸고 결정론), 음성이면 LLM 제안으로 롱테일(비표준 컨텍스트) 확장."""
+    tried: set = set()
+
+    def _scan(pairs) -> tuple[str, str]:
+        for ctx, tp, fp in pairs:
+            if (tp, fp) in tried:
+                continue
+            tried.add((tp, fp))
+            reason = _reconfirm_boolean_pair(raw_reg, tp, fp, verbose, ctx)
+            if reason:
+                return "boolean-diff", reason
+        return "", ""
+
+    sig, reason = _scan(_OR_PAIRS)                    # ① 기본 OR-쌍(결정론 보강·오라클 완성)
+    if sig:
+        return sig, reason
+    if not use_llm:
+        return "", ""
+    try:                                             # ② LLM 제안(모델 주도, 롱테일)
+        from ..agent.poc_advisor import LLMPoCAdvisor
+        adv = LLMPoCAdvisor(model=model, verbose=verbose)
+        if not adv.available():
+            return "", ""
+        summary = ""
+        try:
+            r = raw_reg.call("sql_probe", {"value": "1"})
+            if isinstance(r, dict) and "error" not in r:
+                summary = (f"length={r.get('length')}, "
+                           f"excerpt={str(r.get('body_excerpt', ''))[:80]!r}")
+        except Exception:  # noqa: BLE001
+            pass
+        llm_pairs = adv.propose_boolean_probes(summary)
+    except Exception:  # noqa: BLE001
+        return "", ""
+    return _scan(llm_pairs)
+
+
 def _db_error_novel(sink: list) -> bool:
     """db_error 신규성 재확인 — 기준값(평범)엔 없던 오류가 특수문자 변형에서 **새로** 나타남.
 
@@ -1134,6 +1251,14 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                 return {"vulnerable": True, "signal": "quote-break",
                         "source": f"scaffold(context-break:{_ctx['breaker']})",
                         "reason": _ctx["reason"]}
+            # boolean-쌍 구제: AND 전용 원자·컨텍스트깨짐이 음성인 **블라인드 boolean SQLi** 를
+            # LLM 제안 프로브 + 코드 오라클로 건진다(0-FP). 빈 기준([]) OR-항진식 전체덤프
+            # (bWAPP sqli_10-2 류) — AND 는 빈 기준을 못 뒤집어 atom3 가 통째로 놓치던 공백.
+            _bsig, _breason = _boolean_pair_rescue(raw_reg, model, verbose)
+            if _bsig:
+                return {"vulnerable": True, "signal": _bsig,
+                        "source": "scaffold(boolean-pair:llm-proposed+oracle)",
+                        "reason": _breason}
         # 순수 scaffold(또는 atom 게이트 음성 longtail): 증거카드 + N=3 자기일관성 투표로 LLM 판정.
         card = _evidence_card(vuln, sink)
         v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
@@ -1233,19 +1358,49 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
         if sink:
             goal = goal + "\n\n[시드 관측 — 이 데이터로 판정하라]\n" + _seed_summary(sink)
 
-    @raw_reg.register(
-        name="conclude",
-        description="조사를 마치면 한 번 호출해 최종 판정을 남겨라(그 뒤 종료).",
-        parameters={"type": "object", "properties": {
-            "vulnerable": {"type": "boolean"},
-            "signal": {"type": "string", "enum": _ALLOWED_SIGNALS.get(vuln, [])},
-            "reason": {"type": "string"}},
-            "required": ["vulnerable"]},
-    )
-    def conclude(vulnerable: Any, signal: str = "", reason: str = "") -> dict:
-        verdict.update(called=True, vulnerable=bool(vulnerable),
-                       signal=str(signal or ""), reason=str(reason or ""))
-        return {"recorded": True}
+    # conclude: 비-agent 모드의 '자기선언'(llm_said; scaffold 에선 무시). agent-confirm 에선 등록 안 함
+    # — LLM 이 confirm(결정론 ground-truth)만으로 판정을 운전하게 한다.
+    if not _AGENT_CONFIRM:
+        @raw_reg.register(
+            name="conclude",
+            description="조사를 마치면 한 번 호출해 최종 판정을 남겨라(그 뒤 종료).",
+            parameters={"type": "object", "properties": {
+                "vulnerable": {"type": "boolean"},
+                "signal": {"type": "string", "enum": _ALLOWED_SIGNALS.get(vuln, [])},
+                "reason": {"type": "string"}},
+                "required": ["vulnerable"]},
+        )
+        def conclude(vulnerable: Any, signal: str = "", reason: str = "") -> dict:
+            verdict.update(called=True, vulnerable=bool(vulnerable),
+                           signal=str(signal or ""), reason=str(reason or ""))
+            return {"recorded": True}
+
+    confirm_state = {"calls": 0, "hit": None}
+    if _AGENT_CONFIRM:   # A: confirm = load-bearing. finding 은 LLM 이 confirm 을 호출해 vulnerable=true
+        #                    를 받았을 때만 확정(루프끝 무조건 판정 없음) → 'LLM 이 도구로 확정'을 실측.
+        @raw_reg.register(
+            name="confirm",
+            description=("지금까지 관측으로 결정론 확정 판정을 실행한다(오라클/증거카드 N=3 투표). "
+                         "{vulnerable, signal} 반환. vulnerable=false 면 다른 페이로드/각도로 더 "
+                         "프로브하고 다시 호출. 이 도구가 취약을 반환해야만 확정이다."),
+            parameters={"type": "object", "properties": {}},
+        )
+        def confirm() -> dict:
+            confirm_state["calls"] += 1
+            jv = _judge_verdict(vuln, sink, raw_reg, model, {}, verbose)
+            if jv.get("vulnerable") and confirm_state["hit"] is None:
+                confirm_state["hit"] = jv
+            if verbose:
+                print(f"      [confirm#{confirm_state['calls']}] "
+                      f"{'취약' if jv.get('vulnerable') else '아님'} ({jv.get('signal', '')})")
+            return {"vulnerable": bool(jv.get("vulnerable")),
+                    "signal": jv.get("signal", ""),
+                    "reason": (jv.get("reason") or "")[:160]}
+        prompt = prompt + (
+            "\n\n[확정 방식 — 중요] 너는 스스로 '취약'을 선언하지 않는다. 관측 도구로 증거를 모은 뒤 "
+            "**confirm** 도구를 호출해 결정론 판정을 받아라. confirm 이 vulnerable=false 면 다른 "
+            "페이로드/각도로 더 프로브하고 confirm 을 다시 호출하라. **confirm 이 vulnerable=true 를 "
+            "반환해야만 확정**이며 그러면 종료하라. 더 볼 게 없으면 그냥 종료하라(conclude 없음).")
 
     agent = Agent(OllamaClient(model=model), raw_reg, system_prompt=prompt,
                   max_steps=max_steps, time_limit_s=time_limit_s, verbose=False)
@@ -1254,13 +1409,27 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
     except Exception as exc:  # noqa: BLE001
         if verbose:
             print(f"    [{vuln} dig 중단] {str(exc)[:80]}")
-    # 판정층(arm): 기본 atom(결정론 치트·0FP 기준). 실험 arm 은 같은 sink 를 LLM 검증에 넘김
-    # (llm/llm_verify/llm_scaffold). set_judge_mode 로 전환. 7b conclude 는 llm_said 로 전달.
-    llm_said = {"vulnerable": verdict.get("vulnerable"), "signal": verdict.get("signal"),
-                "reason": verdict.get("reason")}
-    jv = _judge_verdict(vuln, sink, raw_reg, model, llm_said, verbose)
-    verdict.update(vulnerable=jv["vulnerable"], signal=jv["signal"],
-                   reason=jv["reason"], source=jv["source"])
+    if _AGENT_CONFIRM:
+        # 최종 판정 = LLM 이 confirm 으로 받은 결과(load-bearing). confirm 미호출·전부 음성이면 미확정
+        # (=finding 없음) → 'LLM 이 도구를 호출해 확정했는가'를 정직하게 측정한다.
+        hit = confirm_state["hit"]
+        if hit:
+            verdict.update(vulnerable=True, signal=hit.get("signal", ""),
+                           reason=hit.get("reason", ""),
+                           source="agent-confirm:" + (hit.get("source") or ""))
+        else:
+            verdict.update(vulnerable=False, signal="",
+                           reason=f"confirm {confirm_state['calls']}회 호출, 확정 신호 없음",
+                           source="agent-confirm(no-hit)")
+        verdict["confirm_calls"] = confirm_state["calls"]
+    else:
+        # 판정층(arm): 기본 atom(결정론 치트·0FP 기준). 실험 arm 은 같은 sink 를 LLM 검증에 넘김
+        # (llm/llm_verify/llm_scaffold). set_judge_mode 로 전환. 7b conclude 는 llm_said 로 전달.
+        llm_said = {"vulnerable": verdict.get("vulnerable"), "signal": verdict.get("signal"),
+                    "reason": verdict.get("reason")}
+        jv = _judge_verdict(vuln, sink, raw_reg, model, llm_said, verbose)
+        verdict.update(vulnerable=jv["vulnerable"], signal=jv["signal"],
+                       reason=jv["reason"], source=jv["source"])
     verdict["_sink"] = sink                          # 교차전파용 전체 관측
     verdict["observations"] = sink[-5:]
     return verdict
@@ -1282,18 +1451,20 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
       부재 시 보수적 미확정). 단 '권한없음'은 정책이라 응답에 없어 **고전 read-IDOR 부분집합만**
       확정 가능(정책/관계 의존 IDOR 은 어느 모드로도 결정론 확정 불가 — 근본 상한).
     """
-    if _LLM_PROBE:
+    if _LLM_PROBE or _AGENT_CONFIRM:
         # IDOR 은 '교차접근=정형 비교'라 probe 창의성이 의미 없고 **정형 4계정 증거**가 전부다.
         # llm_probe(seed=False)로 7b 가 http_as 4계정을 스스로 관측하게 두면 가드 계정(anon/owner)을
         # 빠뜨려 증거카드가 불완전→투표 FP. 그래서 idor 은 llm_probe 에서도 고정 배터리(seed=True)로
         # 완전한 증거를 깔고 판정(_judge_verdict idor atom-게이트+scaffold)에 넘긴다. XSS/SQLi 는
-        # payload 창의성이 있어 seed=False 유지.
+        # payload 창의성이 있어 seed=False 유지. _AGENT_CONFIRM 이면 _dig_expert 가 confirm 툴을
+        # 얹어 LLM 이 ground-truth 를 호출해 판정을 운전한다(프로빙 규칙은 동일).
         seed_mode = (vuln == "idor")
         v = _dig_expert(vuln, raw_reg, _EXPLORE_PROMPT.get(vuln, dig_prompt), dig_goal,
                         model, _LLM_PROBE_STEPS, verbose, seed=seed_mode,
                         time_limit_s=_LLM_PROBE_TIME_S)
         if verbose:
-            print(f"    [LLM-probe] 판정: {'취약' if v['vulnerable'] else '아님'} "
+            _lbl = "agent-confirm" if _AGENT_CONFIRM else "LLM-probe"
+            print(f"    [{_lbl}] 판정: {'취약' if v['vulnerable'] else '아님'} "
                   f"({v.get('signal', '')}) [{v.get('source', '')}]")
         if v["vulnerable"]:
             return [_llm_finding(vuln, url, method, param, v)]
@@ -1352,6 +1523,31 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
     return []
 
 
+# step-2(아키텍처 통일): 흐름 기반 패스(입력점에 안 묶이는 IDOR 서브타입 + 저장형XSS)의 결정론
+# 탐지기 양성을 입력점 expert 와 **동일한 단일 verdict 게이트**로 통과시킨다. 탐지기 자체가 0-FP
+# 오라클이므로 판정은 그대로 보존하고, (1) error/near-miss/빈 신호 배제를 한 곳으로 중앙화(범용
+# 필터 — 성장형 allowlist 가 아니라 '비양성 제거'), (2) _AGENT_CONFIRM 이면 flow-oracle 확정으로
+# 회계·마커([flow-confirm#N])를 남겨 load-bearing 측정이 IDOR/흐름 패스까지 덮게 한다(입력점
+# LLM-confirm 과 구분되는 결정론 바닥으로 정직히 태깅).
+_FLOW_CONFIRM = {"calls": 0}
+
+
+def _gate_flow_findings(vuln: str, findings: list, verbose: bool) -> list:
+    """흐름 패스 탐지기 양성 → 단일 verdict 게이트. 판정 보존(탐지기=0-FP 오라클), 비양성만 배제."""
+    gated: list = []
+    for f in findings or []:
+        sig = (getattr(f, "signal", "") or "")
+        if not sig or sig in ("error", "near-miss"):
+            continue                              # 비양성(쓰기/프로브 실패·의심 near-miss) 범용 배제
+        gated.append(f)
+        if _AGENT_CONFIRM:
+            _FLOW_CONFIRM["calls"] += 1
+            if verbose:
+                print(f"      [flow-confirm#{_FLOW_CONFIRM['calls']}] 취약 ({sig}) "
+                      f"[flow-oracle:{getattr(f, 'vuln_type', vuln)}]")
+    return gated
+
+
 def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool,
                     spec_owners: list | None = None) -> list[Finding]:
     """흐름 기반 body-IDOR(Forged Review 등) — 입력점에 안 묶이므로 별도 1패스로 보장(#6).
@@ -1373,7 +1569,7 @@ def _body_idor_pass(profile: Any, base_url: str, auth: list, verbose: bool,
             out.extend(det.run(None, t))
         except Exception:  # noqa: BLE001
             pass
-    return out
+    return _gate_flow_findings("idor", out, verbose)
 
 
 def _stored_xss_pass(profile: Any, base_url: str, session: Any, auth: list,
@@ -1415,7 +1611,7 @@ def _stored_xss_pass(profile: Any, base_url: str, session: Any, auth: list,
                         print(f"    [저장형XSS] 취약 ({f.signal}) write={getattr(t,'write_param','')}")
         except Exception:  # noqa: BLE001
             pass
-    return out
+    return _gate_flow_findings("xss", out, verbose)
 
 
 def _vertical_candidates(profile: Any, base_url: str) -> list[str]:
@@ -1520,7 +1716,7 @@ def _vertical_idor_pass(profile: Any, base_url: str, auth: list, admin: Any,
             out.append(_idor_finding(url, "GET", "", {
                 "vulnerable": True, "signal": sig, "reason": reason, "source": "atom"},
                 attacker, reason))
-    return out
+    return _gate_flow_findings("idor", out, verbose)
 
 
 _OBJ_SEG_RE = re.compile(r"^(\d+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{20,}|[0-9a-fA-F]{16,})$")
@@ -1662,7 +1858,7 @@ def _vertical_write_pass(profile: Any, base_url: str, auth: list, admin: Any,
             out.append(_idor_finding(url, "PUT", field, {
                 "vulnerable": True, "signal": sig, "reason": reason, "source": "atom"},
                 attacker, reason, forged_field=field, anon=(sig == "unauth-write")))
-    return out
+    return _gate_flow_findings("idor", out, verbose)
 
 
 def _param_pollution_pass(profile: Any, base_url: str, auth: list,
@@ -1695,7 +1891,7 @@ def _param_pollution_pass(profile: Any, base_url: str, auth: list,
                         print(f"    [HPP 쓰기IDOR] 취약 ({f.signal}) write={getattr(t,'write_url','')}")
         except Exception:  # noqa: BLE001
             pass
-    return out
+    return _gate_flow_findings("idor", out, verbose)
 
 
 def _query_idor_pass(profile: Any, attacker: Any, victim: Any, ref_params: list,
@@ -1761,7 +1957,7 @@ def _query_idor_pass(profile: Any, attacker: Any, victim: Any, ref_params: list,
                 out.append(_idor_finding(vurl, "GET", pname, {
                     "vulnerable": True, "signal": v["signal"], "reason": v["reason"],
                     "source": "llm-scaffold(idor-longtail)"}, attacker, v["reason"]))
-    return out
+    return _gate_flow_findings("idor", out, verbose)
 
 
 def _attach_sqli_exploit(f: Finding, t: Any, session: Any, advisor: Any,
@@ -2204,9 +2400,11 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         scaffold_only: bool = True,
                         atom_gate: bool = False,
                         llm_probe: bool = False,
+                        agent_confirm: bool = False,
                         admin: Any = None,
                         allow_writes: bool = True,
-                        orchestrated: bool = False) -> list[Finding]:
+                        orchestrated: bool = False,
+                        self_consistency_n: int | None = None) -> list[Finding]:
     """취약점별 전문가 멀티에이전트 → Finding 목록.
 
     orchestrated=True(실험): 고정 for-loop 대신 LLM 오케스트레이터 + 공유 블랙보드가 전문가
@@ -2225,6 +2423,7 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
     scaffold_only=True: 탐지기(결정론) 없이 scaffold(증거카드+N=3 투표)가 SQLi/XSS 1차 판정
     (가설 "scaffold 만으로도 탐지기급?"). mt_raw 와 달리 코드가 증거카드는 계산. IDOR 는 결정론 유지.
     """
+    set_self_consistency_n(self_consistency_n)  # ablation(E2): --self-consistency-n → 전역 N (위임 전에 설정)
     if orchestrated:   # 실험: LLM 오케스트레이터 + 블랙보드 경로로 위임(판정 리프·완결성은 동일)
         from .orchestrated import run_orchestrated_scan
         return run_orchestrated_scan(
@@ -2233,9 +2432,10 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             advisor=advisor, poc_fixed=poc_fixed, run_exploit=run_exploit,
             judge_mode=judge_mode, judge_positives=judge_positives,
             scaffold_only=scaffold_only, atom_gate=atom_gate, llm_probe=llm_probe,
-            admin=admin, allow_writes=allow_writes)
+            agent_confirm=agent_confirm, admin=admin, allow_writes=allow_writes)
     auth = auth or []
-    set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate, llm_probe)   # 판정층: llm_scaffold 기본
+    set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate, llm_probe,
+                   agent_confirm)   # 판정층: llm_scaffold 기본
     if verbose:
         _jd = {"atom": "결정론 심볼릭(선택형 기준점)", "llm": "7b conclude 나이브",
                "llm_verify": "자기일관성+적대검증(순수 LLM)",

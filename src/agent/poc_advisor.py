@@ -69,6 +69,40 @@ _COL_SYSTEM = (
     " — 해당 없으면 identifier/secret 은 null, extra 는 빈 배열."
 )
 
+# ③ 탐지 프로브 제안 — '무슨 쌍으로 찔러볼지'. 결정론 배터리(AND 1=1/1=2, 따옴표 깨짐)가
+# 음성인 **블라인드 boolean SQLi** 를 건지기 위해, 기준 컨텍스트를 보고 참/거짓 쌍을 폭넓게 낸다.
+# 확정은 코드 오라클(참·거짓 길이차 + 비대칭 기준일치)이 한다(0 FP) — LLM 은 '무슨 쌍'만.
+# 규칙3은 컨텍스트 '유형'만 **개념**으로 지시하고, 끝 틀은 **빈칸 placeholder**로 둔다(구체 예시 금지).
+# 이유(실측): 구체 예시 2쌍을 끝에 박으면 약한 모델(qwen2.5:7b)이 *지시(규칙3)* 가 아니라 *출력 예시* 를
+# 글자 그대로 복사해 딱 그 2쌍만 뱉고 다양성이 죽는다(1쌍). 예시를 빈칸 틀로 바꾸면 같은 모델이
+# 4~7쌍(주석·괄호 포함)으로 폭발한다 → recall 은 프롬프트 설계에 달렸지 모델 능력이 아니었다.
+# 리터럴 페이로드(`1' OR '1'='1' -- ` 등)도 제거: 강한 모델은 개념만으로 스스로 구성하고(일반화),
+# 약한 모델은 예시를 줘도 구문을 못 맞춰 어차피 결정론 오라클이 기각(0 FP). 정밀 보증은 오라클 몫.
+_BOOL_SYSTEM = (
+    "너는 SQL Injection **탐지** 보조자다. 이 엔드포인트가 boolean-based(블라인드) SQLi 인지"
+    " 가려낼 **참/거짓 페이로드 쌍**을 제안하라. 규칙:\n"
+    "1) 참(true)은 WHERE 를 **항상 참**으로 만들어 결과를 **더/전부** 반환, 거짓(false)은 기준과"
+    " **같게**(끝 비교값만 참↔거짓). 그래야 응답 길이차 = 데이터차.\n"
+    "2) 참/거짓은 **같은 길이**여야 한다 — 비교 숫자 `1`↔`2` 만 다르게. 길이차가 payload 글자수가"
+    " 아니라 결과행 때문이게(반사 FP 방지).\n"
+    "3) **기준 응답이 비어 보이면**(빈 배열 `[]`·길이 작음) `AND` 조건은 빈 기준을 못 뒤집는다 →"
+    " **`OR` 항진식**으로 비움을 깨는 쌍을 **반드시** 넣어라. 다음 컨텍스트 **유형별로 각각** 시도하되"
+    " 구체 페이로드는 **네가 구성**하라:\n"
+    "   ① 따옴표 문자열 닫기 + OR 항진식\n"
+    "   ② 따옴표 문자열 닫기 + OR 항진식 + **뒤따르는 SQL 을 주석으로 무력화**(잔여 구문 제거)\n"
+    "   ③ 숫자 컨텍스트 OR 항진식\n"
+    "   ④ 괄호로 감싼 컨텍스트 닫기 + OR 항진식\n"
+    " 페이로드는 **원래 입력값으로 시작**해 뒤에 닫기문자·OR 항진식(·필요시 주석)을 붙여라 —"
+    " 쿼리 전체를 새로 쓰거나 `SELECT` 로 시작하지 **말 것**.\n"
+    "4) 너는 정답 하나 맞출 필요 없다 — 시스템이 각 쌍을 실제 실행해 **결정론 오라클로 확정**한다"
+    " (precision 은 시스템, recall 은 네가). **의심되면 포함**, 폭넓게.\n"
+    "5) **읽기전용만**: SELECT/WHERE 변형만. INSERT/UPDATE/DELETE/DROP/`;`·스택쿼리 금지.\n"
+    "반드시 JSON 하나만(그 외 텍스트 금지). 아래 **틀**의 빈칸을 **여러 컨텍스트**로 채워라"
+    "(빈칸 설명을 그대로 복사하지 말고 실제 페이로드로 치환): "
+    '{"pairs":[{"ctx":"<컨텍스트 유형>","true":"<원래값+닫기+OR 항진식, 참>",'
+    '"false":"<동일 형태이나 거짓>"}]}'
+)
+
 
 class LLMPoCAdvisor:
     def __init__(self, client: Any = None, model: str = "qwen2.5:7b",
@@ -162,6 +196,47 @@ class LLMPoCAdvisor:
             ctx = str(s.get("ctx") or "").strip().strip(".").strip() or "llm-derived"
             out.append((ctx[:40], up, op, sf))
         return out
+
+    # --- ③ 탐지 프로브 제안: 무슨 참/거짓 쌍으로 찔러볼지(블라인드 boolean 구제) ----
+    def propose_boolean_probes(self, baseline_summary: str, base_val: str = "1",
+                               max_pairs: int = 6, retries: int = 1) -> list:
+        """기준 컨텍스트를 보고 boolean-SQLi 참/거짓 쌍을 제안한다(recall 지향).
+
+        확정이 아니라 '무슨 쌍을 쏠지' 제안 — read-only 필터를 통과한 쌍만 반환하고, 실제
+        참/거짓 차등 확정은 호출측 결정론 오라클이 한다(0 FP). 불가/실패 시 빈 목록(폴백).
+        반환: [(ctx, true_payload, false_payload), ...].
+        """
+        if not self.available():
+            return []
+        # base_val 은 **평문**으로 — 전엔 {base_val!r} 이 '1' 을 "'1'"(따옴표 포함)로 렌더해
+        # 약한 모델(qwen)이 그 따옴표째 복사, '1' OR .. 처럼 앞 따옴표가 덧붙어 구문이 깨졌다(실측).
+        user = (f"원래 입력값(따옴표 없이 그대로): {base_val}\n기준 응답: {baseline_summary}\n"
+                "이 엔드포인트의 boolean-SQLi 참/거짓 쌍을 JSON 으로 제안하라. "
+                "페이로드는 이 값으로 시작하라(예: 값이 1 이면 1 로 시작).")
+        for _ in range(max(1, retries + 1)):
+            data = self._chat_json(_BOOL_SYSTEM, user)
+            if not isinstance(data, dict):
+                continue
+            out: list = []
+            for p in (data.get("pairs") or [])[:max_pairs]:
+                if not isinstance(p, dict):
+                    continue
+                tp, fp = p.get("true"), p.get("false")
+                if not (isinstance(tp, str) and isinstance(fp, str) and tp and fp):
+                    continue
+                ok_t, _ = is_read_only(tp)
+                ok_f, _ = is_read_only(fp)
+                if not (ok_t and ok_f):        # 안전필터 — 쓰기/스택쿼리 제안 폐기
+                    continue
+                ctx = str(p.get("ctx") or "llm").strip()[:40] or "llm"
+                out.append((ctx, tp, fp))
+            if out:
+                if self.verbose:
+                    print(f"[PoC자문] boolean 참/거짓 쌍 후보 {len(out)}개: {[o[0] for o in out]}")
+                return out
+        if self.verbose:
+            print("[PoC자문] boolean 쌍 제안 실패(재시도 소진)")
+        return []
 
     # --- ② 추출 전략: 무엇을 뽑을지(비열거 — LLM 니치) -----------------------
     def rank_tables(self, tables: list[str], max_tables: int = 4) -> list[str]:

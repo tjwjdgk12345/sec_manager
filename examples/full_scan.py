@@ -85,6 +85,17 @@ def main() -> None:
                     "블랙보드가 전문가 디스패치 순서·교차후속을 조율. 판정은 그대로 결정론 리프. "
                     "드레인(편법) 없음 — 오케스트레이터 미처리 과제는 커버리지 손실로 측정. "
                     "--no-orchestrated 로 고정 for-loop(classic baseline)로 전환(A/B용) [기본 ON]")
+    ap.add_argument("--judge", choices=["atom", "llm", "llm_verify", "llm_hybrid", "llm_scaffold"],
+                    default="llm_scaffold",
+                    help="판정 arm(ablation E2) [기본 llm_scaffold]: atom=결정론 심볼릭 / llm=나이브 7b / "
+                    "llm_verify=자기일관성+적대검증 / llm_hybrid=정성신호 투표 / "
+                    "llm_scaffold=코드 증거카드+LLM N투표(기본). IDOR 은 항상 atom 고정.")
+    ap.add_argument("--self-consistency-n", dest="self_consistency_n", type=int, default=3,
+                    help="자기일관성 투표 샘플 수 N [기본 3] — ablation(N∈{1,3,5})·재현용")
+    ap.add_argument("--agent-confirm", dest="agent_confirm", action="store_true",
+                    help="A(에이전트-확정): 전문가 _dig_expert 루프에 결정론 confirm 툴을 얹어 LLM 이 "
+                    "probe→confirm(ground-truth)→반복→done 으로 판정을 호출·운전. confirm·최종 emit 둘 다 "
+                    "_judge_verdict(선구제+N=3 투표+후필터 / IDOR 오라클+음성투표)라 0-FP 불변. [기본 off]")
     ap.add_argument("--max-pages", type=int, default=None,
                     help="크롤 페이지 예산. 적응형(기본)에선 '안전 상한'(미지정 시 100), "
                     "--no-adaptive-pages 에선 '고정 예산'(미지정 시 15)")
@@ -391,8 +402,10 @@ def main() -> None:
                 session=session, auth=auth, max_targets=args.max_targets,
                 verbose=True, advisor=poc_adv, poc_fixed=not args.poc_llm_only,
                 run_exploit=args.exploit, llm_probe=True,   # 유일 프로빙 경로(고정배터리 없음)
+                agent_confirm=args.agent_confirm,   # A: confirm 툴로 LLM 이 판정 호출·운전(기본 off=현행)
                 admin=admin_ctx, allow_writes=_allow_writes,
-                orchestrated=args.orchestrated)   # [기본 ON] LLM 오케스트레이터+블랙보드 줄기 (--no-orchestrated=classic for-loop)
+                orchestrated=args.orchestrated,   # [기본 ON] LLM 오케스트레이터+블랙보드 줄기 (--no-orchestrated=classic for-loop)
+                judge_mode=args.judge, self_consistency_n=args.self_consistency_n)   # ablation(E2)
         from src.agents.multiagent import get_last_near_misses
         a_near = get_last_near_misses()   # 확정 못 했으나 신호 있던 '검토 필요'(별도 티어)
         report = ScanReport(findings=a_find, near_misses=a_near)
@@ -476,7 +489,9 @@ def main() -> None:
         export = build_run_export(
             rep.candidates, target=base, near_misses=report.near_misses,
             elapsed_s=sum(s for _n, s in timings), scans_run=getattr(report, "scans_run", 0),
-            stages=stages, timings=timings, mode="agent", model=args.model)
+            stages=stages, timings=timings, mode="agent", model=args.model,
+            judged_endpoints=len(getattr(profile, "input_points", []) or []),  # E1: 0-FP 분모
+            judge_mode=args.judge, self_consistency_n=args.self_consistency_n)  # E2: 재현용 메타
         jp = write_run_export(args.json_out, export)
         print(f"    저장: {jp} (run-export, 확정 {export['summary']['confirmed']}건)")
 
