@@ -179,6 +179,20 @@ _IDOR_EXPLORE = (
 )
 _EXPLORE_PROMPT = {"sqli": _SQLI_EXPLORE, "xss": _XSS_EXPLORE, "idor": _IDOR_EXPLORE}
 
+# A-아블레이션: 단일 제너럴리스트 프롬프트 — 한 에이전트가 같은 입력 지점에서 SQLi·XSS 를 모두
+# 조사한다(역할분담 전문가 2개를 1개로 합침). 두 전문가 프롬프트의 프로빙 지침을 병합하되, 판정은
+# 전문가 경로와 동일하게 코드 오라클이 한다. 멀티에이전트 역할분담의 이점 분리 측정용.
+_GENERALIST_EXPLORE = (
+    "너는 웹 취약점 전문가다. 하나의 입력 지점에 대해 **SQL Injection 과 XSS 를 모두** 조사한다. "
+    "sql_probe(value) 와 xss_probe(prefix) 로 값/접두를 스스로 골라 프로빙한다. 판정은 코드가 관측으로 결정한다.\n"
+    "[SQLi — sql_probe] 깨끗한 기준값 '1' 을 먼저(기준점) → 오류유발(1' , 1\" , 1') , 1'))-- -) → "
+    "불리언 쌍(1 AND 1=1 참 / 1 AND 1=2 거짓; 문자열 1' AND '1'='1 / 1' AND '1'='2) → "
+    "시간(1 AND SLEEP(2) vs 대조군 SLEEP(0); 문자열 1' AND SLEEP(2)-- -). 막히면 주석·괄호·UNION·인코딩으로 적응.\n"
+    "[XSS — xss_probe] 빈 접두(기준) → \"'> → 태그닫기(</title></textarea></script></option></noscript></style>) → "
+    "속성/스크립트/이벤트 컨텍스트별 닫기. executed=true 가 한 번이라도 나오게 유도. 막히면 다른 닫기·인코딩으로 적응.\n"
+    "**두 취약점 모두 빠짐없이 프로빙**한 뒤 conclude 로 마쳐라. 추측 금지 — 관측만." + _CONCLUDE
+)
+
 
 def _seed_summary(sink: list) -> str:
     lines = []
@@ -667,6 +681,17 @@ _LLM_PROBE_TIME_S = int(_os.environ.get("WVA_PROBE_TIME_S", "600"))  # 엔드포
 # IDOR=오라클(가드)+음성 longtail 투표. 최종 emit 게이트도 동일 _judge_verdict 라 0-FP 불변.
 # _LLM_PROBE 프로빙(idor seed=True·sqli/xss seed=False) 위에 confirm 툴만 얹는다. 기본 False(현행 불변).
 _AGENT_CONFIRM = False
+# A-아블레이션(단일 vs 멀티): True 면 orchestrated 디스패치에서 SQLi/XSS 를 역할분담 전문가 2개
+# 대신 **제너럴리스트 1개**가 한 세션에서 조사(판정·오라클·recon 은 동일). 멀티에이전트 역할분담이
+# 약한 모델에 주는 이점을 분리 측정. 기본 off=현행 불변. (classic for-loop 경로엔 미적용=orchestrated 전용.)
+_SINGLE_AGENT = False
+# A-아블레이션 대칭성(SQLi-bias caveat 해소): 제너럴리스트의 전담 궤적을 어느 클래스에 앵커링하는가.
+# "sqli"(기본, 현행)=SQLi dig 하네스로 탐색→XSS 는 그 sink 를 판정. "xss"=거울상(XSS dig→SQLi 판정).
+# 판정자 _judge_verdict 는 SQLi 엔 능동 재프로브 floor(_reconfirm_context_break·_boolean_pair_rescue)가
+# 있어 앵커와 무관하게 확정되지만, XSS 는 능동 floor 가 없어 '에이전트가 sink 에 executed 를 넣었는가'에
+# 의존한다 → lead 를 뒤집어 floor 없는 클래스(XSS)를 전담 궤적에 앉히면 리콜 손실이 harness 편향인지
+# 역할분담 본질인지 분리 측정된다. 기본 "sqli"=현행 불변.
+_SINGLE_AGENT_LEAD = "sqli"
 
 # near-miss(의심) 티어: 코드가 '확정'은 못 했으나 신호는 있던 입력점을 모은다(확정=findings 와 격리).
 # 0-FP 는 findings 쪽이 결정론 전용이라 보존하고, 여기에 '검토 필요'를 쌓아 FN 을 침묵 대신 가시화.
@@ -681,15 +706,19 @@ def get_last_near_misses() -> list:
 
 def set_judge_mode(mode: str, judge_positives: bool = False,
                    scaffold_only: bool = False, atom_gate: bool = False,
-                   llm_probe: bool = False, agent_confirm: bool = False) -> None:
+                   llm_probe: bool = False, agent_confirm: bool = False,
+                   single_agent: bool = False, single_agent_lead: str = "sqli") -> None:
     """판정층 arm 설정(연구 토글). run_multiagent_scan 가 스캔 시작 시 호출."""
     global _JUDGE_MODE, _JUDGE_POSITIVES, _SCAFFOLD_ONLY, _ATOM_GATE, _LLM_PROBE, _AGENT_CONFIRM
+    global _SINGLE_AGENT, _SINGLE_AGENT_LEAD
     _JUDGE_MODE = (mode or "llm_scaffold").strip()
     _JUDGE_POSITIVES = bool(judge_positives)
     _SCAFFOLD_ONLY = bool(scaffold_only)
     _ATOM_GATE = bool(atom_gate)
     _LLM_PROBE = bool(llm_probe)
     _AGENT_CONFIRM = bool(agent_confirm)
+    _SINGLE_AGENT = bool(single_agent)            # A-아블레이션: 단일 제너럴리스트 디스패치
+    _SINGLE_AGENT_LEAD = single_agent_lead if single_agent_lead in ("sqli", "xss") else "sqli"
     _FLOW_CONFIRM["calls"] = 0                    # step-2: 흐름 verdict 게이트 회계 스캔마다 리셋
 
 
@@ -1521,6 +1550,34 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
         return [_llm_finding(vuln, url, method, param, v)]
     _record_near_miss(vuln, v, url, method, param, model, verbose)
     return []
+
+
+def _run_single_agent_injection(t: Any, raw: ToolRegistry, goal: str,
+                                model: str, verbose: bool) -> list[Finding]:
+    """A-아블레이션: 단일 제너럴리스트가 SQLi·XSS 를 한 세션에서 조사 → 같은 sink 를 코드 오라클이
+    양 클래스 각각 판정. 판정 경로(_judge_verdict llm_scaffold)·오라클·증거카드는 전문가 경로와
+    **완전히 동일** — 유일 변수는 '역할 특화(전문가 2) vs 제너럴리스트(1)'. (orchestrated 전용.)"""
+    # 에이전트 1회 실행: _dig_expert 가 제너럴리스트 프롬프트+병합툴로 탐색하며 lead 클래스를 판정하고
+    # sink 수집 → 같은 sink 를 other 클래스 코드 오라클이 판정. lead 는 _SINGLE_AGENT_LEAD(대칭성 토글):
+    # "sqli"(기본)=현행, "xss"=거울상. goal 은 양 클래스를 동일하게 명시(불변) — 유일 변수는 전담 궤적 앵커.
+    lead = _SINGLE_AGENT_LEAD if _SINGLE_AGENT_LEAD in ("sqli", "xss") else "sqli"
+    other = "xss" if lead == "sqli" else "sqli"
+    v_lead = _dig_expert(lead, raw, _GENERALIST_EXPLORE, goal, model,
+                         _LLM_PROBE_STEPS, verbose, seed=False, time_limit_s=_LLM_PROBE_TIME_S)
+    sink = v_lead.get("_sink", []) or []
+    v_other = _judge_verdict(other, sink, raw, model, {}, verbose)  # 같은 sink → 동일 코드 오라클
+    verdicts = {lead: v_lead, other: v_other}
+    v_sqli, v_xss = verdicts["sqli"], verdicts["xss"]
+    out: list[Finding] = []
+    if v_sqli.get("vulnerable"):
+        out.append(_llm_finding("sqli", t.url, getattr(t, "method", "GET"), t.param, v_sqli))
+    if v_xss.get("vulnerable"):
+        out.append(_llm_finding("xss", t.url, "GET", t.param, v_xss))
+    if verbose:
+        print(f"    [단일에이전트:{lead}우선] {t.url} [{t.param}] → "
+              f"sqli={'취약' if v_sqli.get('vulnerable') else '-'} "
+              f"xss={'취약' if v_xss.get('vulnerable') else '-'}")
+    return out
 
 
 # step-2(아키텍처 통일): 흐름 기반 패스(입력점에 안 묶이는 IDOR 서브타입 + 저장형XSS)의 결정론
@@ -2401,6 +2458,8 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
                         atom_gate: bool = False,
                         llm_probe: bool = False,
                         agent_confirm: bool = False,
+                        single_agent: bool = False,
+                        single_agent_lead: str = "sqli",
                         admin: Any = None,
                         allow_writes: bool = True,
                         orchestrated: bool = False,
@@ -2432,10 +2491,12 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             advisor=advisor, poc_fixed=poc_fixed, run_exploit=run_exploit,
             judge_mode=judge_mode, judge_positives=judge_positives,
             scaffold_only=scaffold_only, atom_gate=atom_gate, llm_probe=llm_probe,
-            agent_confirm=agent_confirm, admin=admin, allow_writes=allow_writes)
+            agent_confirm=agent_confirm, single_agent=single_agent,
+            single_agent_lead=single_agent_lead,
+            admin=admin, allow_writes=allow_writes)
     auth = auth or []
     set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate, llm_probe,
-                   agent_confirm)   # 판정층: llm_scaffold 기본
+                   agent_confirm, single_agent, single_agent_lead)   # 판정층: llm_scaffold 기본
     if verbose:
         _jd = {"atom": "결정론 심볼릭(선택형 기준점)", "llm": "7b conclude 나이브",
                "llm_verify": "자기일관성+적대검증(순수 LLM)",

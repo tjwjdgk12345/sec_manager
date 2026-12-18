@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..core.finding import Finding
@@ -69,6 +69,7 @@ class _Ctx:
     use_detector: bool
     cookies: dict
     verbose: bool
+    single_seen: set = field(default_factory=set)   # A-아블레이션: (url,param) 중복 디스패치 방지
 
 
 def _goal_with_hints(bb: Blackboard, vuln: str, url: str, base_goal: str) -> str:
@@ -90,6 +91,29 @@ def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
     t = task.payload
     if vuln in ("sqli", "xss") and t is not None:
         bb._seen_targets[task.id] = t           # B(near-miss 재조사)가 재구성 없이 재시도하도록 보관
+    # A-아블레이션: 단일 제너럴리스트. sqli/xss 과제를 하나의 에이전트가 (sql_probe+xss_probe 병합툴로)
+    # 한 세션에서 조사하고, 코드 오라클이 양 클래스 판정. 형제(같은 url+param)는 한 번만 처리(중복 방지).
+    # IDOR 은 아래 기존 경로 그대로(양 아암 동일). 판정·recon·오라클 불변 — 유일 변수=역할분담 vs 제너럴리스트.
+    if MA._SINGLE_AGENT and vuln in ("sqli", "xss") and t is not None:
+        key = (t.url, t.param)
+        if key in ctx.single_seen:
+            bb.note_done(task)
+            return []
+        ctx.single_seen.add(key)
+        raw = MA.build_sqli_tools(target=t, cookies=ctx.cookies)
+        if ctx.session is not None:
+            raw = raw.merge(MA.build_xss_tools(ctx.session, target=t))
+        goal = _goal_with_hints(bb, vuln, t.url,
+                                f"입력 지점 {t.url} [{t.param}] 의 SQL Injection·XSS 취약 여부를 판정하라.")
+        fs = MA._run_single_agent_injection(t, raw, goal, ctx.model, ctx.verbose)
+        if ctx.run_exploit:
+            for f in fs:
+                if getattr(f, "vuln_type", "") == "sqli":
+                    MA._attach_sqli_exploit(f, t, ctx.session, ctx.advisor, ctx.poc_fixed, ctx.verbose)
+        for f in fs:
+            bb.post_finding(f, source_task=task)
+        bb.note_done(task)
+        return fs
     fs: list[Finding] = []
     if vuln == "sqli":
         raw = MA.build_sqli_tools(target=t, cookies=ctx.cookies)
@@ -426,6 +450,8 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
                           atom_gate: bool = False,
                           llm_probe: bool = False,
                           agent_confirm: bool = False,
+                          single_agent: bool = False,
+                          single_agent_lead: str = "sqli",
                           admin: Any = None,
                           allow_writes: bool = True,
                           orch_steps: int | None = None) -> list[Finding]:
@@ -437,7 +463,7 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
     """
     auth = auth or []
     MA.set_judge_mode(judge_mode, judge_positives, scaffold_only, atom_gate, llm_probe,
-                      agent_confirm)
+                      agent_confirm, single_agent, single_agent_lead)
     MA._NEAR_MISSES = []                           # near-miss 티어 리셋(get_last_near_misses 로 회수)
 
     bb = Blackboard()

@@ -96,6 +96,13 @@ def main() -> None:
                     help="A(에이전트-확정): 전문가 _dig_expert 루프에 결정론 confirm 툴을 얹어 LLM 이 "
                     "probe→confirm(ground-truth)→반복→done 으로 판정을 호출·운전. confirm·최종 emit 둘 다 "
                     "_judge_verdict(선구제+N=3 투표+후필터 / IDOR 오라클+음성투표)라 0-FP 불변. [기본 off]")
+    ap.add_argument("--single-agent", dest="single_agent", action="store_true",
+                    help="A-아블레이션: orchestrated 에서 SQLi/XSS 를 역할분담 전문가 2개 대신 **제너럴리스트 "
+                    "1개**가 한 세션에서 조사(판정·오라클·recon 동일). 멀티에이전트 역할분담 이점 분리 측정. [기본 off]")
+    ap.add_argument("--single-agent-lead", dest="single_agent_lead", choices=["sqli", "xss"],
+                    default="sqli",
+                    help="A-아블레이션 대칭성(SQLi-bias caveat): 제너럴리스트 전담 궤적을 어느 클래스에 "
+                    "앵커링할지. sqli(기본)=현행, xss=거울상(floor 없는 XSS 를 전담 궤적에). --single-agent 와 함께.")
     ap.add_argument("--max-pages", type=int, default=None,
                     help="크롤 페이지 예산. 적응형(기본)에선 '안전 상한'(미지정 시 100), "
                     "--no-adaptive-pages 에선 '고정 예산'(미지정 시 15)")
@@ -403,6 +410,8 @@ def main() -> None:
                 verbose=True, advisor=poc_adv, poc_fixed=not args.poc_llm_only,
                 run_exploit=args.exploit, llm_probe=True,   # 유일 프로빙 경로(고정배터리 없음)
                 agent_confirm=args.agent_confirm,   # A: confirm 툴로 LLM 이 판정 호출·운전(기본 off=현행)
+                single_agent=args.single_agent,   # A-아블레이션: 단일 제너럴리스트 vs 역할분담 전문가(기본 off)
+                single_agent_lead=args.single_agent_lead,   # 대칭성: 전담 궤적 앵커 클래스(기본 sqli=현행)
                 admin=admin_ctx, allow_writes=_allow_writes,
                 orchestrated=args.orchestrated,   # [기본 ON] LLM 오케스트레이터+블랙보드 줄기 (--no-orchestrated=classic for-loop)
                 judge_mode=args.judge, self_consistency_n=args.self_consistency_n)   # ablation(E2)
