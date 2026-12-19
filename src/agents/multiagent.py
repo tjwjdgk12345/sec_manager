@@ -325,7 +325,17 @@ _ATOM_SIGNAL_GRADE: dict[tuple[str, str], tuple[str, float]] = {
 }
 
 
-def _llm_finding(vuln: str, url: str, method: str, param: str, verdict: dict) -> Finding:
+def _target_method(t: Any) -> str:
+    """주입 대상의 실제 HTTP 메서드(대문자). t.method 가 있으면 그대로, 없으면 폼 계열
+    (form/form_body)은 POST, 나머지는 GET. 리포트 기록용 — 프로브 동작과 무관."""
+    m = (getattr(t, "method", "") or "").strip().upper()
+    if m:
+        return m
+    return "POST" if getattr(t, "kind", "") in ("form", "form_body") else "GET"
+
+
+def _llm_finding(vuln: str, url: str, method: str, param: str, verdict: dict,
+                 kind: str = "") -> Finding:
     """판정 결과 → Finding. atom(결정론 코드 확정) 신호는 결정론 탐지기급 신호명·신뢰도로,
     그 외(scaffold/raw longtail = LLM 판정)는 낮은 신뢰도로 기록한다."""
     sig_in = verdict.get("signal") or ""
@@ -338,9 +348,12 @@ def _llm_finding(vuln: str, url: str, method: str, param: str, verdict: dict) ->
         signal = sig_in or f"llm-{vuln}"
         confidence = 0.7 if src == "atom" else 0.5
         judged = "expert-raw-longtail(atom확증)"
+    location = {"url": url, "method": method, "param": param}
+    if kind:
+        location["kind"] = kind
     return Finding(
         vuln_type=vuln,
-        location={"url": url, "method": method, "param": param},
+        location=location,
         signal=signal,
         confidence=confidence,
         evidence=Evidence(
@@ -1472,7 +1485,8 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
 def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: str,
                 dig_goal: str, url: str, method: str, param: str, model: str,
                 max_steps: int, dig_quota: list, verbose: bool,
-                use_detector: bool = True, raw_prompt: str | None = None) -> list[Finding]:
+                use_detector: bool = True, raw_prompt: str | None = None,
+                kind: str = "") -> list[Finding]:
     """탐지기 모드: 탐지기 먼저(결정론) → 양성 확정, 음성이면 near-miss 기록 후 드롭.
     (구 동작: 음성→7b 적응 dig. **DIG 폴백 은퇴** 2026-11-19: dig_quota=0 이라 적응 dig 경로는
      더 비활성. 기본/llm-probe 모드에선 애초에 도달 못 했고(死문자), 값도 llm-probe·표준배터리에 흡수됨.)
@@ -1501,7 +1515,7 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
             print(f"    [{_lbl}] 판정: {'취약' if v['vulnerable'] else '아님'} "
                   f"({v.get('signal', '')}) [{v.get('source', '')}]")
         if v["vulnerable"]:
-            return [_llm_finding(vuln, url, method, param, v)]
+            return [_llm_finding(vuln, url, method, param, v, kind)]
         _record_near_miss(vuln, v, url, method, param, model, verbose)
         return []
     if _SCAFFOLD_ONLY and _JUDGE_MODE != "atom" and vuln != "idor":
@@ -1510,7 +1524,7 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
             print(f"    [scaffold-only] 판정: {'취약' if jv.get('vulnerable') else '아님'} "
                   f"({jv.get('signal', '')}) [{jv.get('source', '')}]")
         if jv.get("vulnerable"):
-            return [_llm_finding(vuln, url, method, param, jv)]
+            return [_llm_finding(vuln, url, method, param, jv, kind)]
         _record_near_miss(vuln, jv, url, method, param, model, verbose)
         return []
     if not use_detector:
@@ -1519,7 +1533,7 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
         if verbose:
             print(f"    판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
         if v["vulnerable"]:
-            return [_llm_finding(vuln, url, method, param, v)]
+            return [_llm_finding(vuln, url, method, param, v, kind)]
         _record_near_miss(vuln, v, url, method, param, model, verbose)
         return []
     try:
@@ -1552,7 +1566,7 @@ def _run_expert(vuln: str, det_findings_fn, raw_reg: ToolRegistry, dig_prompt: s
     if verbose:
         print(f"    적응 판정: {'취약' if v['vulnerable'] else '아님'} ({v.get('signal')})")
     if v["vulnerable"]:
-        return [_llm_finding(vuln, url, method, param, v)]
+        return [_llm_finding(vuln, url, method, param, v, kind)]
     _record_near_miss(vuln, v, url, method, param, model, verbose)
     return []
 
@@ -1575,9 +1589,11 @@ def _run_single_agent_injection(t: Any, raw: ToolRegistry, goal: str,
     v_sqli, v_xss = verdicts["sqli"], verdicts["xss"]
     out: list[Finding] = []
     if v_sqli.get("vulnerable"):
-        out.append(_llm_finding("sqli", t.url, getattr(t, "method", "GET"), t.param, v_sqli))
+        out.append(_llm_finding("sqli", t.url, _target_method(t), t.param, v_sqli,
+                                getattr(t, "kind", "")))
     if v_xss.get("vulnerable"):
-        out.append(_llm_finding("xss", t.url, "GET", t.param, v_xss))
+        out.append(_llm_finding("xss", t.url, _target_method(t), t.param, v_xss,
+                                getattr(t, "kind", "")))
     if verbose:
         print(f"    [단일에이전트:{lead}우선] {t.url} [{t.param}] → "
               f"sqli={'취약' if v_sqli.get('vulnerable') else '-'} "
@@ -2562,8 +2578,8 @@ def run_multiagent_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b",
             goal = f"반영 지점 {t.url} [{t.param}] 이 XSS 에 취약한지 판정하라."
             fx = _run_expert(
                 "xss", lambda t=t: XSSDetector().run(session, t), raw, _XSS_DIG, goal,
-                t.url, "GET", t.param, model, 6, dig_quota, verbose,
-                use_detector=use_detector, raw_prompt=_XSS_RAW)
+                t.url, _target_method(t), t.param, model, 6, dig_quota, verbose,
+                use_detector=use_detector, raw_prompt=_XSS_RAW, kind=getattr(t, "kind", ""))
             _attach_xss_poc(fx, t)       # executed XSS 에 완성형 PoC(브라우저 URL+무기화) 부착
             findings.extend(fx)
 

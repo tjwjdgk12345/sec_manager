@@ -140,8 +140,8 @@ def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
                                 f"주입 지점 {t.url} [{t.param}] 이 SQL Injection 에 취약한지 판정하라.")
         fs = MA._run_expert(
             "sqli", lambda: MA.SQLiDetector().run(ctx.session, t), raw, MA._SQLI_DIG, goal,
-            t.url, t.method, t.param, ctx.model, 8, [0], ctx.verbose,
-            use_detector=ctx.use_detector, raw_prompt=MA._SQLI_RAW)
+            t.url, MA._target_method(t), t.param, ctx.model, 8, [0], ctx.verbose,
+            use_detector=ctx.use_detector, raw_prompt=MA._SQLI_RAW, kind=getattr(t, "kind", ""))
         if ctx.run_exploit:
             for f in fs:
                 MA._attach_sqli_exploit(f, t, ctx.session, ctx.advisor, ctx.poc_fixed, ctx.verbose)
@@ -154,8 +154,8 @@ def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
                                 f"반영 지점 {t.url} [{t.param}] 이 XSS 에 취약한지 판정하라.")
         fs = MA._run_expert(
             "xss", lambda: MA.XSSDetector().run(ctx.session, t), raw, MA._XSS_DIG, goal,
-            t.url, "GET", t.param, ctx.model, 6, [0], ctx.verbose,
-            use_detector=ctx.use_detector, raw_prompt=MA._XSS_RAW)
+            t.url, MA._target_method(t), t.param, ctx.model, 6, [0], ctx.verbose,
+            use_detector=ctx.use_detector, raw_prompt=MA._XSS_RAW, kind=getattr(t, "kind", ""))
         _reprobe(fs, "xss", lambda: MA.build_xss_tools(ctx.session, target=t), ctx.verbose)
     elif vuln == "idor":
         info = task.payload                      # dict: tpl/vurl/ourl/attacker/victim
