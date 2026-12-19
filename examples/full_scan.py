@@ -431,18 +431,27 @@ def main() -> None:
         for c in rep.candidates:
             print(f"    {c.severity.upper():6} p={c.priority} {c.finding.summary_line()}")
 
-        # 5) 검증 (탐지 단계에서 실행/추출/교차접근으로 재현 확인)
-        _hr("[5/6] 검증 (verify)")
+        # 5) 검증 (verify) — 탐지와 독립적인 **재프로브** 결과로 verified 를 정한다(src/verify/reprobe.py).
+        #    입력점 finding 은 디스패치 직후 새 바운드 도구로 결정론 오라클만 다시 돌렸다(LLM 없음).
+        #    흐름형 finding(쓰기·되읽기 오라클: body/수직/HPP IDOR·저장형 XSS)은 재실행이 앱 상태를
+        #    바꾸므로 재프로브하지 않고 '미검증'으로 정직하게 남긴다. finding 집합은 바뀌지 않는다.
+        _hr("[5/6] 검증 (verify) — 재프로브")
+        _n_ok = 0
         for c in rep.candidates:
             f = c.finding
             det = f.evidence.detail or {}
-            if f.vuln_type == VULN_IDOR:
-                f.verified, f.verify_note = True, "A→B 교차 접근 재현 확인"
-            elif det.get("grounded_exploit", {}).get("confirmed") or det.get("complete_poc"):
-                f.verified, f.verify_note = True, "완성형 PoC 로 실제 재현/추출 확인"
+            rp = det.get("reprobe")
+            if rp is None:
+                f.verified = False
+                f.verify_note = ("재프로브 미실행 — 흐름형(쓰기·되읽기) 오라클 확정이라 재실행 시 앱 상태 변경"
+                                 if det.get("llm_verdict") is None else "재프로브 미실행(WVA_REPROBE=0 또는 비오케스트레이션 경로)")
             else:
-                f.verified, f.verify_note = True, "탐지 신호 재현(실행/오류) 확인"
-            print(f"    ✅ {f.vuln_type}/{f.signal} — {f.verify_note}")
+                f.verified, f.verify_note = bool(rp.get("ok")), rp.get("note", "")
+                if f.verified and (det.get("grounded_exploit", {}).get("confirmed") or det.get("complete_poc")):
+                    f.verify_note += " + 완성형 PoC 추출 확인"
+            _n_ok += int(f.verified)
+            print(f"    {'✅' if f.verified else '⚠️'} {f.vuln_type}/{f.signal} — {f.verify_note}")
+        print(f"    재프로브 재현 {_n_ok}/{len(rep.candidates)}")
 
         # 5b) FN 트리아지(선택) — 게이트가 '확정 못 하고 버린' near-miss 를 LLM 이 검토해
         #     '검토 필요'로 승격한다. 확정 집합(rep.candidates)엔 손대지 않음 → 0 FP 보존.
@@ -471,7 +480,7 @@ def main() -> None:
         stages.append({"name": "트리아지",
                        "detail": (f"near-miss {len(report_near_misses)}건 · 검토권장 {_worth}건"
                                   if report_near_misses else "검토 대상 없음")})
-        stages.append({"name": "검증", "detail": f"확정 {sum(1 for c in rep.candidates if c.finding.verified)}"})
+        stages.append({"name": "검증", "detail": f"재프로브 재현 {sum(1 for c in rep.candidates if c.finding.verified)}/{len(rep.candidates)}"})
         stages.append({"name": "리포트", "detail": "MD + HTML"})
         report_advisor = None
         if args.llm_report:

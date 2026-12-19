@@ -80,6 +80,22 @@ def _goal_with_hints(bb: Blackboard, vuln: str, url: str, base_goal: str) -> str
     return base_goal
 
 
+_REPROBE = os.environ.get("WVA_REPROBE", "1") != "0"   # 검증 단계 재프로브(기본 ON, 0=끔)
+
+
+def _reprobe(fs: list, vuln: str, raw_factory, verbose: bool) -> None:
+    """검증 단계: 확정 finding 을 **새로 만든** 바운드 도구로 다시 프로브(LLM 없음, 결정론 오라클만).
+    결과는 evidence.detail['reprobe'] 에 남고 full_scan 의 검증 단계가 verified 를 그 값으로 정한다."""
+    if not _REPROBE or not any(getattr(f, 'vuln_type', '') == vuln for f in fs):
+        return
+    from ..verify import reprobe as RP
+    try:
+        raw = raw_factory()
+    except Exception:  # noqa: BLE001
+        raw = None
+    RP.attach(fs, vuln, raw, verbose)
+
+
 def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
     """한 과제를 알맞은 전문가에게 돌린다. 판정은 _run_expert 가 한다.
 
@@ -110,6 +126,9 @@ def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
             for f in fs:
                 if getattr(f, "vuln_type", "") == "sqli":
                     MA._attach_sqli_exploit(f, t, ctx.session, ctx.advisor, ctx.poc_fixed, ctx.verbose)
+        _reprobe(fs, "sqli", lambda: MA.build_sqli_tools(target=t, cookies=ctx.cookies), ctx.verbose)
+        if ctx.session is not None:
+            _reprobe(fs, "xss", lambda: MA.build_xss_tools(ctx.session, target=t), ctx.verbose)
         for f in fs:
             bb.post_finding(f, source_task=task)
         bb.note_done(task)
@@ -126,6 +145,7 @@ def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
         if ctx.run_exploit:
             for f in fs:
                 MA._attach_sqli_exploit(f, t, ctx.session, ctx.advisor, ctx.poc_fixed, ctx.verbose)
+        _reprobe(fs, "sqli", lambda: MA.build_sqli_tools(target=t, cookies=ctx.cookies), ctx.verbose)
     elif vuln == "xss":
         if ctx.session is None:
             return []
@@ -136,6 +156,7 @@ def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
             "xss", lambda: MA.XSSDetector().run(ctx.session, t), raw, MA._XSS_DIG, goal,
             t.url, "GET", t.param, ctx.model, 6, [0], ctx.verbose,
             use_detector=ctx.use_detector, raw_prompt=MA._XSS_RAW)
+        _reprobe(fs, "xss", lambda: MA.build_xss_tools(ctx.session, target=t), ctx.verbose)
     elif vuln == "idor":
         info = task.payload                      # dict: tpl/vurl/ourl/attacker/victim
         tpl, vurl, ourl = info["tpl"], info["vurl"], info["ourl"]
@@ -149,6 +170,7 @@ def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
                 None, MA.build_idor_target(tpl, attacker, victim, param="id")),
             raw, MA._IDOR_DIG, goal, vurl, "GET", "id", ctx.model, 5, [0], ctx.verbose,
             use_detector=ctx.use_detector, raw_prompt=MA._IDOR_RAW)
+        _reprobe(fs, "idor", lambda: MA._idor_raw_tools(vurl, attacker, victim, owner_url=ourl), ctx.verbose)
     for f in fs:
         bb.post_finding(f, source_task=task)     # 통신: 발견 공유 + 교차 후속 제안
     bb.note_done(task)

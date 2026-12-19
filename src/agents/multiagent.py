@@ -1091,7 +1091,7 @@ def _reconfirm_boolean_pair(raw_reg: ToolRegistry, true_p: str, false_p: str,
 
 
 def _boolean_pair_rescue(raw_reg: ToolRegistry, model: str, verbose: bool,
-                         use_llm: bool = True) -> tuple[str, str]:
+                         use_llm: bool = True, found: dict | None = None) -> tuple[str, str]:
     """탐지 구제 — 결정론 atom·컨텍스트깨짐이 음성인 **블라인드 boolean SQLi** 를 건진다.
 
     LLM 이 기준 컨텍스트를 보고 참/거짓 쌍을 **제안**(recall, 모델 주도)하고, 코드 오라클
@@ -1107,6 +1107,8 @@ def _boolean_pair_rescue(raw_reg: ToolRegistry, model: str, verbose: bool,
             tried.add((tp, fp))
             reason = _reconfirm_boolean_pair(raw_reg, tp, fp, verbose, ctx)
             if reason:
+                if found is not None:      # 검증 단계 재프로브가 같은 쌍을 다시 쏠 수 있게 보관
+                    found["pair"] = [tp, fp]
                 return "boolean-diff", reason
         return "", ""
 
@@ -1283,11 +1285,12 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
             # boolean-쌍 구제: AND 전용 원자·컨텍스트깨짐이 음성인 **블라인드 boolean SQLi** 를
             # LLM 제안 프로브 + 코드 오라클로 건진다(0-FP). 빈 기준([]) OR-항진식 전체덤프
             # (bWAPP sqli_10-2 류) — AND 는 빈 기준을 못 뒤집어 atom3 가 통째로 놓치던 공백.
-            _bsig, _breason = _boolean_pair_rescue(raw_reg, model, verbose)
+            _bfound: dict = {}
+            _bsig, _breason = _boolean_pair_rescue(raw_reg, model, verbose, found=_bfound)
             if _bsig:
                 return {"vulnerable": True, "signal": _bsig,
                         "source": "scaffold(boolean-pair:llm-proposed+oracle)",
-                        "reason": _breason}
+                        "reason": _breason, "bool_pair": _bfound.get("pair")}
         # 순수 scaffold(또는 atom 게이트 음성 longtail): 증거카드 + N=3 자기일관성 투표로 LLM 판정.
         card = _evidence_card(vuln, sink)
         v = _llm_vote(vuln, sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
@@ -1445,7 +1448,8 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
         if hit:
             verdict.update(vulnerable=True, signal=hit.get("signal", ""),
                            reason=hit.get("reason", ""),
-                           source="agent-confirm:" + (hit.get("source") or ""))
+                           source="agent-confirm:" + (hit.get("source") or ""),
+                           bool_pair=hit.get("bool_pair"))
         else:
             verdict.update(vulnerable=False, signal="",
                            reason=f"confirm {confirm_state['calls']}회 호출, 확정 신호 없음",
@@ -1458,7 +1462,8 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
                     "reason": verdict.get("reason")}
         jv = _judge_verdict(vuln, sink, raw_reg, model, llm_said, verbose)
         verdict.update(vulnerable=jv["vulnerable"], signal=jv["signal"],
-                       reason=jv["reason"], source=jv["source"])
+                       reason=jv["reason"], source=jv["source"],
+                       bool_pair=jv.get("bool_pair"))
     verdict["_sink"] = sink                          # 교차전파용 전체 관측
     verdict["observations"] = sink[-5:]
     return verdict
