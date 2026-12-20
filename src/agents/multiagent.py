@@ -89,6 +89,10 @@ _SEED_PROBES: dict[str, list] = {
         "1'))-- -",                                  # 비표준 닫기
         "1 AND SLEEP(2)", "1 AND SLEEP(0)",          # 시간기반(MySQL 숫자) + 대조군
         "1' AND SLEEP(2)-- -", "1' AND SLEEP(0)-- -",  # 시간기반(MySQL 문자열) + 대조군
+        # 파생 테이블형(동결 canonical): 'AND SLEEP' 은 WHERE 앞 조건이 거짓(기준값에 맞는 행 없음)이면
+        # 평가되지 않는다(bWAPP sqli_15: 'test' AND SLEEP(3) = 0.007s). 파생 테이블은 WHERE 전에
+        # 먼저 실체화돼 행과 무관하게 1회 실행된다(같은 조건 3.0s, 2026-12-20 재현).
+        "1' AND (SELECT 1 FROM (SELECT SLEEP(2))x)-- -", "1' AND (SELECT 1 FROM (SELECT SLEEP(0))x)-- -",
         "1 AND pg_sleep(2)", "1' AND pg_sleep(2)-- -")],  # 시간기반(Postgres)
     # 컨텍스트 다양성(접두)만 변주 — 실행 벡터 다양성(img/svg/input/script)은 페이로드가 자동.
     # 마지막은 '만능 종료' 접두: 특수 요소 컨텍스트(title/textarea/script/option/…)를 모두 닫고 탈출.
@@ -1013,9 +1017,15 @@ def _reconfirm_time_delay(raw_reg: ToolRegistry, verbose: bool) -> bool:
         except Exception:  # noqa: BLE001
             return 0
     ctrl = [ms("1 AND SLEEP(0)"), ms("1' AND SLEEP(0)-- -")]
-    hi = [ms("1 AND SLEEP(5)"), ms("1' AND SLEEP(5)-- -")]
     c = min([x for x in ctrl if x] or [0])
+    hi = [ms("1 AND SLEEP(5)"), ms("1' AND SLEEP(5)-- -")]
     ok = all(h - c >= 3000 for h in hi) and min(hi) >= 3500   # 둘 다 재현 + 5s에 근접
+    if not ok:
+        # 파생 테이블형(행 무관 1회 실행) — 같은 페이로드를 **2회** 재현해야 참(단발 스파이크 기각).
+        dt = "1' AND (SELECT 1 FROM (SELECT SLEEP(5))x)-- -"
+        hi2 = [ms(dt), ms(dt)]
+        if all(h - c >= 3000 for h in hi2) and min(hi2) >= 3500:
+            ok, hi = True, hi2
     if verbose and not ok:
         print(f"    [time-delay 재확인 실패→기각] SLEEP(5) {hi}ms vs 대조 {c}ms (단발 노이즈)")
     return ok
@@ -1245,6 +1255,28 @@ def _apply_atom(vuln: str, sink: list, raw_reg: ToolRegistry, verbose: bool) -> 
     return sig, reason
 
 
+def _idor_hard_veto(sink: list) -> str:
+    """IDOR longtail 투표 전 **코드 거부권**: 배제 가드가 수치로 성립하면 투표 없이 기각.
+
+    증거 카드에 "[공개가드] 공개로 보임 → 기각 쪽"을 적어 줘도 약한 모델(qwen)은 3/3 으로
+    cross-access 를 냈다(Juice 공개 리뷰·상품 GET, 2026-12-20 재실험). 공개 여부·자기객체 동일은
+    의미판단이 아니라 수치 비교라 "수치비교는 코드" 원칙대로 코드가 결정한다. LLM 투표는 이 가드가
+    성립하지 않는 longtail(길이 차가 크거나 가드 계정 관측이 불완전한 경우)에만 남는다.
+    반환: 기각 사유(빈 문자열이면 거부권 없음).
+    """
+    def _last(acc):
+        m = [o for o in sink if o.get("account") == acc]
+        return m[-1] if m else None
+    vic, anon, own = _last("victim"), _last("anon"), _last("owner")
+    if vic and anon and anon.get("status") == 200 \
+            and abs((anon.get("length") or 0) - (vic.get("length") or 0)) < 60:
+        return "공개가드: 미인증도 200+피해자와 유사 → 공개 데이터"
+    if vic and own and own.get("status") == 200 \
+            and own.get("body_excerpt", "\x00a") == vic.get("body_excerpt", "\x00b"):
+        return "own가드: 공격자 자기객체 본문이 피해자객체와 동일 → 교차 아님"
+    return ""
+
+
 def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
                    llm_said: dict, verbose: bool) -> dict:
     """arm(_JUDGE_MODE) 별 최종 판정. 같은 sink → 다른 판정자. source 로 어떤 arm 인지 표기."""
@@ -1259,6 +1291,11 @@ def _judge_verdict(vuln: str, sink: list, raw_reg: ToolRegistry, model: str,
         sig, reason = _apply_atom("idor", sink, raw_reg, verbose)
         if sig or mode == "atom" or not sink:
             return {"vulnerable": bool(sig), "signal": sig, "reason": reason, "source": "atom"}
+        veto = _idor_hard_veto(sink)
+        if veto:
+            if verbose:
+                print(f"    [IDOR 코드 거부권] {veto} → 투표 없이 기각")
+            return {"vulnerable": False, "signal": "", "reason": veto, "source": "atom(veto)"}
         card = _evidence_card("idor", sink)
         v = _llm_vote("idor", sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
         return {"vulnerable": v["vulnerable"], "signal": v["signal"],
@@ -1610,6 +1647,9 @@ def _run_single_agent_injection(t: Any, raw: ToolRegistry, goal: str,
 _FLOW_CONFIRM = {"calls": 0}
 
 
+_ECHO_ONLY_SIGNALS = {"body-idor-echo"}   # 읽기-확인 없는 응답 에코(약신호) — 확정 금지
+
+
 def _gate_flow_findings(vuln: str, findings: list, verbose: bool) -> list:
     """흐름 패스 탐지기 양성 → 단일 verdict 게이트. 판정 보존(탐지기=0-FP 오라클), 비양성만 배제."""
     gated: list = []
@@ -1617,6 +1657,17 @@ def _gate_flow_findings(vuln: str, findings: list, verbose: bool) -> list:
         sig = (getattr(f, "signal", "") or "")
         if not sig or sig in ("error", "near-miss"):
             continue                              # 비양성(쓰기/프로브 실패·의심 near-miss) 범용 배제
+        if sig in _ECHO_ONLY_SIGNALS:
+            # 응답 에코만 본 약신호: 수정 API 는 보낸 값을 늘 되돌려 주므로 에코는 '저장됐다'의 증거가
+            # 아니다(Juice PUT /api/BasketItems/{id} quantity 가 모든 arm·모델에서 FP, 2026-12-20).
+            # 읽기-확인(read-back)이 없으면 확정하지 않고 near-miss(검토 필요)로 내린다.
+            _NEAR_MISSES.append(_near_miss_finding(
+                getattr(f, "vuln_type", vuln), f.location.get("url", ""),
+                f.location.get("method", ""), f.location.get("param", ""), "echo-unverified",
+                "응답 에코만 관측(읽기-확인 없음) — 저장/소유자 변경 미확정, 검토 필요"))
+            if verbose:
+                print(f"    [흐름 게이트] {sig} → near-miss(읽기-확인 없는 에코)")
+            continue
         gated.append(f)
         if _AGENT_CONFIRM:
             _FLOW_CONFIRM["calls"] += 1
@@ -2027,6 +2078,11 @@ def _query_idor_pass(profile: Any, attacker: Any, victim: Any, ref_params: list,
             # attacker/victim/anon/owner 4계정 증거가 이미 완비 → 증거기아 없는 최적 판정 지점.
             # 확정(atom 양성)은 위에서 0FP 로 처리되므로 확정분 불변; 가드 불완전해 atom 이 보수적
             # 미확정한 교차접근 후보만 LLM 투표로 승격(리콜↑). (구 dig_quota 적응경로는 은퇴.)
+            veto = _idor_hard_veto(sink)
+            if veto:
+                if verbose:
+                    print(f"    [IDOR 코드 거부권] {veto} → 투표 없이 기각")
+                continue
             card = _evidence_card("idor", sink)
             v = _llm_vote("idor", sink, model, _SELF_CONSISTENCY_N, verbose, card=card)
             if v["vulnerable"]:

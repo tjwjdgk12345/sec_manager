@@ -20,8 +20,9 @@ from typing import Any
 # 각 함수는 {"ok": bool, "note": str, "oracle": str} 를 돌려준다.
 
 
-def _res(ok: bool, oracle: str, note: str) -> dict:
-    return {"ok": bool(ok), "oracle": oracle, "note": note}
+def _res(ok: bool, oracle: str, note: str, ran: bool = True) -> dict:
+    # ran=False: 재프로브 자체를 못 함(도구 없음·오류) → 미재현과 구분(강등 근거 아님)
+    return {"ok": bool(ok), "oracle": oracle, "note": note, "ran": bool(ran)}
 
 
 def _verdict_of(finding: Any) -> dict:
@@ -133,12 +134,12 @@ def attach(findings: list, vuln: str, raw: Any, verbose: bool = False) -> None:
         if getattr(f, "vuln_type", vuln) != vuln:
             continue
         if fn is None or raw is None:
-            res = _res(False, "", "재프로브 미지원(대상 도구 없음)")
+            res = _res(False, "", "재프로브 미지원(대상 도구 없음)", ran=False)
         else:
             try:
                 res = fn(raw, f, verbose)
             except Exception as exc:  # noqa: BLE001
-                res = _res(False, "", f"재프로브 오류: {str(exc)[:80]}")
+                res = _res(False, "", f"재프로브 오류: {str(exc)[:80]}", ran=False)
         f.evidence.detail["reprobe"] = res
         if verbose:
             print(f"    [검증 재프로브] {vuln} {f.location.get('url','')} [{f.location.get('param','')}] → "

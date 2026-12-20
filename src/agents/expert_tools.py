@@ -181,6 +181,15 @@ def build_xss_tools(session: Any, target: Any = None) -> ToolRegistry:
                     #   페이지서도 실행 안 되므로 미확정(0-FP 보존).
                     import base64 as _b64
                     import time as _t
+                    # 직전 probe 가 data: 페이지를 렌더했으면 get_cookies 가 빈 값(다른 origin)이라
+                    # 비로그인 요청이 된다(재프로브가 항상 미재현으로 떨어지던 원인, 2026-12-20).
+                    # → 대상 origin 으로 먼저 돌아가 세션 쿠키를 읽는다.
+                    try:
+                        if not (drv.current_url or "").startswith(("http://", "https://")):
+                            _p = urlsplit(target.url)
+                            drv.get(urlunsplit((_p.scheme, _p.netloc, "/", "", "")))
+                    except Exception:  # noqa: BLE001
+                        pass
                     ck = {c["name"]: c["value"] for c in (drv.get_cookies() or [])}
                     try:
                         rr = requests.get(target.url, headers={"Referer": probe.payload},

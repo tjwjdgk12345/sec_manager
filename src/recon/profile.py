@@ -201,13 +201,20 @@ def build_web_profile(
         # submit/image 버튼은 **value 와 함께 포함** — 쿼리라우팅 PHP MPA(Mutillidae·bWAPP 류)는
         # 핸들러가 isset($_POST['...submit-button']) 로 게이트해, 버튼이 본문에 없으면 취약 코드가
         # 아예 실행 안 된다(폼기반 SQLi/XSS 통째 미탐). reset/일반 button/file 은 제외(비제출/특수).
+        # 제출 컨트롤은 **첫 번째 하나만** 싣는다 — 브라우저도 눌린(기본=첫) 버튼 하나의
+        # name=value 만 보낸다. 여러 개를 다 실으면 '삭제' 같은 다른 분기를 섞어 탈 수 있다.
+        # <button name value> 도 포함(크롤러가 button[name] 을 type 기본 submit 으로 수집).
         body_example: dict[str, str] = {}
+        submit_taken = False
         for i in fm.get("inputs", []):
             name = i.get("name")
             itype = (i.get("type") or "").lower()
             if not name or itype in ("reset", "button", "file"):
                 continue
             if itype in ("submit", "image"):
+                if submit_taken:
+                    continue
+                submit_taken = True
                 body_example[name] = i.get("value") or "submit"   # 핸들러 게이트 통과용
             else:
                 body_example[name] = _benign_form_value(name, itype, i.get("value"))
@@ -224,7 +231,12 @@ def build_web_profile(
             for fi in fm.get("inputs", []):
                 n2 = fi.get("name")
                 it2 = (fi.get("type") or "").lower()
-                if not n2 or it2 == "file":
+                if not n2 or it2 in ("file", "reset", "button"):
+                    continue
+                if it2 in ("submit", "image"):
+                    if n2 not in body_example:   # 첫 제출 컨트롤만(본문 틀과 동일 규칙)
+                        continue
+                    allf[n2] = body_example[n2]
                     continue
                 allf[n2] = _benign_form_value(n2, it2, fi.get("value"))
             get_submit_url = urlunsplit((pp.scheme, pp.netloc,

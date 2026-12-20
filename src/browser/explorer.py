@@ -76,20 +76,31 @@ const links = linkNodes.map(a => {
   return { href: abs(raw), raw: raw, text: cut(a.textContent, 80) };
 }).filter(l => l.href);
 
-const fieldOf = (i) => ({
-  name: i.getAttribute('name'),
-  type: (i.getAttribute('type') || i.tagName || '').toLowerCase(),
-  id: i.getAttribute('id') || null,
-  placeholder: i.getAttribute('placeholder') || null,
-  required: i.hasAttribute('required')
-});
+// <button> 은 type 속성이 없으면 HTML 기본값이 submit 이다(tagName 'button' 으로 두면
+// 하류에서 비제출 버튼으로 오인해 제출값이 본문에서 빠짐). value 는 HTML 기본값 속성만
+// (사용자 입력 아님) — hidden 토큰·제출 버튼 값처럼 서버 핸들러 분기에 필요한 동반 값.
+const fieldOf = (i) => {
+  const tag = (i.tagName || '').toLowerCase();
+  const type = tag === 'button'
+    ? (i.getAttribute('type') || 'submit').toLowerCase()
+    : (i.getAttribute('type') || tag).toLowerCase();
+  const v = i.getAttribute('value');
+  return {
+    name: i.getAttribute('name'),
+    type: type,
+    id: i.getAttribute('id') || null,
+    placeholder: i.getAttribute('placeholder') || null,
+    required: i.hasAttribute('required'),
+    value: v === null ? null : v.slice(0, 200)
+  };
+};
 
 const forms = Array.from(document.querySelectorAll('form')).map(f => ({
   action: abs(f.getAttribute('action') || '') || abs(document.baseURI),
   method: (f.getAttribute('method') || 'get').toLowerCase(),
   id: f.getAttribute('id') || null,
   name: f.getAttribute('name') || null,
-  inputs: Array.from(f.querySelectorAll('input, textarea, select')).map(fieldOf)
+  inputs: Array.from(f.querySelectorAll('input, textarea, select, button[name]')).map(fieldOf)
 }));
 
 const buttons = Array.from(
@@ -110,6 +121,7 @@ class InputField:
     id: str | None = None
     placeholder: str | None = None
     required: bool = False
+    value: str | None = None    # HTML value 속성(hidden 토큰·제출 버튼 값 등 동반 파라미터)
 
 
 @dataclass
@@ -524,4 +536,5 @@ def _field(raw: dict[str, Any]) -> dict[str, Any]:
         "id": _s(raw.get("id")),
         "placeholder": _s(raw.get("placeholder")),
         "required": bool(raw.get("required")),
+        "value": _s(raw.get("value")),
     }

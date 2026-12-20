@@ -94,6 +94,22 @@ def _reprobe(fs: list, vuln: str, raw_factory, verbose: bool) -> None:
     except Exception:  # noqa: BLE001
         raw = None
     RP.attach(fs, vuln, raw, verbose)
+    # ①-B: 재프로브가 실제로 돌았는데 미재현이면 확정에서 빼 near-miss(검토 필요)로 강등.
+    #      도구 없음·오류(ran=False)는 판단 근거가 없으므로 확정을 유지한다(verified=False 로만 표시).
+    kept = []
+    for f in fs:
+        rp = (getattr(f, "evidence", None) and f.evidence.detail or {}).get("reprobe") \
+            if getattr(f, "vuln_type", "") == vuln else None
+        if rp and rp.get("ran") and not rp.get("ok"):
+            loc = f.location or {}
+            MA._NEAR_MISSES.append(MA._near_miss_finding(
+                vuln, loc.get("url", ""), loc.get("method", ""), loc.get("param", ""),
+                "reprobe-unreproduced", rp.get("note", "재프로브 미재현")))
+            if verbose:
+                print(f"    [검증 강등] {vuln} {loc.get('url','')} [{loc.get('param','')}] → near-miss(재프로브 미재현)")
+            continue
+        kept.append(f)
+    fs[:] = kept
 
 
 def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
