@@ -125,7 +125,9 @@ def build_run_export(
     """triage 후보 + near-miss → 대쉬보드용 구조화 dict.
 
     confirmed = rep.candidates (게이트 통과한 확정 집합), near_misses = 미확정 반응(FN 티어).
-    false_positives 는 설계상 0 — 확정 권한이 결정론 측정에만 있기 때문.
+    false_positives 는 **이 스캐너가 측정하지 못한다** — FP 는 독립 GT 대조로만 산출되므로
+    null(미측정)로 내보낸다. 예전엔 0 으로 하드코딩했으나 "측정값 아닌 0" 이 리포트·표에
+    그대로 새어 삭제함(2026-12-21). GT 채점은 eval/score_bwapp.py 가 별도로 한다.
     """
     near_misses = near_misses or []
     stages = stages or []
@@ -183,8 +185,10 @@ def build_run_export(
             "by_severity": by_sev,
             "near_miss_total": len(near_misses),
             "near_miss_worth_review": len(nm_review),
-            # 설계상 0 — 확정은 결정론 측정 신호에만 근거(0 FP). 대쉬보드가 이 불변을 전면에 세운다.
-            "false_positives": 0,
+            # FP 는 이 스캐너가 측정하지 않는다(확정/미확정만 집계). 진짜 FP 는 독립 GT 대조(eval/
+            # score_bwapp.py)로만 나오므로 null = 미측정. "측정값 아닌 0" 을 출력하지 않는다.
+            "false_positives": None,
+            "false_positives_measured": False,
             # E1: 0-FP 분모 — 판정이 평가한 주입면(input_point) 수. "N개 중 0 FP" 를 분모와 함께 보고.
             # clean_negatives = 판정했으나 미확정(= 주입면 − 확정; 사후패스 확정이 주입면 외여도 음수 방지).
             "judged_endpoints": int(judged_endpoints),
