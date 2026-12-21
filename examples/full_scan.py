@@ -206,6 +206,10 @@ def main() -> None:
         _auto_seeds = []                     # 드롭다운 자동 열거로 발견한 시드 URL
         _SCOPE_KW = ["sql injection", "injection", "cross-site scripting", "xss",
                      "html injection", "insecure dor", "direct object", "idor"]
+        import os as _os
+        # 실험용(라벨 유출 통제): 드롭다운 전 옵션 열거. 다른 WVA_* 노브와 같은 규칙(!="0").
+        if _os.environ.get("WVA_NO_SCOPE_KW", "0") != "0":
+            _SCOPE_KW = None
         if args.login and not args.crawl_login:
             # 자동감지: 운영자는 자격증명만. 전송방식(bearer/form)과 로그인 URL/폼을 도구가 발견.
             _login_pairs = [tuple(p.split(":", 1)) for p in args.login.split(",") if ":" in p]
@@ -227,8 +231,16 @@ def main() -> None:
                             _crawl_login = (_auto_login_url, _u0, _p0)
                             # 드롭다운/select 네비 자동 열거(인증 세션 재사용) → 시드. 링크 아닌 네비 취약면.
                             if args.auto_enumerate:
+                                # 키워드 필터를 끄면(_SCOPE_KW=None) 기본 상한 80 이 사실상
+                                # '앞쪽 옵션만' 남기는 필터로 작동 → 필터 off 일 땐 상한을 올려
+                                # 전 옵션을 열거(WVA_ENUM_MAX 로 조정, off 기본 300/on 기본 80).
+                                try:
+                                    _enum_max = int(_os.environ.get(
+                                        "WVA_ENUM_MAX", "80" if _SCOPE_KW else "300"))
+                                except ValueError:
+                                    _enum_max = 80 if _SCOPE_KW else 300
                                 _auto_seeds = nav_option_targets(_ls, origin, scope_keywords=_SCOPE_KW,
-                                                                 verbose=True)
+                                                                 max_targets=_enum_max, verbose=True)
                                 if _auto_seeds:
                                     _est = len(_auto_seeds) * 0.4   # 대략 페이지당 ~0.4분(탐지 기준)
                                     print(f"    [비용추정] 드롭다운 자동발견 {len(_auto_seeds)}개 → 스캔 약 {_est:.0f}분 예상")
@@ -398,6 +410,10 @@ def main() -> None:
         from src.agent.poc_advisor import LLMPoCAdvisor
         from src.agents.multiagent import run_multiagent_scan
         _hr("[3/6] 오케스트레이션 [멀티에이전트 — 취약점별 전문가] — LLM 자가프로빙 + 코드 판정")
+        if (_os.environ.get("WVA_ORCH_PRIOR", "lexical").lower() == "probe"
+                and not args.orchestrated):
+            print("    [경고] WVA_ORCH_PRIOR=probe 는 오케스트레이터 경로 전용 — "
+                  "--no-orchestrated 에선 무시됨(classic for-loop 는 전수 드레인이라 순서 무의미).")
         # LLM PoC(①닫기 제안·②테이블/컬럼 선별)를 SQLi finding 완성형 부착에 사용(기본 ON)
         poc_adv = LLMPoCAdvisor(model=args.model, verbose=True) if args.exploit else None
         with BrowserSession(headless=args.headless) as session:   # XSS 전문가용

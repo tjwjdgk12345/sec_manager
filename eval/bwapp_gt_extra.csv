@@ -1,0 +1,8 @@
+class,page,name,evidence
+xss,sqli_1.php,Error-message reflected XSS (title GET),직접 재현 2026-12-19: mysql_error 반사에서 마커 실행
+xss,sqli_2.php,Error-message reflected XSS (movie GET),직접 재현 2026-12-19: mysql_error 반사에서 마커 실행
+xss,sqli_3.php,Error-message reflected XSS (login POST),직접 재현 2026-12-19: mysql_error 반사에서 마커 실행
+xss,sqli_6.php,Error-message reflected XSS (title POST),직접 재현 2026-12-19: mysql_error 반사에서 마커 실행
+xss,sqli_7.php,Stored XSS (blog entry POST),직접 재현 2026-12-19: 블로그 목록에 원문 출력·실행
+xss,sqli_16.php,Error-message reflected XSS (login POST),직접 재현 2026-12-19: mysql_error 반사에서 마커 실행
+xss,ldap_connect.php,Attribute-breakout reflected XSS (login POST),"직접 재현 2026-12-20(인증 세션): server 빈칸 POST 시 login 이 value 속성에 무인코딩 반사, 큰따옴표+> 로 탈출. 12-19 FP 라벨은 server 채움(LDAP 접속 실패 500)·GET 으로 재현해 잘못됨"

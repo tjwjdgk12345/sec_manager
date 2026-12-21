@@ -1,0 +1,2 @@
+class,page,label,evidence
+xss,sqli_17.php,미판정,User-Agent 헤더 채널이라 브라우저로 재현 불가(TP 가능성 높음)

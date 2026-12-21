@@ -36,7 +36,7 @@ from typing import Any
 from ..core.finding import Finding
 from ..llm.client import OllamaClient
 from . import multiagent as MA
-from .blackboard import Blackboard, Task, endpoint_id, _path_prefix, _short_url
+from .blackboard import Blackboard, Task, endpoint_id, _path_prefix, _short_url, _disp_url
 
 
 _ORCH_SYS = (
@@ -194,17 +194,20 @@ def _dispatch_task(task: Task, ctx: _Ctx, bb: Blackboard) -> list[Finding]:
 
 
 def _outcome_summary(task: Task, fs: list[Finding]) -> str:
+    _u = _disp_url(task.url)   # WVA_MASK_URLS!=0 이면 가림(상태창·이벤트로그와 동일 범위)
     if fs:
         sigs = ", ".join(sorted({getattr(f, "signal", "") or "?" for f in fs}))
-        return f"{task.vuln} @ {task.url}: 취약 ({sigs})"
-    return f"{task.vuln} @ {task.url}: 신호 없음(또는 의심 티어)"
+        return f"{task.vuln} @ {_u}: 취약 ({sigs})"
+    return f"{task.vuln} @ {_u}: 신호 없음(또는 의심 티어)"
 
 
 def _build_tasks(profile: Any, base_url: str, auth: list, bb: Blackboard,
                  verbose: bool) -> None:
     """baseline 과 동일한 계획으로 per-endpoint 전문가 과제(plan)를 블랙보드에 등록.
 
-    이게 완결성 백스톱의 원천 — 오케스트레이터가 무엇을 하든 drain 이 이 집합을 보장한다.
+    이 집합이 '측정 대상 표면' 전체다. 단, **오케스트레이터 경로엔 결정론 drain 이 없다** —
+    오케스트레이터가 디스패치하지 않은 과제는 미처리로 남아 커버리지 손실로 측정된다(그래서
+    디스패치 순서/예산이 recall 에 직접 영향). classic for-loop(--no-orchestrated)만 전수 드레인한다.
     """
     struct = MA._infer_structure(profile, bb.facts["_model"], verbose)
     bb.post_facts(struct)
@@ -512,6 +515,39 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
 
     _build_tasks(profile, base_url, auth, bb, verbose)
     n_plan = len(bb.pending)
+    if (os.environ.get("WVA_ORCH_PRIORITIZE", "1") != "0"
+            and os.environ.get("WVA_ORCH_PRIOR", "lexical").lower() == "probe"
+            and os.environ.get("WVA_ORCH_BANDIT", "0") == "0"):
+        # 무-LLM 사전프로브: **엔드포인트당 1회**(기준/변형 2요청) 관측을 캐시해, 같은 입력점의
+        # sqli·xss 과제가 그 관측을 공유한다(과제마다 재요청 안 함). 점수는 취약점별로 다르게
+        # 매겨(SQLi↔오류/상태/길이, XSS↔미이스케이프 반사) 점수순으로 LLM 디스패치 예산을 배분한다
+        # — 순서만 바꿀 뿐 판정·0-FP 불변. 오케스트레이터 경로엔 drain 이 없어 순서가 recall@budget
+        # 에 직접 영향(그래서 신호로 배분). IDOR 은 교차접근이라 단발 에코로 신호를 못 재 제외(0 유지).
+        # 세션/파괴 엔드포인트(로그아웃·로그인·비밀번호 변경/리셋·CSRF 송금)는 사전프로브에서 제외한다.
+        # 필터 끔으로 열거되면 이들도 과제가 되는데, 프로브(특히 본문 POST)가 로그아웃시키거나 값을
+        # 바꿔 뒤 과제를 망칠 수 있다. 이는 라벨 기반 '탐지 스코프' 필터가 아니라 **안전 가드**이며
+        # 점수만 0 으로 둘 뿐 과제 자체는 그대로 디스패치된다(완결성 영향 없음).
+        import re as _re_ss
+        _SESS = _re_ss.compile(r"(logout|login|passwo?rd|pw_change|reset|csrf)", _re_ss.I)
+        _obs_cache: dict = {}
+        _eps = 0; _skip = 0
+        for _t in bb.pending.values():
+            if _t.vuln == "idor":
+                continue
+            tgt = _t.payload
+            if tgt is None or not getattr(tgt, "url", None):
+                continue
+            if _SESS.search(tgt.url):
+                _skip += 1
+                continue                          # 세션/파괴 위험 → 프로브 생략(점수 0 유지)
+            _key = (tgt.url, getattr(tgt, "param", ""), getattr(tgt, "kind", ""))
+            if _key not in _obs_cache:
+                _obs_cache[_key] = MA._probe_observe(tgt, ctx.cookies)
+                _eps += 1
+            _t.probe_score = MA._probe_score_for(_t.vuln, _obs_cache[_key])
+        if verbose:
+            print(f"    [사전프로브] 입력점 {_eps}곳 무-LLM 관측(엔드포인트당 1회)·취약점별 점수화 "
+                  f"완료 → 점수순 디스패치 (세션/파괴 {_skip}건 프로브 제외)")
     if verbose:
         print(f"    [오케스트레이터] 계획 과제 {n_plan}개 — LLM 이 순서·후속을 조율 "
               f"(판정 리프: SQLi/XSS=scaffold LLM N=3+코드 수치가드, IDOR=atom · 드레인 없음 = LLM 커버리지 정직 측정)")
@@ -523,7 +559,10 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
     # 둘 다 코드 드레인이 아니다 — dispatch 는 여전히 LLM 이 id 를 골라 호출해야 커버리지가 는다.
     # 연속 무진전(산문종료·무효id·finish거부)이 상한을 넘으면 정직하게 포기(커버리지 손실로 측정).
     orch_ctx = int(os.environ.get("WVA_ORCH_NUM_CTX", "4096"))   # 유계라 4096 이면 충분(VRAM 여유)
-    llm = OllamaClient(model=model, num_ctx=orch_ctx)
+    # 오케스트레이터(디스패치 선택) LLM 도 temperature·seed 고정 → 재현성(판정과 동일 정책).
+    llm = OllamaClient(model=model, num_ctx=orch_ctx,
+                       temperature=float(os.environ.get("WVA_LLM_TEMP", "0.7")),
+                       seed=int(os.environ.get("WVA_LLM_SEED", "0")) * 1000)
     tools_schema = [
         {"type": "function", "function": {
             "name": "dispatch",
@@ -535,7 +574,14 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
             "name": "finish", "description": "대기 과제가 0 일 때만 호출해 조율을 끝낸다.",
             "parameters": {"type": "object", "properties": {"note": {"type": "string"}}}}},
     ]
-    steps = orch_steps if orch_steps is not None else (n_plan * 3 + 10)
+    # 기본 예산은 과제 수에 비례(n_plan*3+10). 필터 켬/끔처럼 **과제 수가 다른** 조건을 직접
+    # 비교할 땐 예산을 고정해야 공정 → WVA_ORCH_STEPS 로 하드셋(동일 디스패치 예산). env 우선,
+    # 그다음 호출인자 orch_steps, 없으면 비례식. (lexical vs probe 는 과제 수가 같아 비례식도 공정.)
+    _env_steps = os.environ.get("WVA_ORCH_STEPS")
+    if _env_steps and _env_steps.isdigit():
+        steps = int(_env_steps)
+    else:
+        steps = orch_steps if orch_steps is not None else (n_plan * 3 + 10)
     max_steps = max(6, steps)
     max_noprog = max(8, n_plan // 3)      # 연속 무진전 허용 상한 → 넘으면 '7b 가 조율 못 함'으로 정직 포기
     # 주 제한 = **디스패치 수**(max_steps) + 무진전(max_noprog). budget_s 는 '진짜 안전퓨즈'(런어웨이
@@ -555,7 +601,8 @@ def run_orchestrated_scan(profile: Any, base_url: str, model: str = "qwen2.5:7b"
             _desc = "OFF — id 사전식(baseline ≈ 무작위)"
         else:
             _p = {"lexical": "lexical(라우트·param·채널 사전)",
-                  "evidence": "evidence(recon 무비용 구조증거)"}.get(_prior_mode, _prior_mode)
+                  "evidence": "evidence(recon 무비용 구조증거)",
+                  "probe": "probe(무-LLM 사전프로브 신호점수)"}.get(_prior_mode, _prior_mode)
             _desc = (f"ON · prior={_p}"
                      + (f" · bandit=Thompson(cell=vuln×채널×param, 온라인 확정/미확정 갱신)"
                         if _bandit else " · bandit=OFF(정적)"))

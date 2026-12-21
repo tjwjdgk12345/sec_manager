@@ -69,6 +69,9 @@ class OllamaClient:
         # 모델 이름이 'claude-*' 면 기존 OllamaClient(model=...) 호출부 수정 없이 Claude 로 라우팅.
         # (어디서도 isinstance(_, OllamaClient) 를 쓰지 않아 다른 타입 반환이 안전.)
         if cls is OllamaClient and isinstance(model, str) and model.startswith("claude-"):
+            # seed·num_ctx·temperature 는 전달하지 않는다: Anthropic 은 seed 미지원이고, 핀한 SDK
+            # (anthropic 2.23.0)는 thinking 파라미터와 함께 temperature 를 거부한다(TypeError). 재현성
+            # 고정은 Ollama(qwen) 경로에만 적용되고, Haiku 는 API 기본값을 쓴다(seed 불가라 어차피 비결정).
             return AnthropicClient(model=model)
         return super().__new__(cls)
 
@@ -201,12 +204,15 @@ class AnthropicClient:
     """
 
     def __init__(self, model: str = "claude-haiku-5-5", timeout: int = 120,
-                 think: bool = False, max_tokens: int = 4096, **_ignored: Any) -> None:
+                 think: bool = False, max_tokens: int = 4096,
+                 temperature: float | None = None, **_ignored: Any) -> None:
         import anthropic  # 지연 임포트(미설치 환경에서 모듈 로드 실패 방지)
         _load_dotenv_once()            # 프로젝트 .env 에서 ANTHROPIC_API_KEY 로드(이미 있으면 유지)
         self.model = model
         self.max_tokens = max_tokens
         self.think = think          # True 면 adaptive thinking(비용↑), 기본 False(disabled)
+        # 재현성: temperature 고정(판정 정책). seed 는 Anthropic API 미지원이라 무시(_ignored 로 흡수).
+        self.temperature = temperature
         self._client = anthropic.Anthropic(timeout=timeout)
 
     # ── 포맷 변환 ───────────────────────────────────────────────────────────
@@ -285,6 +291,8 @@ class AnthropicClient:
             "model": self.model, "max_tokens": self.max_tokens, "messages": amsgs,
             "thinking": {"type": "adaptive"} if self.think else {"type": "disabled"},
         }
+        # NOTE: 핀한 anthropic SDK(2.23.0)는 thinking 파라미터와 함께 temperature 를 거부한다.
+        # 재현성 고정은 Ollama(qwen) 경로 전용이므로 여기선 temperature 를 넘기지 않는다.
         if system:
             kwargs["system"] = system
         if atools:

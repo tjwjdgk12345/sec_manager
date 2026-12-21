@@ -47,6 +47,16 @@ def _short_url(url: str) -> str:
         return url
 
 
+def _disp_url(url: str) -> str:
+    """LLM 오케스트레이터에 보일 URL 표시형. WVA_MASK_URLS!=0 이면 페이지 파일명이 취약 클래스를
+    암시하지 않도록 중립 토큰(ep<해시>)으로 가린다 — 상태창·이벤트로그·직전결과 전부 동일 적용.
+    (전문가·구조추론 LLM 은 실 URL 로 조사하므로, 가림은 '오케스트레이터 순서결정' 범위에 한정됨.)"""
+    if os.environ.get("WVA_MASK_URLS", "0") != "0":
+        import hashlib as _hl
+        return "ep" + _hl.sha1((url or "").encode()).hexdigest()[:6]
+    return _short_url(url)
+
+
 def _path_prefix(url: str, depth: int = 2) -> str:
     """패턴 그룹핑 키(A 용) — scheme://host + 앞 depth 개 경로 세그먼트. 예: /rest/user/x → host/rest/user.
 
@@ -217,6 +227,7 @@ class Task:
     param: str
     method: str = "GET"
     priority: int = 0               # 낮을수록 먼저(기존 _priority 규약과 동일)
+    probe_score: float = 0.0        # WVA_ORCH_PRIOR=probe 전용: 무-LLM 사전프로브 신호점수(높을수록 먼저)
     origin: str = "plan"            # "plan"(결정론계획)|"followup"(교차후속)|"discovered"(응답채굴)|"inferred"(패턴추론)
     reason: str = ""                # followup 근거(오케스트레이터·사람이 읽음)
     payload: Any = None             # 전문가 디스패치에 필요한 추가 컨텍스트(타깃 객체 등)
@@ -298,7 +309,7 @@ class Blackboard:
             return False
         self._assign_handle(task)
         self.dynamic[tid] = task
-        self.log.append(f"{task.origin} {task.vuln} @ {_short_url(task.url)} [{task.param}]"
+        self.log.append(f"{task.origin} {task.vuln} @ {_disp_url(task.url)} [{task.param}]"
                         + (f" ← {task.reason}" if task.reason else ""))
         return True
 
@@ -333,7 +344,7 @@ class Blackboard:
                       or getattr(finding, "source", "") or "")
             self._confirmed_ctx[f"{url}#{param}"] = {
                 "vuln": vuln, "signal": sig, "detail": str(detail)[:140]}
-        self.log.append(f"확정 {vuln}({sig}) @ {url} [{param}]")
+        self.log.append(f"확정 {vuln}({sig}) @ {_disp_url(url)} [{param}]")
         self._suggest_cross_followups(vuln, url, param, sig, source_task)
 
     def post_near_miss(self, nm: Any) -> None:
@@ -343,7 +354,7 @@ class Blackboard:
         vuln = getattr(nm, "vuln_type", "") or ""
         if url:
             self._note_endpoint(url, vuln, "near-miss")
-        self.log.append(f"의심 {vuln} @ {url}")
+        self.log.append(f"의심 {vuln} @ {_disp_url(url)}")
 
     def _suggest_cross_followups(self, vuln: str, url: str, param: str, sig: str,
                                  source_task: "Task | None" = None) -> None:
@@ -371,7 +382,7 @@ class Blackboard:
                 payload=source_task.payload, origin="followup", reason=reason)
             self._assign_handle(ft)
             self.followups[fid] = ft
-            self.log.append(f"후속제안 {nb} @ {url} [{param}] (근거: {vuln} {sig} 확정 컨텍스트)")
+            self.log.append(f"후속제안 {nb} @ {_disp_url(url)} [{param}] (근거: {vuln} {sig} 확정 컨텍스트)")
 
     # ── A(패턴추론)·채널2(응답채굴) 동적 확장 ─────────────────────────
     def set_candidates(self, cands: list) -> None:
@@ -477,6 +488,23 @@ class Blackboard:
         bandit = prioritize and os.environ.get("WVA_ORCH_BANDIT", "0") != "0"
         use_posterior = prioritize and (bandit or prior_mode == "evidence")
 
+        if prioritize and prior_mode == "probe" and not bandit:
+            # ── probe 경로: 무-LLM 사전프로브 점수(높을수록 먼저)로 예산 배분(순서만) ──
+            # probe_score 는 run_orchestrated_scan 이 엔드포인트당 1회 관측으로 미리 채운다.
+            # 취약점별 라운드로빈은 유지(한 클래스가 창을 독점하지 않게) — score 는 클래스 내 순서.
+            # 순서만 바꿀 뿐 판정·0-FP 불변. (오케스트레이터 경로엔 결정론 drain 이 없어 예산 밖
+            # 과제는 미처리로 남으므로, 순서는 완결성이 아니라 recall@budget 에 영향을 준다.)
+            base = sorted(tasks, key=lambda t: (t.origin != "plan", -t.probe_score,
+                                                t.priority, t.id))
+            seen = {}
+            ranked = []
+            for t in base:
+                rr = seen.get(t.vuln, 0)
+                seen[t.vuln] = rr + 1
+                ranked.append(((t.origin != "plan"), rr, -t.probe_score, t.priority, t.id, t))
+            ranked.sort(key=lambda x: x[:5])
+            return [x[5] for x in ranked]
+
         if not use_posterior:
             # ── 기존 경로(회귀 0): lexical rankf(+동적부스트) 또는 PRIORITIZE=0 이면 0 ──
             if prioritize:
@@ -565,10 +593,14 @@ class Blackboard:
                      f"완료 {len(self.done)}개 · 대기 {len(self.pending)}개 · "
                      f"후속제안 {len(self.followups)}개 · 동적발견 {len(self.dynamic)}개")
         _tagmap = {"plan": "계획", "followup": "후속", "discovered": "발견", "inferred": "추론"}
+        # 라벨 유출 통제(실험): 페이지 파일명(sqli_1.php 등)이 오케스트레이터에 그 페이지의 취약
+        # 클래스를 알려줄 수 있다. _disp_url 이 WVA_MASK_URLS!=0 일 때 중립 토큰으로 가린다 — 핸들은
+        # 그대로라 디스패치(실 URL 복원)엔 영향 없음. reason(후속 근거)에도 URL 이 섞일 수 있어 가림 시 생략.
+        _mask = os.environ.get("WVA_MASK_URLS", "0") != "0"
         for t in self.open_tasks()[:max_tasks]:
             tag = _tagmap.get(t.origin, t.origin)
-            extra = f" ← {t.reason}" if t.reason else ""
-            lines.append(f"  {t.handle}: {t.vuln} @ {_short_url(t.url)} [{t.param}] "
+            extra = "" if _mask else (f" ← {t.reason}" if t.reason else "")
+            lines.append(f"  {t.handle}: {t.vuln} @ {_disp_url(t.url)} [{t.param}] "
                          f"({tag} prio={t.priority}){extra}")
         if self.log:
             lines.append("최근 이벤트:")

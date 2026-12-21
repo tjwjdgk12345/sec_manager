@@ -45,7 +45,8 @@ from ..detectors.xss import XSSDetector
 from ..llm.client import OllamaClient
 from ..recon.auth import build_idor_target
 from .expert_tools import (_url_with_param, _url_with_path_segment,
-                           build_sqli_tools, build_xss_tools)
+                           build_sqli_tools, build_xss_tools,
+                           _sqli_request, _DB_ERRORS)
 
 _CONCLUDE = (
     "\n조사를 마치면 **반드시 conclude(vulnerable, signal, reason)** 를 한 번 호출하라. "
@@ -234,6 +235,102 @@ def _priority(ip: Any, t: Any) -> int:
     if t.kind in ("json_body", "form_body", "form"):           # 본문/쓰기 주입면
         s -= 1
     return s
+
+
+# WVA_ORCH_PRIOR=probe 전용 — 무-LLM 사전프로브. 엔드포인트당 기준/변형 2회 요청으로 신호를
+# 한 번만 관측(_probe_observe)하고, 그 관측을 취약점별로 다르게 채점(_probe_score_for)한다.
+# SQLi 순서는 DB오류·상태·길이 신호로, XSS 순서는 (미이스케이프) 반사 신호로 — 신호 혼선 제거.
+# 판정이 아니라 **예산 배분 순서**만 바꾼다(판정·0-FP 불변). 오케스트레이터 경로엔 결정론 drain 이
+# 없어 순서가 recall@budget 에 직접 영향 → 그래서 순서를 신호로 배분한다.
+# 마커에 프로세스별 난수 접미(_PROBE_SALT)를 붙여 저장형 페이지에 남은 이전 런 잔재가 반사 판정을
+# 오염시키지 않게 한다(런 간 재현성). 기준값은 특수문자 없음, 변형값만 꺾쇠/따옴표 포함.
+import os as _os_probe
+_PROBE_SALT = _os_probe.urandom(3).hex()         # 런(프로세스)별 고유 — 저장형 잔재와 충돌 방지
+
+# ── LLM 판정·투표 재현성(사용자 지시 2026-12-20): temperature·seed 고정 ──────────────
+# 판정/투표/구조추론/적대검증 등 **모든 LLM 판정 호출**에 고정 temperature·seed 를 준다.
+# 투표(N=3 자기일관성)는 서로 다른 고정 seed(seed_offset=0,1,2)로 다양성을 재현 가능하게 유지한다
+# (temperature>0 + distinct seed = reproducible diversity; temp=0 이면 N 표가 동일해져 투표 무의미).
+# 런 seed 는 env(WVA_LLM_SEED)로 받는다. Ollama=seed 반영, Anthropic=seed 미지원→temperature 만 적용.
+# XSS 실행 오라클(window 마커 게이트)엔 적용 안 함 — 그건 LLM 이 아니라 결정론 관측이다.
+_LLM_TEMP = float(_os_probe.environ.get("WVA_LLM_TEMP", "0.7"))
+_LLM_SEED = int(_os_probe.environ.get("WVA_LLM_SEED", "0"))
+
+
+def _mk_llm(model: str, seed_offset: int = 0, num_ctx: "int | None" = None):
+    """판정/투표/구조추론용 LLM 클라이언트 — temperature·seed 고정(재현성).
+
+    seed_offset: 투표 i 번째에 서로 다른 고정 seed 를 주기 위한 오프셋(0,1,2…).
+    """
+    return OllamaClient(model=model, temperature=_LLM_TEMP,
+                        seed=_LLM_SEED * 1000 + seed_offset, num_ctx=num_ctx)
+_PROBE_MARK = f"wvaprb{_PROBE_SALT}"             # 소문자(대소문자 무시 비교)
+_PROBE_BASE = _PROBE_MARK                         # 중립 기준값(특수문자 없음)
+_PROBE_MUT = f"{_PROBE_MARK}'\"<x{_PROBE_SALT}>"  # 변형값: SQL 특수문자 + HTML 꺾쇠(미이스케이프 반사 관측)
+
+
+def _probe_send(t: Any, value: str, cookies: dict | None):
+    """채널(kind)에 맞게 값을 한 번 보내 (status, body) 관측. 가벼운 단발 요청."""
+    kind = getattr(t, "kind", "query") or "query"
+    try:
+        if kind == "header":
+            name = getattr(t, "param", "") or "User-Agent"
+            r = requests.get(t.url, headers={name: value}, cookies=cookies or None, timeout=10)
+        elif kind == "cookie":
+            name = getattr(t, "param", "") or "x"
+            ck = dict(cookies or {}); ck[name] = value
+            r = requests.get(t.url, cookies=ck, timeout=10)
+        elif kind == "path_self":
+            r = requests.get(_url_with_path_segment(t.url, value), cookies=cookies or None,
+                             timeout=10)
+        else:                                   # query/form_body/form/json_body
+            r = _sqli_request(t, value, cookies)
+        return r.status_code, (r.text or "")
+    except Exception:  # noqa: BLE001
+        return None, ""
+
+
+def _probe_observe(t: Any, cookies: dict | None) -> dict:
+    """엔드포인트 1회 관측(기준/변형 2요청) → 취약점-중립 신호 dict. 엔드포인트당 한 번만 호출."""
+    b_status, b_body = _probe_send(t, _PROBE_BASE, cookies)
+    if b_status is None:
+        return {}
+    m_status, m_body = _probe_send(t, _PROBE_MUT, cookies)
+    if m_status is None:
+        return {}
+    low, b_low = m_body.lower(), b_body.lower()
+    bracket = f"<x{_PROBE_SALT}>"                 # 미이스케이프면 그대로, 인코딩되면 &lt; 로 깨짐
+    return {
+        "db_error_new": (any(s in low for s in _DB_ERRORS)
+                         and not any(s in b_low for s in _DB_ERRORS)),
+        "status_changed": (m_status != b_status),
+        "len_delta": (abs(len(m_body) - len(b_body)) / max(len(b_body), 1)) if b_body else 0.0,
+        "reflected": (_PROBE_MARK in low),        # 마커가 응답에 등장(반사 자체)
+        "reflected_raw": (bracket in low),        # 꺾쇠가 미이스케이프로 반사(실 XSS 싱크 신호)
+    }
+
+
+def _probe_score_for(vuln: str, obs: dict) -> float:
+    """취약점별 채점 — 신호를 그 클래스에 맞게만 가중(SQLi↔오류/상태/길이, XSS↔미이스케이프 반사)."""
+    if not obs:
+        return 0.0
+    if vuln == "sqli":
+        s = 0.0
+        if obs.get("db_error_new"):
+            s += 4.0
+        if obs.get("status_changed"):
+            s += 2.0
+        if obs.get("len_delta", 0.0) > 0.05:
+            s += 1.0
+        return s
+    if vuln == "xss":
+        s = 0.0
+        if obs.get("reflected_raw"):
+            s += 4.0                              # 미이스케이프 꺾쇠 반사 = 강신호
+        elif obs.get("reflected"):
+            s += 1.0                              # 반사는 되나 이스케이프됨 = 약신호
+        return s
+    return 0.0
 
 
 # 반사형 XSS 싱크가 될 수 있는 '텍스트형' 입력 타입(값 자유 + HTML 로 되비칠 소지).
@@ -509,7 +606,7 @@ def _idor_near_miss(sink: list, url: str, param: str, model: str, verbose: bool)
              "받았고 그게 '권한상 봐선 안 될' 데이터로 보이면 검토 필요다(확정 아닌 '검토 필요' 여부만). "
              "마지막 줄에 정확히 'SUSPECT: yes' 또는 'SUSPECT: no'.")
     try:
-        out = OllamaClient(model=model).generate(f"관측:\n{card}", system=sys_p) or ""
+        out = _mk_llm(model).generate(f"관측:\n{card}", system=sys_p) or ""
     except Exception:  # noqa: BLE001
         return None
     if re.search(r"SUSPECT:\s*yes", out, re.I):
@@ -861,7 +958,7 @@ def _parse_verdict_json(text: str) -> dict:
     return {"vulnerable": "true" in low and "false" not in low}
 
 
-def _llm_judge_once(vuln: str, rendered: str, model: str, card: str = "") -> dict:
+def _llm_judge_once(vuln: str, rendered: str, model: str, card: str = "", seed: int = 0) -> dict:
     """7b 가 렌더된 관측(+선택적 증거카드)을 보고 단발 판정 → {vulnerable,signal,reason}."""
     allowed = _ALLOWED_SIGNALS.get(vuln, [])
     sysmsg = _JUDGE_SYS[vuln] + (
@@ -869,7 +966,7 @@ def _llm_judge_once(vuln: str, rendered: str, model: str, card: str = "") -> dic
         '{"vulnerable": true, "signal": "<허용 중 하나 또는 빈 문자열>", "reason": "<한 줄 근거>"}')
     user = (f"[코드가 계산한 증거 카드]\n{card}\n\n" if card else "") + f"[관측]\n{rendered}"
     try:
-        out = OllamaClient(model=model).generate(user, system=sysmsg)
+        out = _mk_llm(model, seed_offset=seed).generate(user, system=sysmsg)
     except Exception as exc:  # noqa: BLE001
         return {"vulnerable": False, "signal": "", "reason": f"judge오류:{str(exc)[:60]}"}
     v = _parse_verdict_json(out)
@@ -882,9 +979,9 @@ def _llm_judge_once(vuln: str, rendered: str, model: str, card: str = "") -> dic
 
 def _llm_vote(vuln: str, sink: list, model: str, n: int, verbose: bool,
               card: str = "") -> dict:
-    """자기일관성: N회 판정 과반 다수결(7b 샘플 다양성=Ollama 기본 온도)."""
+    """자기일관성: N회 판정 과반 다수결. 각 표는 서로 다른 고정 seed(재현가능한 다양성, temperature 고정)."""
     rendered = _render_sink(vuln, sink)
-    votes = [_llm_judge_once(vuln, rendered, model, card=card) for _ in range(max(1, n))]
+    votes = [_llm_judge_once(vuln, rendered, model, card=card, seed=i) for i in range(max(1, n))]
     yes = [v for v in votes if v["vulnerable"]]
     vulnerable = len(yes) * 2 > len(votes)              # 과반
     if vulnerable:
@@ -930,7 +1027,7 @@ def _llm_adversarial(vuln: str, signal: str, raw_reg: ToolRegistry,
         return {"recorded": True}
 
     sysmsg = _ADVERSARIAL_SYS.format(vuln=vuln, signal=signal or "?")
-    agent = Agent(OllamaClient(model=model), raw_reg, system_prompt=sysmsg,
+    agent = Agent(_mk_llm(model), raw_reg, system_prompt=sysmsg,
                   max_steps=5, time_limit_s=100, verbose=False)
     try:
         agent.run(f"이 '{vuln}({signal})' 주장을 반증하라. 도구로 재프로브한 뒤 rebut 을 호출.")
@@ -1484,7 +1581,7 @@ def _dig_expert(vuln: str, raw_reg: ToolRegistry, prompt: str, goal: str,
             "페이로드/각도로 더 프로브하고 confirm 을 다시 호출하라. **confirm 이 vulnerable=true 를 "
             "반환해야만 확정**이며 그러면 종료하라. 더 볼 게 없으면 그냥 종료하라(conclude 없음).")
 
-    agent = Agent(OllamaClient(model=model), raw_reg, system_prompt=prompt,
+    agent = Agent(_mk_llm(model), raw_reg, system_prompt=prompt,
                   max_steps=max_steps, time_limit_s=time_limit_s, verbose=False)
     try:
         agent.run(goal)
@@ -2264,7 +2361,7 @@ def _infer_structure(profile: Any, model: str, verbose: bool = False) -> dict:
                 + "\n\n관측된 입력점:\n" + "\n".join(ip_lines[:40]))
     keys = _observed_query_keys(profile)
     try:
-        raw = OllamaClient(model=model).generate(evidence, system=_STRUCTURE_SYS)
+        raw = _mk_llm(model).generate(evidence, system=_STRUCTURE_SYS)
         data = _parse_json_obj(raw)
         routing = data.get("routing") if data.get("routing") in ("query", "path") else fb["routing"]
         rp = data.get("route_param")
